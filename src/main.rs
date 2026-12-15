@@ -1,0 +1,130 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![allow(float_literal_f32_fallback, dead_code)]
+//! PlanBOM - floor plan / MEP layout tool with a ribbon interface,
+//! a live 3D view and quantity (bill of materials) schedules.
+
+mod aibom;
+mod app;
+mod cad;
+mod demo;
+mod i18n;
+mod icons;
+mod model;
+mod options;
+mod panels;
+mod parts;
+mod plan;
+mod platform;
+mod ribbon;
+mod sample;
+mod schedule;
+mod start;
+mod theme;
+mod underlay;
+mod view3d;
+
+#[cfg(not(target_arch = "wasm32"))]
+use eframe::egui;
+
+/// Web page entry: start the app on the page's canvas.
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    use wasm_bindgen::JsCast as _;
+    wasm_bindgen_futures::spawn_local(async {
+        let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+        let Some(canvas) = document.get_element_by_id("planbom_canvas").and_then(|c| c.dyn_into::<web_sys::HtmlCanvasElement>().ok()) else { return };
+        // PlanBOM.html#parts opens straight into the part modeller
+        let hash = web_sys::window().and_then(|w| w.location().hash().ok()).unwrap_or_default();
+        let started = eframe::WebRunner::new()
+            .start(
+                canvas,
+                eframe::WebOptions::default(),
+                Box::new(move |cc| {
+                    let mut app = app::App::new(cc, None, None, None);
+                    if hash == "#parts" {
+                        app.start.open = false;
+                        app.part_edit();
+                    }
+                    Ok(Box::new(app))
+                }),
+            )
+            .await;
+        if let Some(el) = document.get_element_by_id("planbom_loading") {
+            match started {
+                Ok(()) => el.remove(),
+                Err(e) => el.set_inner_html(&format!("PlanBOM을 시작하지 못했습니다 (WebGL2가 필요합니다).<br>Could not start PlanBOM (WebGL2 is needed).<br><small>{e:?}</small>")),
+            }
+        }
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main() -> eframe::Result<()> {
+    let mut shot: Option<std::path::PathBuf> = None;
+    let mut open_file: Option<std::path::PathBuf> = None;
+    let mut demo: Option<String> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        if a == "--demo" {
+            // scripted walkthrough, only used together with --screenshot
+            demo = Some("draw".into());
+        } else if let Some(name) = a.strip_prefix("--demo=") {
+            demo = Some(name.to_string());
+        } else if a == "--screenshot" {
+            if let Some(p) = args.next() {
+                shot = Some(p.into());
+            }
+        } else if let Some(p) = a.strip_prefix("--screenshot=") {
+            shot = Some(p.into());
+        } else if !a.starts_with("--") {
+            open_file = Some(a.into());
+        }
+    }
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("PlanBOM")
+        .with_inner_size([1600.0, 900.0])
+        .with_min_inner_size([900.0, 560.0]);
+    if shot.is_some() {
+        viewport = viewport.with_active(false);
+        #[cfg(windows)]
+        {
+            viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom);
+        }
+    }
+
+    if shot.is_none() {
+        demo = None;
+    }
+
+    let run = |renderer: eframe::Renderer, shot: Option<std::path::PathBuf>, open_file: Option<std::path::PathBuf>, demo: Option<String>| {
+        #[allow(unused_mut)]
+        let mut options = eframe::NativeOptions { viewport: viewport.clone(), renderer, ..Default::default() };
+        // Direct3D 12 on Windows (WGPU_BACKEND can still pick another)
+        #[cfg(windows)]
+        if renderer == eframe::Renderer::Wgpu {
+            let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::default();
+            setup.instance_descriptor.backends = eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::DX12);
+            options.wgpu_options.wgpu_setup = setup.into();
+        }
+        #[cfg(target_os = "macos")]
+        if shot.is_some() {
+            options.event_loop_builder = Some(Box::new(|b| {
+                use eframe::egui_winit::winit::platform::macos::EventLoopBuilderExtMacOS;
+                b.with_activate_ignoring_other_apps(false);
+            }));
+        }
+        eframe::run_native("PlanBOM", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, shot, open_file, demo)))))
+    };
+
+    // Draw with wgpu: the OpenGL window stayed blank (white) on some graphics drivers.
+    // If wgpu can't start, use OpenGL. PLANBOM_RENDERER=gl picks OpenGL directly.
+    let want_gl = std::env::var("PLANBOM_RENDERER").is_ok_and(|v| v.eq_ignore_ascii_case("gl") || v.eq_ignore_ascii_case("opengl"));
+    if !want_gl {
+        match run(eframe::Renderer::Wgpu, shot.clone(), open_file.clone(), demo.clone()) {
+            Err(eframe::Error::Wgpu(e)) => eprintln!("wgpu could not start ({e}); drawing with OpenGL instead"),
+            other => return other,
+        }
+    }
+    run(eframe::Renderer::Glow, shot, open_file, demo)
+}

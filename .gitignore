@@ -1,0 +1,4 @@
+# build output
+/target/
+# test pictures made by --screenshot / --demo runs
+/shots/

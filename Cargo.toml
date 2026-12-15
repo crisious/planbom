@@ -1,0 +1,55 @@
+[package]
+name = "bom_like_plan"
+version = "0.1.0"
+edition = "2021"
+description = "Floor plan / MEP layout tool with a ribbon interface, 3D view and quantity (BOM) schedules"
+
+[[bin]]
+name = "bom_like_plan"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "=0.31.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+png = "0.18"
+# decoding Korean (CP949) and other code-page text inside older DWG/DXF files
+encoding_rs = "0.8"
+
+# desktop: native file dialogs
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rfd = "0.15"
+# desktop: draw through wgpu (Direct3D 12 on Windows). The OpenGL window stayed
+# blank (white) with some graphics drivers; OpenGL is kept as the fallback.
+eframe = { version = "=0.31.1", features = ["wgpu"] }
+# desktop: calling Claude for the AI BOM draft (HTTPS through the system's own TLS)
+ureq = { version = "2", default-features = false, features = ["native-tls"] }
+native-tls = "0.2"
+
+# Direct3D 12 for wgpu (eframe only switches on Metal and WebGPU)
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "24.0", default-features = false, features = ["dx12"] }
+
+# web page (WebAssembly): browser file upload/download
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "HtmlInputElement", "HtmlAnchorElement", "FileList", "File", "Blob", "Url", "Node", "Location", "Storage", "Request", "RequestInit", "Headers", "Response"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+
+# smaller download for the web page (build with --profile web)
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
