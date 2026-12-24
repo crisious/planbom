@@ -155,6 +155,10 @@ impl<'a> Pen<'a> {
         }
     }
     fn visible(&self, pts: &[P2]) -> bool {
+        self.on_screen(pts).is_some()
+    }
+    /// The box of some points on the screen, when they are in or near the view.
+    fn on_screen(&self, pts: &[P2]) -> Option<Rect> {
         let mut lo = pos2(f32::MAX, f32::MAX);
         let mut hi = pos2(f32::MIN, f32::MIN);
         for p in pts {
@@ -162,7 +166,185 @@ impl<'a> Pen<'a> {
             lo = lo.min(s);
             hi = hi.max(s);
         }
-        Rect::from_min_max(lo, hi).expand(40.0).intersects(self.r)
+        let b = Rect::from_min_max(lo, hi);
+        b.expand(40.0).intersects(self.r).then_some(b)
+    }
+}
+
+/// From this many elements on, picking and snapping look them up in a `PlanIndex`.
+const INDEX_FROM: usize = 5000;
+
+/// Where the elements lie in the plan, by squares of the ground, so that picking and snapping
+/// look only at those near the pointer: a large model built into elements has hundreds of
+/// thousands of them. Made again whenever the project changes.
+#[derive(Default)]
+pub struct PlanIndex {
+    rev: u64,
+    n: usize,
+    min: P2,
+    cell: f32,
+    w: usize,
+    h: usize,
+    /// elements of square k: `items[starts[k]..starts[k + 1]]`
+    starts: Vec<u32>,
+    items: Vec<u32>,
+    /// elements looked at every time: large ones, and those picked by more than their outline
+    always: Vec<u32>,
+}
+
+impl PlanIndex {
+    fn build(p: &Project, rev: u64) -> PlanIndex {
+        let mut boxes: Vec<Option<(P2, P2)>> = Vec::with_capacity(p.elements.len());
+        let (mut lo, mut hi) = (p2(f32::MAX, f32::MAX), p2(f32::MIN, f32::MIN));
+        for e in &p.elements {
+            // doors are picked near their swing, rooms by their tag, grids by their bubbles
+            let extra = match &e.kind {
+                Kind::Pipe { dia, .. } => dia * 0.5 + 1.0,
+                Kind::Sprinkler { .. } => 25.0,
+                Kind::Wall { .. } | Kind::Column { .. } | Kind::Duct { .. } | Kind::Tray { .. } | Kind::Terminal { .. } | Kind::Equip { .. } | Kind::Panel { .. } | Kind::Light { .. } => 1.0,
+                _ => {
+                    boxes.push(None);
+                    continue;
+                }
+            };
+            let pts = p.elem_points(e);
+            let mut b = (p2(f32::MAX, f32::MAX), p2(f32::MIN, f32::MIN));
+            for q in &pts {
+                b = (p2(b.0.x.min(q.x), b.0.y.min(q.y)), p2(b.1.x.max(q.x), b.1.y.max(q.y)));
+            }
+            if pts.is_empty() || !(b.0.x.is_finite() && b.0.y.is_finite() && b.1.x.is_finite() && b.1.y.is_finite()) {
+                boxes.push(None);
+                continue;
+            }
+            let b = (b.0 - p2(extra, extra), b.1 + p2(extra, extra));
+            lo = p2(lo.x.min(b.0.x), lo.y.min(b.0.y));
+            hi = p2(hi.x.max(b.1.x), hi.y.max(b.1.y));
+            boxes.push(Some(b));
+        }
+        let size = (hi.x - lo.x).max(hi.y - lo.y).max(1.0);
+        let cell = (size / 1024.0).max(500.0);
+        let (w, h) = if lo.x <= hi.x { (((hi.x - lo.x) / cell) as usize + 1, ((hi.y - lo.y) / cell) as usize + 1) } else { (1, 1) };
+        let at = |b: &(P2, P2)| (((b.0.x - lo.x) / cell) as usize, ((b.0.y - lo.y) / cell) as usize, (((b.1.x - lo.x) / cell) as usize).min(w - 1), (((b.1.y - lo.y) / cell) as usize).min(h - 1));
+        let mut always = vec![];
+        let mut count = vec![0u32; w * h + 1];
+        for (i, b) in boxes.iter().enumerate() {
+            match b {
+                Some(b) => {
+                    let (x0, y0, x1, y1) = at(b);
+                    if (x1 - x0 + 1) * (y1 - y0 + 1) > 64 {
+                        always.push(i as u32);
+                        continue;
+                    }
+                    for y in y0..=y1 {
+                        for x in x0..=x1 {
+                            count[y * w + x] += 1;
+                        }
+                    }
+                }
+                None => always.push(i as u32),
+            }
+        }
+        let mut starts = Vec::with_capacity(w * h + 1);
+        let mut sum = 0u32;
+        for c in &count {
+            starts.push(sum);
+            sum += c;
+        }
+        let mut fill = starts.clone();
+        let mut items = vec![0u32; sum as usize];
+        let big: std::collections::HashSet<u32> = always.iter().copied().collect();
+        for (i, b) in boxes.iter().enumerate() {
+            let Some(b) = b else { continue };
+            if big.contains(&(i as u32)) {
+                continue;
+            }
+            let (x0, y0, x1, y1) = at(b);
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let k = y * w + x;
+                    items[fill[k] as usize] = i as u32;
+                    fill[k] += 1;
+                }
+            }
+        }
+        PlanIndex { rev, n: p.elements.len(), min: lo, cell, w, h, starts, items, always }
+    }
+
+    /// Elements that may come within `lo..hi`, in the order of the project; None: look at all.
+    fn near(&self, lo: P2, hi: P2) -> Option<Vec<u32>> {
+        let cx = |x: f32| ((x - self.min.x) / self.cell).floor().clamp(0.0, self.w as f32 - 1.0) as usize;
+        let cy = |y: f32| ((y - self.min.y) / self.cell).floor().clamp(0.0, self.h as f32 - 1.0) as usize;
+        let (x0, x1, y0, y1) = (cx(lo.x), cx(hi.x), cy(lo.y), cy(hi.y));
+        // zoomed far out the pointer covers much of the plan
+        if (x1 - x0 + 1) * (y1 - y0 + 1) * 8 > self.w * self.h {
+            return None;
+        }
+        let mut v = self.always.clone();
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let k = y * self.w + x;
+                v.extend_from_slice(&self.items[self.starts[k] as usize..self.starts[k + 1] as usize]);
+            }
+        }
+        v.sort_unstable();
+        v.dedup();
+        Some(v)
+    }
+}
+
+/// Smaller than this on the screen (pixels), an element is drawn as a dot.
+const TINY: f32 = 2.5;
+/// Smaller than this, a box is drawn without its cross and its name.
+const SMALL: f32 = 8.0;
+/// Size of a dot (pixels).
+const DOT: f32 = 2.0;
+
+fn tiny(b: Rect) -> bool {
+    b.width() < TINY && b.height() < TINY
+}
+
+/// Elements too small on the screen to be told apart: one dot for each spot of the screen they
+/// lie on, all of them one shape. A large model built into elements has hundreds of thousands
+/// of them, and drawn one by one they would be millions of points to draw.
+struct Dots {
+    min: Pos2,
+    w: usize,
+    h: usize,
+    cells: Vec<Color32>,
+    n: usize,
+}
+
+impl Dots {
+    fn new(r: Rect) -> Dots {
+        let (w, h) = ((r.width() / DOT).ceil().max(1.0) as usize, (r.height() / DOT).ceil().max(1.0) as usize);
+        Dots { min: r.min, w, h, cells: vec![], n: 0 }
+    }
+
+    fn put(&mut self, p: Pos2, c: Color32) {
+        let (x, y) = ((p.x - self.min.x) / DOT, (p.y - self.min.y) / DOT);
+        if !(x >= 0.0 && y >= 0.0 && (x as usize) < self.w && (y as usize) < self.h) {
+            return;
+        }
+        if self.cells.is_empty() {
+            self.cells = vec![Color32::TRANSPARENT; self.w * self.h];
+        }
+        let k = y as usize * self.w + x as usize;
+        self.n += (self.cells[k] == Color32::TRANSPARENT) as usize;
+        self.cells[k] = c;
+    }
+
+    fn paint(&self, painter: &Painter) {
+        if self.n == 0 {
+            return;
+        }
+        let mut m = egui::Mesh::default();
+        m.reserve_vertices(self.n * 4);
+        m.reserve_triangles(self.n * 2);
+        for (k, c) in self.cells.iter().enumerate().filter(|(_, c)| **c != Color32::TRANSPARENT) {
+            let p = self.min + vec2((k % self.w) as f32 * DOT, (k / self.w) as f32 * DOT);
+            m.add_colored_rect(Rect::from_min_size(p, vec2(DOT, DOT)), *c);
+        }
+        painter.add(Shape::mesh(m));
     }
 }
 
@@ -302,13 +484,35 @@ impl App {
         Some(r)
     }
 
+    /// Keep the index of where elements lie up to date (large projects only).
+    pub fn ensure_plan_index(&mut self) {
+        let n = self.proj.elements.len();
+        if n < INDEX_FROM {
+            if self.plan_index.n != 0 {
+                self.plan_index = PlanIndex::default();
+            }
+        } else if self.plan_index.rev != self.rev || self.plan_index.n != n {
+            self.plan_index = PlanIndex::build(&self.proj, self.rev);
+        }
+    }
+
+    /// The elements that may lie within `lo..hi` of the plan, in the project's order.
+    fn near_in_plan(&self, lo: P2, hi: P2) -> Vec<&Element> {
+        let ix = &self.plan_index;
+        let fresh = ix.n == self.proj.elements.len() && ix.rev == self.rev && ix.n >= INDEX_FROM;
+        match fresh.then(|| ix.near(lo, hi)).flatten() {
+            Some(v) => v.iter().filter_map(|i| self.proj.elements.get(*i as usize)).collect(),
+            None => self.proj.elements.iter().collect(),
+        }
+    }
+
     pub fn pick(&self, w: P2) -> Option<u64> {
         let scale = self.plan_cam.scale;
         let tol = 6.0 / scale;
         // Closest element wins; the category priority (doors over walls, diffusers
         // over ducts...) only breaks near-ties of a few pixels.
         let mut best: Option<(f32, u64)> = None;
-        for e in self.proj.elements.iter().filter(|e| self.visible_in_plan(e)) {
+        for e in self.near_in_plan(w - p2(tol, tol), w + p2(tol, tol)).into_iter().filter(|e| self.visible_in_plan(e)) {
             if let Some((d, pr)) = self.hit(e, w) {
                 if d <= tol {
                     let score = d * scale - pr as f32 * 0.6;
@@ -351,7 +555,9 @@ impl App {
         let mut consider = |p: P2, kind: SnapKind, prio: f32, id: Option<u64>| consider_on(p, kind, prio, id, None, "");
         let lvl = self.level();
         let mut grids: Vec<(P2, P2)> = vec![];
-        for e in self.proj.elements.iter() {
+        // the elements near the pointer, and all grids (they cross one another): the index
+        // always gives those
+        for e in self.near_in_plan(w - p2(tol, tol), w + p2(tol, tol)) {
             if exclude.contains(&e.id) || !self.visible_in_plan(e) {
                 continue;
             }
@@ -680,7 +886,7 @@ impl App {
         }
     }
 
-    fn copy_selection(&mut self, dv: P2) {
+    pub(crate) fn copy_selection(&mut self, dv: P2) {
         let sel = self.sel.clone();
         let mut map = std::collections::HashMap::new();
         let originals: Vec<Element> = self.proj.elements.iter().filter(|e| sel.contains(&e.id)).cloned().collect();
@@ -894,12 +1100,18 @@ impl App {
         self.plan_input(ui, rect, &resp);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, Color32::WHITE);
+        crate::drawcheck::lap("before plan");
         // linked models and CAD drawings sit under the project's own elements
         self.nw_paint_plan(&painter, rect);
         self.draw_underlays(&painter, rect);
+        crate::drawcheck::lap("plan model");
         self.draw_plan(&painter, rect);
+        crate::drawcheck::lap("plan elements");
         self.draw_cad_qty(&painter, rect);
         self.draw_overlay(&painter, rect);
+        self.paint_clashes_plan(&painter, rect);
+        self.paint_airflow_plan(&painter, rect);
+        self.paint_array_preview(&painter, rect);
         self.nav_bar(ui, rect);
         self.text_popup(ui, rect);
 
@@ -1206,6 +1418,7 @@ impl App {
         let els: Vec<&Element> = self.proj.elements.iter().filter(|e| self.visible_in_plan(e)).collect();
         let detail = v.detail;
         let black = Color32::from_rgb(0x10, 0x10, 0x10);
+        let mut dots = Dots::new(rect);
 
         // room colour fill when selected/hovered
         for e in els.iter().filter(|e| e.cat() == Cat::Room) {
@@ -1346,11 +1559,18 @@ impl App {
         for e in els.iter().filter(|e| e.cat() == Cat::Column) {
             if let Kind::Column { p, w, d, .. } = &e.kind {
                 let q = rect_corners(*p, *w, *d, 0.0);
+                let Some(b) = pen.on_screen(&q) else { continue };
                 let c = self.elem_color(e, Color32::from_rgb(0x30, 0x30, 0x30));
+                if tiny(b) {
+                    dots.put(b.center(), c);
+                    continue;
+                }
                 let fill = if self.sel.contains(&e.id) { mix(Color32::from_rgb(0x90, 0x90, 0x90), theme::SEL, 0.4) } else if v.is_halftone(Cat::Column) { Color32::from_rgb(0xD0, 0xD0, 0xD0) } else { Color32::from_rgb(0x8A, 0x8A, 0x8A) };
                 pen.poly(&q, fill, Stroke::new(1.2, c));
-                pen.line(q[0], q[2], Stroke::new(0.8, c));
-                pen.line(q[1], q[3], Stroke::new(0.8, c));
+                if b.width().max(b.height()) >= SMALL {
+                    pen.line(q[0], q[2], Stroke::new(0.8, c));
+                    pen.line(q[1], q[3], Stroke::new(0.8, c));
+                }
             }
         }
 
@@ -1359,10 +1579,12 @@ impl App {
             if let Kind::Tray { a, b, w, .. } = &e.kind {
                 let (ea, eb) = self.joins.ext.get(&e.id).copied().unwrap_or((0.0, 0.0));
                 let q = band(*a, *b, *w, ea, eb);
-                if !pen.visible(&q) {
+                let Some(bx) = pen.on_screen(&q) else { continue };
+                let c = self.elem_color(e, Color32::from_rgb(0xB0, 0x60, 0x10));
+                if tiny(bx) {
+                    dots.put(bx.center(), c);
                     continue;
                 }
-                let c = self.elem_color(e, Color32::from_rgb(0xB0, 0x60, 0x10));
                 if detail == Detail::Coarse {
                     pen.line(*a, *b, Stroke::new(2.0, c));
                     continue;
@@ -1418,7 +1640,12 @@ impl App {
         // pipes
         for e in els.iter().filter(|e| e.cat() == Cat::Pipe) {
             if let Kind::Pipe { a, b, dia, sys, .. } = &e.kind {
+                let Some(bx) = pen.on_screen(&[*a, *b]) else { continue };
                 let c = self.elem_color(e, sys.color());
+                if tiny(bx) {
+                    dots.put(bx.center(), c);
+                    continue;
+                }
                 let wpx = pen.px(*dia);
                 if detail == Detail::Fine && wpx > 4.0 {
                     let q = band(*a, *b, *dia, 0.0, 0.0);
@@ -1439,10 +1666,12 @@ impl App {
             match &e.kind {
                 Kind::Terminal { p, size, sys, flow, .. } => {
                     let q = rect_corners(*p, *size, *size, 0.0);
-                    if !pen.visible(&q) {
+                    let Some(b) = pen.on_screen(&q) else { continue };
+                    let c = self.elem_color(e, sys.line());
+                    if tiny(b) {
+                        dots.put(b.center(), c);
                         continue;
                     }
-                    let c = self.elem_color(e, sys.line());
                     let inner = rect_corners(*p, size * 0.55, size * 0.55, 0.0);
                     pen.poly(&q, Color32::from_rgb(0xF6, 0xF6, 0xFF), Stroke::new(1.2, c));
                     pen.poly(&inner, mix(sys.fill(), Color32::WHITE, 0.3), Stroke::new(1.0, c));
@@ -1482,10 +1711,12 @@ impl App {
                 Kind::Equip { p, w, d, rot, name, et: EquipType::Custom(pid), .. } => {
                     // modelled part: its faces seen from above, lowest first
                     let q = rect_corners(*p, *w, *d, *rot);
-                    if !pen.visible(&q) {
+                    let Some(b) = pen.on_screen(&q) else { continue };
+                    let c = self.elem_color(e, Color32::from_rgb(0x2E, 0x5E, 0x3A));
+                    if tiny(b) {
+                        dots.put(b.center(), c);
                         continue;
                     }
-                    let c = self.elem_color(e, Color32::from_rgb(0x2E, 0x5E, 0x3A));
                     let paper = Color32::from_rgb(0xEE, 0xF4, 0xEC);
                     match crate::parts::cached(*pid).filter(|m| !m.empty) {
                         Some(mesh) if pen.px(w.max(*d)) > 8.0 => {
@@ -1508,11 +1739,16 @@ impl App {
                 }
                 Kind::Equip { p, w, d, rot, name, .. } => {
                     let q = rect_corners(*p, *w, *d, *rot);
-                    if !pen.visible(&q) {
+                    let Some(b) = pen.on_screen(&q) else { continue };
+                    let c = self.elem_color(e, Color32::from_rgb(0x2E, 0x5E, 0x3A));
+                    if tiny(b) {
+                        dots.put(b.center(), c);
                         continue;
                     }
-                    let c = self.elem_color(e, Color32::from_rgb(0x2E, 0x5E, 0x3A));
                     pen.poly(&q, Color32::from_rgb(0xEE, 0xF4, 0xEC), Stroke::new(1.4, c));
+                    if b.width().max(b.height()) < SMALL {
+                        continue;
+                    }
                     pen.line(q[0], q[2], Stroke::new(0.7, mix(c, Color32::WHITE, 0.4)));
                     pen.line(q[1], q[3], Stroke::new(0.7, mix(c, Color32::WHITE, 0.4)));
                     let fit = readable(pen.px(self.anno(2.5)), 8.0).filter(|ts| *ts <= pen.px(w.min(*d)) * 0.9);
@@ -1524,7 +1760,12 @@ impl App {
                 }
                 Kind::Panel { p, w, d, rot, name, .. } => {
                     let q = rect_corners(*p, *w, *d, *rot);
+                    let Some(b) = pen.on_screen(&q) else { continue };
                     let c = self.elem_color(e, Color32::from_rgb(0x9A, 0x1E, 0x1E));
+                    if tiny(b) {
+                        dots.put(b.center(), c);
+                        continue;
+                    }
                     pen.poly(&q, Color32::WHITE, Stroke::new(1.4, c));
                     pen.poly(&[q[0], q[1], q[2]], mix(c, Color32::WHITE, 0.2), Stroke::NONE);
                     if let Some(ts) = readable(pen.px(self.anno(2.0)), 7.5) {
@@ -1533,17 +1774,24 @@ impl App {
                 }
                 Kind::Light { p, w, d, rot, .. } => {
                     let q = rect_corners(*p, *w, *d, *rot);
-                    if !pen.visible(&q) {
+                    let Some(b) = pen.on_screen(&q) else { continue };
+                    let c = self.elem_color(e, Color32::from_rgb(0xB0, 0x82, 0x00));
+                    if tiny(b) {
+                        dots.put(b.center(), c);
                         continue;
                     }
-                    let c = self.elem_color(e, Color32::from_rgb(0xB0, 0x82, 0x00));
                     pen.poly(&q, Color32::from_rgb(0xFF, 0xFB, 0xE6), Stroke::new(1.0, c));
-                    pen.line(q[0], q[2], Stroke::new(0.7, c));
-                    pen.line(q[1], q[3], Stroke::new(0.7, c));
+                    if b.width().max(b.height()) >= SMALL {
+                        pen.line(q[0], q[2], Stroke::new(0.7, c));
+                        pen.line(q[1], q[3], Stroke::new(0.7, c));
+                    }
                 }
                 Kind::Sprinkler { p, .. } => {
                     let c = self.elem_color(e, Color32::from_rgb(0xD0, 0x10, 0x10));
                     let r = 110.0f32.max(pen.mm(2.5));
+                    if !pen.visible(&[*p - p2(r, r), *p + p2(r, r)]) {
+                        continue;
+                    }
                     pen.circle(*p, r, Color32::WHITE, Stroke::new(1.2, c));
                     pen.line(*p + p2(-r, 0.0), *p + p2(r, 0.0), Stroke::new(1.0, c));
                     pen.line(*p + p2(0.0, -r), *p + p2(0.0, r), Stroke::new(1.0, c));
@@ -1551,6 +1799,7 @@ impl App {
                 _ => {}
             }
         }
+        dots.paint(painter);
 
         // duct size tags
         if detail == Detail::Fine && self.tags_on {
@@ -1628,9 +1877,12 @@ impl App {
 
         // open ends warning markers (only when checking)
         if self.check_open {
-            for (_, p) in self.joins.open_ends.iter() {
+            // those of this level, as the check's window lists them
+            for (_, p, _) in self.check_list.iter().filter(|c| c.1 == self.level()).flat_map(|c| c.2.iter()) {
                 let sp = pen.s(*p);
-                painter.circle_stroke(sp, 7.0, Stroke::new(2.0, Color32::from_rgb(0xE0, 0x80, 0x00)));
+                if rect.expand(10.0).contains(sp) {
+                    painter.circle_stroke(sp, 7.0, Stroke::new(2.0, Color32::from_rgb(0xE0, 0x80, 0x00)));
+                }
             }
         }
     }

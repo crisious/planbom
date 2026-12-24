@@ -1024,7 +1024,347 @@ fn sys_label(e: &Element) -> String {
     }
 }
 
+/// Boxes in the cells of grids, to find the ones near a place without looking at all of
+/// them. A box goes in the finest grid where it lies over few cells; each next grid has
+/// cells 8 times as large.
+pub(crate) struct BoxGrid {
+    n: usize,
+    min: P2,
+    levels: Vec<GridLevel>,
+    /// Boxes without a sensible place (not finite): near every place
+    always: Vec<u32>,
+}
+
+struct GridLevel {
+    cell: f32,
+    w: usize,
+    h: usize,
+    /// Where the boxes of each cell start in `items` (one more than there are cells)
+    starts: Vec<u32>,
+    items: Vec<u32>,
+}
+
+impl GridLevel {
+    /// The cell a place falls in; places outside fall in the cells at the edge.
+    fn at(&self, min: P2, p: P2) -> (usize, usize) {
+        let f = |v: f32, n: usize| ((v / self.cell).floor().max(0.0) as usize).min(n - 1);
+        (f(p.x - min.x, self.w), f(p.y - min.y, self.h))
+    }
+
+    /// The cells a box lies over: (lowest x, lowest y, highest x, highest y).
+    fn span(&self, min: P2, lo: P2, hi: P2) -> (usize, usize, usize, usize) {
+        let ((x0, y0), (x1, y1)) = (self.at(min, lo), self.at(min, hi));
+        (x0, y0, x1.max(x0), y1.max(y0))
+    }
+
+    fn cell(&self, x: usize, y: usize) -> &[u32] {
+        let c = y * self.w + x;
+        &self.items[self.starts[c] as usize..self.starts[c + 1] as usize]
+    }
+}
+
+impl BoxGrid {
+    /// The most cells a box lies over in its grid.
+    const WIDE: usize = 64;
+
+    /// `boxes` are (lowest corner, highest corner).
+    pub(crate) fn new(boxes: &[(P2, P2)]) -> Self {
+        let n = boxes.len();
+        let fine = |(a, b): &(P2, P2)| a.x.is_finite() && a.y.is_finite() && b.x.is_finite() && b.y.is_finite();
+        let mut lo = P2 { x: f32::MAX, y: f32::MAX };
+        let mut hi = P2 { x: f32::MIN, y: f32::MIN };
+        let mut todo: Vec<u32> = vec![];
+        let mut always: Vec<u32> = vec![];
+        for (i, bx) in boxes.iter().enumerate() {
+            if fine(bx) {
+                lo = P2 { x: lo.x.min(bx.0.x), y: lo.y.min(bx.0.y) };
+                hi = P2 { x: hi.x.max(bx.1.x), y: hi.y.max(bx.1.y) };
+                todo.push(i as u32);
+            } else {
+                always.push(i as u32);
+            }
+        }
+        let mut g = BoxGrid { n, min: lo, levels: vec![], always };
+        if todo.is_empty() {
+            return g;
+        }
+        let (sx, sy) = ((hi.x - lo.x).max(0.0), (hi.y - lo.y).max(0.0));
+        // about one box a cell, at most 1024 cells a side
+        let mut cell = (sx.max(1.0) * sy.max(1.0) / todo.len() as f32).sqrt().max(sx / 1024.0).max(sy / 1024.0).max(100.0);
+        while !todo.is_empty() {
+            let (w, h) = ((sx / cell) as usize + 1, (sy / cell) as usize + 1);
+            let mut lv = GridLevel { cell, w, h, starts: vec![0; w * h + 1], items: vec![] };
+            // the boxes over few cells go in this grid, the others in the next
+            let mut here = vec![];
+            let mut rest = vec![];
+            for i in todo {
+                let (a, b) = boxes[i as usize];
+                let s = lv.span(g.min, a, b);
+                if (s.2 + 1 - s.0) * (s.3 + 1 - s.1) <= Self::WIDE || (w <= 2 && h <= 2) {
+                    for y in s.1..=s.3 {
+                        for x in s.0..=s.2 {
+                            lv.starts[y * w + x + 1] += 1;
+                        }
+                    }
+                    here.push((i, s));
+                } else {
+                    rest.push(i);
+                }
+            }
+            for k in 1..lv.starts.len() {
+                lv.starts[k] += lv.starts[k - 1];
+            }
+            let mut next = lv.starts.clone();
+            lv.items = vec![0; lv.starts[w * h] as usize];
+            for (i, s) in here {
+                for y in s.1..=s.3 {
+                    for x in s.0..=s.2 {
+                        let c = y * w + x;
+                        lv.items[next[c] as usize] = i;
+                        next[c] += 1;
+                    }
+                }
+            }
+            g.levels.push(lv);
+            todo = rest;
+            cell *= 8.0;
+        }
+        g
+    }
+
+    /// The boxes that may hold a place, each once, the lowest numbers first.
+    fn near_point(&self, p: P2, out: &mut Vec<u32>) {
+        out.clear();
+        out.extend_from_slice(&self.always);
+        for lv in &self.levels {
+            let (x, y) = lv.at(self.min, p);
+            out.extend_from_slice(lv.cell(x, y));
+        }
+        out.sort_unstable();
+    }
+
+    /// The boxes that may meet a box, some more than once.
+    pub(crate) fn near_box(&self, lo: P2, hi: P2, out: &mut Vec<u32>) {
+        out.clear();
+        out.extend_from_slice(&self.always);
+        for lv in &self.levels {
+            let s = lv.span(self.min, lo, hi);
+            if (s.2 + 1 - s.0) * (s.3 + 1 - s.1) > (lv.w * lv.h / 4).max(Self::WIDE) {
+                // most of the grid: all of them
+                out.clear();
+                out.extend(0..self.n as u32);
+                return;
+            }
+            for y in s.1..=s.3 {
+                for x in s.0..=s.2 {
+                    out.extend_from_slice(lv.cell(x, y));
+                }
+            }
+        }
+    }
+}
+
+/// A box around a place, `r` out on every side.
+fn around(p: P2, r: f32) -> (P2, P2) {
+    (P2 { x: p.x - r, y: p.y - r }, P2 { x: p.x + r, y: p.y + r })
+}
+
+/// Where line elements meet: the corners to close, the fittings and the open ends. Only
+/// elements near each other are compared, so that it stays quick with hundreds of thousands
+/// of them (built from a large model); it gives what comparing all of them would.
 pub fn compute_joins(proj: &Project) -> Joins {
+    let mut out = Joins::default();
+    // line elements by (level, category), in a fixed order
+    let mut groups: std::collections::BTreeMap<(usize, Cat), Vec<usize>> = Default::default();
+    for (i, e) in proj.elements.iter().enumerate() {
+        let c = e.cat();
+        if matches!(c, Cat::Wall | Cat::Duct | Cat::Pipe | Cat::Tray) && e.ends().is_some() {
+            groups.entry((e.level, c)).or_default().push(i);
+        }
+    }
+    // point elements that terminate ducts/pipes (terminals, equipment), by level
+    let mut terminators: HashMap<usize, Vec<(P2, f32)>> = HashMap::new();
+    for e in &proj.elements {
+        let t = match &e.kind {
+            Kind::Terminal { p, size, .. } => (*p, *size * 0.75),
+            Kind::Equip { p, w, d, .. } => (*p, w.max(*d) * 0.75),
+            Kind::Sprinkler { p, .. } => (*p, 150.0),
+            Kind::Light { p, w, .. } => (*p, *w),
+            Kind::Panel { p, w, d, .. } => (*p, w.max(*d)),
+            _ => continue,
+        };
+        terminators.entry(e.level).or_default().push(t);
+    }
+    let term_grids: HashMap<usize, BoxGrid> = terminators.iter().map(|(l, ts)| (*l, BoxGrid::new(&ts.iter().map(|(p, r)| around(*p, r.max(0.0) + 1.0)).collect::<Vec<_>>()))).collect();
+    let mut near: Vec<u32> = vec![];
+
+    for ((level, cat), idxs) in &groups {
+        // nodes for fittings: (point, list of (element idx, is_end, dir out))
+        struct Node {
+            p: P2,
+            items: Vec<(usize, bool, P2)>,
+        }
+        let mut nodes: Vec<Node> = vec![];
+        // the nodes by cells of 16 mm: one within JOIN_TOL is in the cell of a point or next to it
+        let mut node_cells: HashMap<(i64, i64), Vec<u32>> = HashMap::new();
+        let node_cell = |p: P2| ((p.x / 16.0).floor() as i64, (p.y / 16.0).floor() as i64);
+        // the elements of the group, each with the box where an end can meet it
+        let ends: Vec<(P2, P2)> = idxs.iter().map(|&i| proj.elements[i].ends().unwrap()).collect();
+        let grid = BoxGrid::new(
+            &idxs
+                .iter()
+                .zip(&ends)
+                .map(|(&i, (a, b))| {
+                    let r = (proj.elements[i].width() * 0.5).max(0.0) + JOIN_TOL + 1.0;
+                    (P2 { x: a.x.min(b.x) - r, y: a.y.min(b.y) - r }, P2 { x: a.x.max(b.x) + r, y: a.y.max(b.y) + r })
+                })
+                .collect::<Vec<_>>(),
+        );
+        let no_terms = BoxGrid::new(&[]);
+        let terms = term_grids.get(level).unwrap_or(&no_terms);
+        let level_terms: &[(P2, f32)] = terminators.get(level).map_or(&[], |v| v.as_slice());
+        for (gi, &i) in idxs.iter().enumerate() {
+            let e = &proj.elements[i];
+            let (a, b) = ends[gi];
+            let dir = (b - a).norm();
+            let mut ext = (0.0f32, 0.0f32);
+            for (end_i, (p, out_dir)) in [(a, -dir), (b, dir)].into_iter().enumerate() {
+                let mut connected = false;
+                grid.near_point(p, &mut near);
+                for &gj in &near {
+                    let gj = gj as usize;
+                    if gj == gi {
+                        continue;
+                    }
+                    let o = &proj.elements[idxs[gj]];
+                    let (oa, ob) = ends[gj];
+                    let odir = (ob - oa).norm();
+                    let half = o.width() * 0.5;
+                    if p.dist(oa) < JOIN_TOL || p.dist(ob) < JOIN_TOL {
+                        connected = true;
+                        let cosang = dir.dot(odir).abs();
+                        if cosang < 0.97 {
+                            let v = if end_i == 0 { &mut ext.0 } else { &mut ext.1 };
+                            *v = v.max(half);
+                        }
+                    } else {
+                        let (q, k) = seg_closest(p, oa, ob);
+                        if k > 0.001 && k < 0.999 && p.dist(q) <= half + JOIN_TOL {
+                            connected = true;
+                            let v = if end_i == 0 { &mut ext.0 } else { &mut ext.1 };
+                            *v = v.max(half - p.dist(q)).max(0.0);
+                        }
+                    }
+                }
+                if *cat != Cat::Wall {
+                    // register node: the first one made within JOIN_TOL
+                    let (cx, cy) = node_cell(p);
+                    let mut found: Option<u32> = None;
+                    for dy in -1i64..=1 {
+                        for dx in -1i64..=1 {
+                            let Some(list) = node_cells.get(&(cx.saturating_add(dx), cy.saturating_add(dy))) else { continue };
+                            for &k in list {
+                                if nodes[k as usize].p.dist(p) < JOIN_TOL && found.is_none_or(|f| k < f) {
+                                    found = Some(k);
+                                }
+                            }
+                        }
+                    }
+                    match found {
+                        Some(k) => nodes[k as usize].items.push((i, true, out_dir)),
+                        None => {
+                            node_cells.entry((cx, cy)).or_default().push(nodes.len() as u32);
+                            nodes.push(Node { p, items: vec![(i, true, out_dir)] });
+                        }
+                    }
+                    if !connected {
+                        let r = e.width().max(0.0) + 1.0;
+                        let (lo, hi) = around(p, r);
+                        terms.near_box(lo, hi, &mut near);
+                        let ends_at_terminal = near.iter().any(|k| {
+                            let (tp, r) = level_terms[*k as usize];
+                            tp.dist(p) <= r + e.width()
+                        });
+                        if !ends_at_terminal {
+                            out.open_ends.push((e.id, p));
+                        }
+                    }
+                }
+            }
+            out.ext.insert(e.id, ext);
+        }
+        if *cat == Cat::Wall {
+            continue;
+        }
+        // pass-through connections (an end that lands on another element's middle)
+        for n in nodes.iter_mut() {
+            grid.near_point(n.p, &mut near);
+            for &gj in &near {
+                let j = idxs[gj as usize];
+                let o = &proj.elements[j];
+                let (oa, ob) = ends[gj as usize];
+                let (q, k) = seg_closest(n.p, oa, ob);
+                if k > 0.001 && k < 0.999 && n.p.dist(q) <= o.width() * 0.5 + JOIN_TOL {
+                    let od = (ob - oa).norm();
+                    n.items.push((j, false, od));
+                    n.items.push((j, false, -od));
+                }
+            }
+        }
+        for n in &nodes {
+            let count = n.items.len();
+            if count < 2 {
+                continue;
+            }
+            let main = n
+                .items
+                .iter()
+                .map(|(i, _, _)| *i)
+                .max_by(|x, y| proj.elements[*x].width().total_cmp(&proj.elements[*y].width()))
+                .unwrap();
+            let kind = match count {
+                2 => {
+                    let d0 = n.items[0].2;
+                    let d1 = n.items[1].2;
+                    if d0.dot(d1) < -0.97 {
+                        let w0 = proj.elements[n.items[0].0].width();
+                        let w1 = proj.elements[n.items[1].0].width();
+                        let s0 = size_label(&proj.elements[n.items[0].0]);
+                        let s1 = size_label(&proj.elements[n.items[1].0]);
+                        if (w0 - w1).abs() > 0.5 || s0 != s1 {
+                            Some(FitKind::Transition)
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some(FitKind::Elbow)
+                    }
+                }
+                3 => Some(FitKind::Tee),
+                _ => Some(FitKind::Cross),
+            };
+            if let Some(kind) = kind {
+                let me = &proj.elements[main];
+                let mut ids: Vec<u64> = n.items.iter().map(|(i, _, _)| proj.elements[*i].id).collect();
+                ids.dedup();
+                out.fittings.push(Fitting {
+                    p: n.p,
+                    level: *level,
+                    cat: *cat,
+                    kind,
+                    size: size_label(me),
+                    sys: sys_label(me),
+                    ids,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The first way of finding joins, comparing every pair: what `compute_joins` must give.
+#[cfg(test)]
+fn compute_joins_slow(proj: &Project) -> Joins {
     let mut out = Joins::default();
     // group line elements by (level, category)
     let mut groups: HashMap<(usize, Cat), Vec<usize>> = HashMap::new();
@@ -1199,5 +1539,97 @@ pub fn fmt_len(mm: f32) -> String {
         format!("-{}", out)
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What joins say, in a fixed order.
+    fn said(j: &Joins) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let mut ext: Vec<String> = j.ext.iter().map(|(k, v)| format!("{k} {v:?}")).collect();
+        let mut fit: Vec<String> = j.fittings.iter().map(|f| format!("{f:?}")).collect();
+        let mut open: Vec<String> = j.open_ends.iter().map(|o| format!("{o:?}")).collect();
+        ext.sort();
+        fit.sort();
+        open.sort();
+        (ext, fit, open)
+    }
+
+    /// Numbers from 0 to 1 that come out the same each time.
+    struct Dice(u64);
+
+    impl Dice {
+        fn roll(&mut self) -> f32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 40) as f32 / (1u64 << 24) as f32
+        }
+    }
+
+    /// Runs of walls, ducts, pipes and trays that meet end to end, in corners, tees and
+    /// crosses and on each other's middles, with terminals and equipment at some ends.
+    fn runs(seed: u64, n: usize) -> Project {
+        let mut r = Dice(seed);
+        let mut p = Project::blank();
+        for _ in 0..n {
+            let lv = (r.roll() < 0.3) as usize;
+            // on a 1 m grid, so that many ends meet
+            let x = (r.roll() * 30.0).floor() * 1000.0;
+            let y = (r.roll() * 30.0).floor() * 1000.0;
+            let len = ((r.roll() * 4.0).floor() + 1.0) * 1000.0;
+            let (a, b) = match (r.roll() * 4.0) as u32 {
+                0 => (p2(x, y), p2(x + len, y)),
+                1 => (p2(x, y), p2(x, y + len)),
+                2 => (p2(x + len, y), p2(x, y)),
+                _ => (p2(x, y), p2(x + len * 0.6, y + len * 0.8)),
+            };
+            let w = [100.0, 200.0, 300.0, 400.0][(r.roll() * 4.0) as usize % 4];
+            match (r.roll() * 4.0) as u32 {
+                0 => p.add(lv, Kind::Duct { a, b, w, h: 200.0, z: 2800.0, sys: DuctSys::Supply }),
+                1 => p.add(lv, Kind::Pipe { a, b, dia: w * 0.25, z: 2600.0, sys: PipeSys::ColdWater }),
+                2 => p.add(lv, Kind::Tray { a, b, w, h: 100.0, z: 3000.0 }),
+                _ => p.add(lv, Kind::Wall { a, b, t: w, h: 3000.0, wt: WallType::Int200 }),
+            };
+            if r.roll() < 0.2 {
+                p.add(lv, Kind::Terminal { p: b, size: 400.0, flow: 300.0, z: 2700.0, sys: DuctSys::Supply });
+            }
+            if r.roll() < 0.1 {
+                p.add(lv, Kind::Equip { p: a, w: 800.0, d: 600.0, h: 1000.0, rot: 0.0, et: EquipType::Pump, name: String::new() });
+            }
+        }
+        // one very long run, over most of the others
+        p.add(0, Kind::Duct { a: p2(-500.0, 15_000.0), b: p2(40_000.0, 15_000.0), w: 600.0, h: 300.0, z: 3000.0, sys: DuctSys::Return });
+        p
+    }
+
+    #[test]
+    fn joins_found_near_each_other_are_those_of_all_pairs() {
+        let mut projects = vec![crate::sample::sample_project(), crate::examples::office_project()];
+        projects.extend((1..8).map(|s| runs(s, 500)));
+        for (k, p) in projects.iter().enumerate() {
+            let (quick, slow) = (said(&compute_joins(p)), said(&compute_joins_slow(p)));
+            assert!(!slow.1.is_empty(), "project {k} has no fittings to compare");
+            assert_eq!(quick, slow, "project {k}");
+        }
+    }
+
+    #[test]
+    fn joins_of_many_elements_are_quick() {
+        // what building from a large plant model leaves: many short pipes and much equipment
+        let mut p = Project::blank();
+        for i in 0..100_000u32 {
+            let at = p2((i % 400) as f32 * 120.0, (i / 400) as f32 * 120.0);
+            p.add(0, Kind::Equip { p: at, w: 80.0, d: 80.0, h: 80.0, rot: 0.0, et: EquipType::Pump, name: String::new() });
+        }
+        for i in 0..20_000u32 {
+            let s = p2((i % 100) as f32 * 480.0 + 60.0, (i / 100) as f32 * 150.0 + 60.0);
+            p.add(0, Kind::Pipe { a: s, b: s + p2(360.0, 0.0), dia: 25.0, z: 2800.0, sys: PipeSys::ColdWater });
+        }
+        let t = std::time::Instant::now();
+        let j = compute_joins(&p);
+        let took = t.elapsed().as_secs_f32();
+        assert_eq!(j.ext.len(), 20_000);
+        assert!(took < 2.0, "{took} s");
     }
 }

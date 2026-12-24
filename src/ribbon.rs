@@ -74,6 +74,12 @@ pub enum Cmd {
     BomDraft,
     /// open the options window
     Options,
+    /// interference check between categories and linked models
+    Clash,
+    /// airflow, velocity and friction of the ducts, with sizes to suggest
+    Airflow,
+    /// copies of the selection in rows and columns
+    Array,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -84,6 +90,16 @@ pub enum Action {
     WallType(WallType),
     Equip(EquipType),
     Cmd(Cmd),
+}
+
+/// Ribbon buttons the walkthroughs press by name (see `App::marks`).
+fn ribbon_mark(a: Action) -> Option<&'static str> {
+    match a {
+        Action::Cmd(Cmd::Clash) => Some("rb_clash"),
+        Action::Cmd(Cmd::Airflow) => Some("rb_airflow"),
+        Action::Cmd(Cmd::Array) => Some("rb_array"),
+        _ => None,
+    }
 }
 
 pub struct RBtn {
@@ -243,6 +259,9 @@ impl App {
                 self.ensure_joins();
                 self.check_open = true;
             }
+            Cmd::Clash => self.open_clash(),
+            Cmd::Airflow => self.open_airflow(),
+            Cmd::Array => self.open_array(),
             Cmd::ToggleTags => self.tags_on = !self.tags_on,
             Cmd::AllLevels3d => {
                 self.all_levels_3d = !self.all_levels_3d;
@@ -283,6 +302,9 @@ impl App {
             Action::Cmd(Cmd::ToggleBrowser) => self.show_browser,
             Action::Cmd(Cmd::AllLevels3d) => self.all_levels_3d,
             Action::Cmd(Cmd::Check) => self.check_open,
+            Action::Cmd(Cmd::Clash) => self.clash.open,
+            Action::Cmd(Cmd::Airflow) => self.air.open,
+            Action::Cmd(Cmd::Array) => self.array.open,
             Action::Cmd(Cmd::CadModel) => self.cadqty.open && self.cadqty.tab == 0,
             Action::Cmd(Cmd::CadCount) => self.cadqty.open && self.cadqty.tab == 1,
             Action::Cmd(Cmd::CadScale) => self.cad_scale.open,
@@ -298,7 +320,7 @@ impl App {
             Action::Cmd(Cmd::Redo) => !self.redo_stack.is_empty(),
             Action::Cmd(Cmd::PartPlace | Cmd::PartExport(_) | Cmd::PartSave) => !self.proj.parts.is_empty(),
             Action::Cmd(Cmd::SelectSame | Cmd::HideSel) => !self.sel.is_empty() || !self.nwv.sel.is_empty(),
-            Action::Cmd(Cmd::Delete | Cmd::Rotate | Cmd::Mirror | Cmd::Split) => !self.sel.is_empty(),
+            Action::Cmd(Cmd::Delete | Cmd::Rotate | Cmd::Mirror | Cmd::Split | Cmd::Array) => !self.sel.is_empty(),
             Action::Tool(Tool::Move | Tool::Copy) => !self.sel.is_empty(),
             Action::Cmd(Cmd::Unhide) => !self.temp_hidden.is_empty() || self.nw.hides_for_now(),
             _ => true,
@@ -334,6 +356,7 @@ impl App {
             vec![
                 Big(self.btn(t("이동", "Move"), Icon::Move, A::Tool(Tool::Move), t("선택 항목 이동 (MV)", "Move selection (MV)"))),
                 Big(self.btn(t("복사", "Copy"), Icon::Copy, A::Tool(Tool::Copy), t("선택 항목 복사 (CO)", "Copy selection (CO)"))),
+                Big(self.btn(t("배열", "Array"), Icon::Array, A::Cmd(Cmd::Array), t("선택 항목을 가로·세로 간격으로 여러 개 복사 (AR)", "Copy the selection in rows and columns (AR)"))),
                 Big(self.btn(t("회전", "Rotate"), Icon::Rotate, A::Cmd(Cmd::Rotate), t("90° 회전 (RO / Space)", "Rotate 90° (RO / Space)"))),
                 Big(self.btn(t("대칭", "Mirror"), Icon::Mirror, A::Cmd(Cmd::Mirror), t("세로축 기준 대칭 (MM)", "Mirror about a vertical axis (MM)"))),
                 Stack(vec![
@@ -506,7 +529,27 @@ impl App {
             ],
             Tab::Analyze => vec![
                 select,
-                RPanel { title: t("시스템 검사", "Check Systems"), items: vec![Big(self.btn(t("연결\n검사", "Check\nConnections"), Icon::Check, A::Cmd(Cmd::Check), t("연결되지 않은 덕트/배관 끝 찾기", "Find open duct and pipe ends")))] },
+                RPanel {
+                    title: t("시스템 검사", "Check Systems"),
+                    items: vec![
+                        Big(self.btn(t("연결\n검사", "Check\nConnections"), Icon::Check, A::Cmd(Cmd::Check), t("연결되지 않은 덕트/배관 끝 찾기", "Find open duct and pipe ends"))),
+                        Big(self.btn(
+                            t("풍량·\n풍속", "Duct\nAirflow"),
+                            Icon::Airflow,
+                            A::Cmd(Cmd::Airflow),
+                            t("디퓨저 풍량을 더해 덕트마다 풍량·풍속·마찰 손실을 구하고, 넘치는 곳에 맞는 크기를 추천합니다", "Adds up the diffusers' airflow into each duct, works out velocity and friction, and suggests sizes where they are too high"),
+                        )),
+                    ],
+                },
+                RPanel {
+                    title: t("조정", "Coordinate"),
+                    items: vec![Big(self.btn(
+                        t("간섭\n검토", "Interference\nCheck"),
+                        Icon::Clash,
+                        A::Cmd(Cmd::Clash),
+                        t("덕트·배관·트레이가 서로, 또는 기둥·장비·링크 모델과 부딪히는 곳을 찾습니다", "Finds where ducts, pipes and trays run into each other, columns, equipment or a linked model"),
+                    ))],
+                },
                 RPanel {
                     title: t("물량 산출", "Quantities"),
                     items: vec![
@@ -534,7 +577,17 @@ impl App {
                     ))],
                 },
             ],
-            Tab::Massing | Tab::Collab => vec![select],
+            Tab::Collab => vec![
+                select,
+                RPanel {
+                    title: t("조정", "Coordinate"),
+                    items: vec![
+                        Big(self.btn(t("간섭\n검토", "Interference\nCheck"), Icon::Clash, A::Cmd(Cmd::Clash), t("요소끼리, 또는 링크 모델과 부딪히는 곳 찾기", "Find where elements run into each other or into a linked model"))),
+                        Big(self.btn(t("NWD\n가져오기", "Import\nNWD"), Icon::LinkNwd, A::Cmd(Cmd::LinkNwd), t("다른 분야의 Navisworks 모델을 링크합니다", "Link a Navisworks model of another discipline"))),
+                    ],
+                },
+            ],
+            Tab::Massing => vec![select],
             Tab::View => vec![
                 select,
                 RPanel {
@@ -998,6 +1051,9 @@ impl App {
                         let r = Rect::from_min_size(pos2(x, body.top() + 3.0), vec2(w, body.height() - 6.0));
                         idn += 1;
                         let resp = ui.interact(r, egui::Id::new(("rb", idn, b.label.clone())), Sense::click());
+                        if let Some(m) = ribbon_mark(b.action) {
+                            self.marks.insert(m, r);
+                        }
                         self.paint_btn_bg(&painter, r, &resp, b);
                         icons::draw(&painter, Rect::from_center_size(pos2(r.center().x, r.top() + 20.0), vec2(32.0, 32.0)), b.icon, b.enabled);
                         for (li, l) in lines.iter().enumerate() {
@@ -1016,6 +1072,9 @@ impl App {
                             let r = Rect::from_min_size(pos2(x, body.top() + 4.0 + k as f32 * 24.5), vec2(w, 23.0));
                             idn += 1;
                             let resp = ui.interact(r, egui::Id::new(("rs", idn, b.label.clone())), Sense::click());
+                            if let Some(m) = ribbon_mark(b.action) {
+                                self.marks.insert(m, r);
+                            }
                             self.paint_btn_bg(&painter, r, &resp, b);
                             icons::draw(&painter, Rect::from_min_size(pos2(r.left() + 3.0, r.top() + 3.5), vec2(16.0, 16.0)), b.icon, b.enabled);
                             if let Action::PipeSys(s) = b.action {
@@ -1031,9 +1090,6 @@ impl App {
                     }
                 }
             }
-            if matches!(self.tab, Tab::Massing | Tab::Collab) && p.items.len() == 1 {
-                // explain empty tabs
-            }
             let x1 = x.max(x0 + 40.0);
             let lr = Rect::from_min_max(pos2(x0 - 2.0, body.bottom()), pos2(x1, rect.bottom()));
             let tr = painter.text(lr.center(), Align2::CENTER_CENTER, p.title, theme::font(11.5), theme::RIBBON_LABEL_TEXT);
@@ -1045,11 +1101,11 @@ impl App {
             painter.line_segment([pos2(x1 + 1.0, rect.top() + 4.0), pos2(x1 + 1.0, rect.bottom() - 2.0)], Stroke::new(1.0, theme::RIBBON_SEP));
             x = x1 + 6.0;
         }
-        if matches!(self.tab, Tab::Massing | Tab::Collab) {
+        if self.tab == Tab::Massing {
             painter.text(
                 pos2(x + 20.0, body.center().y),
                 Align2::LEFT_CENTER,
-                t("이 탭의 도구(매스/대지, 공동 작업)는 이번 버전에 포함되지 않았습니다.", "This tab's tools (massing/site, collaboration) are not part of this version."),
+                t("이 탭의 도구(매스/대지)는 이번 버전에 포함되지 않았습니다.", "This tab's tools (massing/site) are not part of this version."),
                 theme::font(12.5),
                 theme::TEXT_DIM,
             );

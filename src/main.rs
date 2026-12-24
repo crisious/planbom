@@ -4,13 +4,18 @@
 //! a live 3D view and quantity (bill of materials) schedules.
 
 mod aibom;
+mod airflow;
 mod app;
+mod array;
 mod cad;
 mod cadqty;
+mod clash;
 mod convert;
 mod demo;
+mod demo_coord;
 mod demo_drawings;
 mod demo_nwd;
+mod drawcheck;
 mod dxfout;
 mod examples;
 mod i18n;
@@ -122,6 +127,14 @@ fn main() -> eframe::Result<()> {
         if renderer == eframe::Renderer::Wgpu {
             let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::default();
             setup.instance_descriptor.backends = eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::DX12);
+            // Buffers as large as the card takes (Direct3D 12: 2 GB), not wgpu's usual 256 MB: a
+            // frame with very much to draw is then slow instead of stopping the program.
+            let dflt = setup.device_descriptor.clone();
+            setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+                let mut d = dflt(adapter);
+                d.required_limits.max_buffer_size = d.required_limits.max_buffer_size.max(adapter.limits().max_buffer_size);
+                d
+            });
             options.wgpu_options.wgpu_setup = setup.into();
         }
         #[cfg(target_os = "macos")]

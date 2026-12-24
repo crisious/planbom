@@ -321,8 +321,10 @@ impl App {
         [Slice { lo, hi: z + cut, lift: 0.0, on: true }, Slice { lo: low, hi: top.max(z + cut), lift: 1.0e5, on: true }]
     }
 
-    /// The 3D view with linked models: everything in one picture.
-    pub fn nw_paint_3d(&mut self, painter: &Painter, rect: Rect, faces: &[Face]) {
+    /// The 3D view with linked models: everything in one picture. `made_of` stands for what the
+    /// faces were made from, if known: then they need not be looked at one by one to tell
+    /// whether the picture is still right.
+    pub fn nw_paint_3d(&mut self, painter: &Painter, rect: Rect, faces: &[Face], made_of: Option<u64>) {
         let cam = self.cam3d;
         let style = match self.style3d {
             VisualStyle::Wireframe => Style::Wire,
@@ -341,10 +343,15 @@ impl App {
             (s.serial, i, b).hash(&mut h);
         }
         (slices[0].lo.to_bits(), slices[0].hi.to_bits(), faces.len()).hash(&mut h);
-        for f in faces {
-            (f.color, f.alpha).hash(&mut h);
-            for p in &f.pts {
-                (p.x.to_bits(), p.y.to_bits(), p.z.to_bits()).hash(&mut h);
+        match made_of {
+            Some(k) => k.hash(&mut h),
+            None => {
+                for f in faces {
+                    (f.color, f.alpha).hash(&mut h);
+                    for p in &f.pts {
+                        (p.x.to_bits(), p.y.to_bits(), p.z.to_bits()).hash(&mut h);
+                    }
+                }
             }
         }
         let stamp = h.finish();

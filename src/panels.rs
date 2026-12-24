@@ -722,7 +722,9 @@ impl App {
                                 PVal::F(v) => {
                                     let speed = if f.key == "tsize" { 0.1 } else { 5.0 };
                                     let dec = if f.key == "tsize" { 1 } else { 0 };
-                                    ui.put(inner, egui::DragValue::new(v).speed(speed).range(f.min..=f.max).max_decimals(dec)).changed()
+                                    // a value outside the range (as models built from Navisworks
+                                    // have) stays as it is until it is edited
+                                    ui.put(inner, egui::DragValue::new(v).speed(speed).range(f.min..=f.max).clamp_existing_to_range(false).max_decimals(dec)).changed()
                                 }
                                 PVal::S(s) => ui.put(inner, egui::TextEdit::singleline(s).margin(vec2(4.0, 1.0))).changed(),
                                 PVal::B(b) => ui.put(inner, egui::Checkbox::without_text(b)).changed(),
@@ -1237,6 +1239,9 @@ impl App {
         self.examples_window(ctx);
         self.dxf_window(ctx);
         self.parts_window(ctx);
+        self.clash_window(ctx);
+        self.airflow_window(ctx);
+        self.array_window(ctx);
         if self.vv_open {
             let vi = self.cur_view;
             let mut open = true;
@@ -1307,7 +1312,7 @@ impl App {
                     for (i, l) in self.proj.levels.iter_mut().enumerate() {
                         ui.add(egui::TextEdit::singleline(&mut l.name).desired_width(110.0));
                         ui.add(egui::DragValue::new(&mut l.elev).speed(10.0).max_decimals(0));
-                        ui.add(egui::DragValue::new(&mut l.height).speed(10.0).range(1000.0..=20000.0).max_decimals(0));
+                        ui.add(egui::DragValue::new(&mut l.height).speed(10.0).range(1000.0..=20000.0).clamp_existing_to_range(false).max_decimals(0));
                         ui.label(counts[i].to_string());
                         if ui.add_enabled(counts[i] == 0 && n > 1, egui::Button::new(t("삭제", "Delete"))).clicked() {
                             remove = Some(i);
@@ -1400,7 +1405,7 @@ impl App {
                         ("DT / PI / CT", t("덕트 / 배관 / 케이블 트레이", "Duct / Pipe / Cable tray")),
                         ("AT / ME / SK / LF / EE", t("터미널 / 장비 / 스프링클러 / 조명 / 전기 장비", "Terminal / Equipment / Sprinkler / Light / Panel")),
                         ("GR / DI / TX", t("그리드 / 치수 / 텍스트", "Grid / Dimension / Text")),
-                        ("MV / CO / RO / MM / SL", t("이동 / 복사 / 회전 / 대칭 / 분할", "Move / Copy / Rotate / Mirror / Split")),
+                        ("MV / CO / AR / RO / MM / SL", t("이동 / 복사 / 배열 / 회전 / 대칭 / 분할", "Move / Copy / Array / Rotate / Mirror / Split")),
                         ("ZF  VV  HH  HR  SA", t("줌 맞춤, 가시성, 숨기기, 다시 표시, 같은 유형 선택", "Zoom fit, visibility, hide, reveal, select same type")),
                         ("Ctrl+Z / Ctrl+Y", t("실행 취소 / 다시 실행", "Undo / Redo")),
                         ("Ctrl+S / Ctrl+O / Ctrl+N", t("저장 / 열기 / 새로 만들기", "Save / Open / New")),
@@ -1421,15 +1426,30 @@ impl App {
             let mut open = true;
             let mut goto: Option<(u64, P2)> = None;
             let lvl = self.level();
-            let ends: Vec<(u64, P2)> = self.joins.open_ends.iter().copied().filter(|(id, _)| self.proj.get(*id).map(|e| e.level == lvl).unwrap_or(false)).collect();
+            // made again only when the model or the level changes: a model built from a large
+            // NWD can have a hundred thousand open ends
+            if !self.check_list.as_ref().is_some_and(|(r, l, _)| *r == self.rev && *l == lvl) {
+                let at: std::collections::HashMap<u64, usize> = self.proj.elements.iter().enumerate().map(|(i, e)| (e.id, i)).collect();
+                let list = self
+                    .joins
+                    .open_ends
+                    .iter()
+                    .filter_map(|(id, p)| {
+                        let e = &self.proj.elements[*at.get(id)?];
+                        (e.level == lvl).then(|| (*id, *p, e.describe()))
+                    })
+                    .collect();
+                self.check_list = Some((self.rev, lvl, list));
+            }
+            let ends = self.check_list.as_ref().map_or(&[][..], |c| c.2.as_slice());
             egui::Window::new(t("시스템 연결 검사", "System Connection Check")).id(egui::Id::new("check_win")).open(&mut open).default_pos([640.0, 260.0]).default_width(340.0).show(ctx, |ui| {
                 if ends.is_empty() {
                     ui.label(RichText::new(t("✔ 현재 레벨에 연결되지 않은 덕트/배관 끝이 없습니다.", "✔ No open duct or pipe ends on this level.")).color(Color32::from_rgb(0x1E, 0x8E, 0x3E)));
                 } else {
                     ui.label(format!("{} {}", ends.len(), t("개의 열린 끝이 있습니다 (평면에 주황색 원으로 표시). 클릭하면 이동합니다.", "open ends found (orange circles in the plan). Click to go there.")));
-                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                        for (id, p) in &ends {
-                            let label = self.proj.get(*id).map(|e| e.describe()).unwrap_or_default();
+                    let row = ui.text_style_height(&egui::TextStyle::Body);
+                    egui::ScrollArea::vertical().max_height(260.0).show_rows(ui, row, ends.len(), |ui, range| {
+                        for (id, p, label) in &ends[range] {
                             if ui.link(format!("{}  @ ({}, {})", label, fmt_len(p.x), fmt_len(p.y))).clicked() {
                                 goto = Some((*id, *p));
                             }

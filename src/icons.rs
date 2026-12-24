@@ -86,6 +86,12 @@ pub enum Icon {
     LinkNwd,
     /// solid blocks: a linked Navisworks model
     NwdModel,
+    /// a duct and a pipe crossing with a red mark: interference check
+    Clash,
+    /// a duct with air arrows and a gauge: airflow and velocity
+    Airflow,
+    /// a grid of the same box: array copy
+    Array,
 }
 
 const INK: Color32 = Color32::from_rgb(0x3A, 0x3F, 0x47);
@@ -633,6 +639,35 @@ pub fn draw(p: &Painter, r: Rect, icon: Icon, enabled: bool) {
                 let lk = Stroke::new(lw * 1.4, c);
                 p.add(Shape::ellipse_stroke(q(0.66, 0.78), vec2(s * 0.13, s * 0.08), lk));
                 p.add(Shape::ellipse_stroke(q(0.82, 0.9), vec2(s * 0.13, s * 0.08), lk));
+            }
+        }
+        Icon::Clash => {
+            // a duct across, a pipe through it, the clash marked
+            poly(vec![q(0.06, 0.34), q(0.94, 0.34), q(0.94, 0.62), q(0.06, 0.62)], DUCT_TOP, st(DUCT_SIDE));
+            poly(vec![q(0.4, 0.06), q(0.56, 0.06), q(0.56, 0.94), q(0.4, 0.94)], Color32::from_rgb(0x7C, 0xC8, 0x8C), st(GREEN));
+            let c = if enabled { RED } else { GRAY };
+            p.circle_stroke(q(0.48, 0.48), s * 0.2, Stroke::new(lw * 1.6, c));
+            line(q(0.36, 0.36), q(0.6, 0.6), Stroke::new(lw * 1.4, c));
+            line(q(0.36, 0.6), q(0.6, 0.36), Stroke::new(lw * 1.4, c));
+        }
+        Icon::Airflow => {
+            // a duct with the air going through, and a gauge
+            poly(vec![q(0.04, 0.5), q(0.62, 0.5), q(0.62, 0.86), q(0.04, 0.86)], DUCT_TOP, st(DUCT_SIDE));
+            let a = st(BLUE);
+            for y in [0.62, 0.74] {
+                line(q(0.12, y), q(0.5, y), a);
+                line(q(0.5, y), q(0.43, y - 0.05), a);
+                line(q(0.5, y), q(0.43, y + 0.05), a);
+            }
+            p.circle(q(0.72, 0.34), s * 0.24, fc(Color32::WHITE), st(INK));
+            p.add(Shape::line(arc(q(0.72, 0.34), s * 0.17, PI * 0.8, PI * 2.2, 14), st(GREEN)));
+            let ang = -PI * 0.25;
+            line(q(0.72, 0.34), pos2(o.x + 0.72 * s + ang.cos() * s * 0.16, o.y + 0.34 * s + ang.sin() * s * 0.16), Stroke::new(lw * 1.4, if enabled { RED } else { GRAY }));
+        }
+        Icon::Array => {
+            for (i, (x, y)) in [(0.1, 0.1), (0.4, 0.1), (0.7, 0.1), (0.1, 0.4), (0.4, 0.4), (0.7, 0.4), (0.1, 0.7), (0.4, 0.7), (0.7, 0.7)].into_iter().enumerate() {
+                let first = i == 0;
+                poly(vec![q(x, y), q(x + 0.2, y), q(x + 0.2, y + 0.2), q(x, y + 0.2)], if first { Color32::WHITE } else { LBLUE }, st(if first { INK } else { BLUE }));
             }
         }
     }

@@ -208,7 +208,7 @@ fn near(p: P2, x: f32, y: f32) -> bool {
 fn script(name: &str) -> Vec<Step> {
     use Step::*;
     use Target::W;
-    if let Some(v) = crate::demo_drawings::script(name).or_else(|| crate::demo_nwd::script(name)) {
+    if let Some(v) = crate::demo_drawings::script(name).or_else(|| crate::demo_nwd::script(name)).or_else(|| crate::demo_coord::script(name)) {
         return v;
     }
     if name == "cad-dialog" {

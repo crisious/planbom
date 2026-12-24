@@ -283,6 +283,14 @@ pub struct App {
     pub levels_open: bool,
     pub help_open: bool,
     pub check_open: bool,
+    /// The open ends the connection check lists: (model revision, level, (id, place, name))
+    pub check_list: Option<(u64, usize, Vec<(u64, P2, String)>)>,
+    /// Interference check (window and its results)
+    pub clash: crate::clash::ClashUi,
+    /// Duct airflow and velocity check
+    pub air: crate::airflow::AirUi,
+    /// Array copy of the selection
+    pub array: crate::array::ArrayUi,
     pub defaults: Defaults,
     pub status: String,
     pub measure: Option<(P2, P2)>,
@@ -300,6 +308,14 @@ pub struct App {
     pub tags_on: bool,
     pub temp_hidden: BTreeSet<u64>,
     pub frame_no: u64,
+    /// The last frame had more to draw than fits (see `drawcheck`): some of it was left out
+    pub drew_less: bool,
+    /// The points the last frame had to draw, before any were left out
+    pub drew_points: usize,
+    /// Where the elements lie in the plan (large projects)
+    pub plan_index: crate::plan::PlanIndex,
+    /// The faces of the 3D view and what they were made from (see `faces_3d`)
+    pub faces3d: Option<(u64, std::sync::Arc<Vec<crate::view3d::Face>>)>,
     pub title_sent: String,
     pub hover3d: Option<u64>,
     pub browser_open: std::collections::HashMap<String, bool>,
@@ -392,6 +408,10 @@ impl App {
             levels_open: false,
             help_open: false,
             check_open: false,
+            check_list: None,
+            clash: Default::default(),
+            air: Default::default(),
+            array: Default::default(),
             defaults: Defaults::default(),
             status: String::new(),
             measure: None,
@@ -409,6 +429,10 @@ impl App {
             tags_on: true,
             temp_hidden: BTreeSet::new(),
             frame_no: 0,
+            drew_less: false,
+            drew_points: 0,
+            plan_index: Default::default(),
+            faces3d: None,
             title_sent: String::new(),
             hover3d: None,
             browser_open: Default::default(),
@@ -772,6 +796,15 @@ impl App {
         self.nwv = Default::default();
         self.nwui = Default::default();
         self.nwin = Default::default();
+        // what the checks found was of the other project; their settings stay
+        self.clash.found.clear();
+        self.clash.total = 0;
+        self.clash.stamp = None;
+        self.clash.picked = None;
+        self.clash.at.clear();
+        self.air.cache = None;
+        self.air.picked = None;
+        self.array.open = false;
         crate::parts::sync(&self.proj.parts);
         self.changed();
     }
@@ -983,6 +1016,7 @@ impl App {
             "HR" => Action::Cmd(Cmd::Unhide),
             "SA" => Action::Cmd(Cmd::SelectSame),
             "SL" => Action::Cmd(Cmd::Split),
+            "AR" => Action::Cmd(Cmd::Array),
             _ => return false,
         };
         self.run(a);
@@ -1306,6 +1340,7 @@ impl eframe::App for App {
                 self.first_fit = [true, true];
             }
         }
+        crate::drawcheck::lap("");
         // files picked in the browser arrive a frame later
         for p in crate::platform::take_picked() {
             self.file_opened(Ok(p));
@@ -1314,12 +1349,18 @@ impl eframe::App for App {
         // part meshes and names, and the sizes of placed parts
         crate::parts::sync(&self.proj.parts);
         self.sync_part_sizes();
+        crate::drawcheck::lap("parts");
         self.ensure_joins();
+        self.ensure_plan_index();
+        crate::drawcheck::lap("joins");
         self.ensure_room_tags();
+        crate::drawcheck::lap("room tags");
         self.nw_prepare();
+        crate::drawcheck::lap("nwd");
         self.handle_keys(ctx);
         self.handle_close(ctx);
         self.update_title(ctx);
+        crate::drawcheck::lap("keys");
 
         egui::TopBottomPanel::top("title_bar").exact_height(30.0).frame(Frame::new().fill(theme::TITLE_BG)).show(ctx, |ui| self.title_bar(ui));
         egui::TopBottomPanel::top("tab_row").exact_height(25.0).frame(Frame::new().fill(theme::TAB_ROW_BG)).show(ctx, |ui| self.tab_row(ui));
@@ -1336,14 +1377,27 @@ impl eframe::App for App {
                 .frame(Frame::new().fill(theme::DOCK_BG).inner_margin(Margin { left: 3, right: 2, top: 3, bottom: 3 }))
                 .show(ctx, |ui| self.dock(ui));
         }
+        crate::drawcheck::lap("ribbon, panels");
         egui::CentralPanel::default().frame(Frame::new().fill(theme::MDI_BG).inner_margin(Margin::same(5))).show(ctx, |ui| self.central(ui));
+        crate::drawcheck::lap("views");
         self.windows(ctx);
+        crate::drawcheck::lap("windows");
 
         let pending = std::mem::take(&mut self.pending);
         for a in pending {
             self.run(a);
         }
         self.screenshot_step(ctx);
+        crate::drawcheck::report(ctx, self.frame_no);
+        crate::drawcheck::lap("rest");
+        // never more to draw than the graphics card takes: past that the program would stop
+        let (points, less) = crate::drawcheck::guard(ctx);
+        crate::drawcheck::lap("guard");
+        if less && !self.drew_less {
+            self.status = t("여기에는 한 번에 그리기에 너무 많은 요소가 있어 일부를 생략했습니다. 확대하거나 일부를 숨기면 모두 보입니다.", "There is too much here to draw at once, so some of it is left out. Zoom in or hide some to see all of it.").into();
+        }
+        self.drew_less = less;
+        self.drew_points = points;
     }
 }
 

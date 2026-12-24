@@ -147,6 +147,9 @@ struct Mesh3 {
 
 const ALL_EDGES: u16 = 0xFFFF;
 
+/// Faces the 3D view still draws one by one, as shapes; more are drawn as one picture.
+pub(crate) const MANY_FACES: usize = 20_000;
+
 impl Mesh3 {
     fn face(&mut self, pts: Vec<V3>, n: V3, color: Color32, edge: Color32, edges: u16, id: u64) {
         self.faces.push(Face { pts, n, color, edge, edges, id, alpha: 255, lines: None });
@@ -404,6 +407,35 @@ impl App {
         }
     }
 
+    /// The faces of the 3D view, kept while nothing they are made from changes: for hundreds of
+    /// thousands of elements making them takes a quarter of a second. The number stands for
+    /// what they were made from (None: made for this frame; modelled parts turn to the eye).
+    pub fn faces_3d(&mut self) -> (Option<u64>, std::sync::Arc<Vec<Face>>) {
+        use std::hash::{Hash, Hasher};
+        let parts = !self.proj.parts.is_empty() && self.proj.elements.iter().any(|e| matches!(e.kind, Kind::Equip { et: EquipType::Custom(_), .. }));
+        if parts {
+            self.faces3d = None;
+            return (None, std::sync::Arc::new(self.build_faces()));
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.rev, self.levels_3d(), self.nw_has_floors(), self.proj.elements.len(), self.temp_hidden.len()).hash(&mut h);
+        for id in &self.temp_hidden {
+            id.hash(&mut h);
+        }
+        for l in &self.proj.levels {
+            l.elev.to_bits().hash(&mut h);
+        }
+        let key = h.finish();
+        if let Some((k, f)) = &self.faces3d {
+            if *k == key {
+                return (Some(key), f.clone());
+            }
+        }
+        let f = std::sync::Arc::new(self.build_faces());
+        self.faces3d = Some((key, f.clone()));
+        (Some(key), f)
+    }
+
     pub fn build_faces(&self) -> Vec<Face> {
         let mut m = Mesh3::default();
         let levels = self.levels_3d();
@@ -582,7 +614,9 @@ impl App {
         if resp.is_pointer_button_down_on() {
             self.active_pane = Pane::ThreeD;
         }
-        let faces = self.build_faces();
+        crate::drawcheck::lap("before 3D");
+        let (made_of, faces) = self.faces_3d();
+        crate::drawcheck::lap("3D faces");
         if !self.cam3d_init {
             self.fit3d(&faces, rect);
             if self.first_fit[1] {
@@ -646,13 +680,17 @@ impl App {
         let painter = ui.painter_at(rect);
         // soft background like the reference: white with a faint gradient
         painter.rect_filled(rect, 0.0, Color32::WHITE);
-        let linked = self.nw_in_3d();
+        // many faces become one picture, as with a linked model: drawn one by one they would be
+        // millions of points (elements built from a large model)
+        let linked = self.nw_in_3d() || faces.len() > MANY_FACES;
         let screen_polys = if linked {
-            self.nw_paint_3d(&painter, rect, &faces);
+            self.nw_paint_3d(&painter, rect, &faces, made_of);
             vec![]
         } else {
             self.paint_faces(&painter, rect, &faces)
         };
+        self.paint_clashes_3d(&painter, rect);
+        crate::drawcheck::lap("3D paint");
 
         // picking
         self.hover3d = None;
