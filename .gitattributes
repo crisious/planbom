@@ -1,2 +1,5 @@
 # web\build-web.ps1 makes this single-file page: keep it byte for byte, no text diffs
 web/PlanBOM.html binary
+# published drawings, unchanged
+examples/*.dxf binary
+examples/*.dwg binary

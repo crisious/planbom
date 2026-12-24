@@ -45,6 +45,22 @@ pub enum Cmd {
     Quit,
     LinkCad,
     ManageCad,
+    /// walls, ducts, fixtures from the linked drawing
+    CadModel,
+    /// quantities counted in the linked drawing
+    CadCount,
+    /// real size of the linked drawing from one known length
+    CadScale,
+    /// the current plan as a DXF drawing
+    ExportDxf,
+    /// example drawings and projects
+    Examples,
+    /// examples measured against hand calculations
+    Verify,
+    /// bring in a Navisworks model
+    LinkNwd,
+    /// the window about linked Navisworks models, at one of its tabs
+    NwdModel(u8),
     PartNew,
     PartEdit,
     PartPlace,
@@ -182,6 +198,14 @@ impl App {
             Cmd::ExportBom => self.export_csv(Sched::Bom),
             Cmd::LinkCad => self.link_cad(),
             Cmd::ManageCad => self.cad_manage = true,
+            Cmd::CadModel => self.open_cad_qty(0),
+            Cmd::CadCount => self.open_cad_qty(1),
+            Cmd::CadScale => self.open_cad_scale(),
+            Cmd::ExportDxf => self.export_dxf(),
+            Cmd::Examples => self.open_examples(0),
+            Cmd::Verify => self.open_examples(1),
+            Cmd::LinkNwd => self.link_nwd(),
+            Cmd::NwdModel(tab) => self.open_nwd(tab as usize),
             Cmd::PartNew => self.part_new(),
             Cmd::PartEdit => self.part_edit(),
             Cmd::PartPlace => self.part_place(),
@@ -197,7 +221,7 @@ impl App {
             Cmd::Split => self.split_selected(),
             Cmd::SelectSame => self.select_same_type(),
             Cmd::HideSel => self.hide_selected(),
-            Cmd::Unhide => self.temp_hidden.clear(),
+            Cmd::Unhide => self.show_all_again(),
             Cmd::ZoomFit => {
                 if self.active_pane == Pane::ThreeD {
                     self.cam3d_init = false;
@@ -259,6 +283,12 @@ impl App {
             Action::Cmd(Cmd::ToggleBrowser) => self.show_browser,
             Action::Cmd(Cmd::AllLevels3d) => self.all_levels_3d,
             Action::Cmd(Cmd::Check) => self.check_open,
+            Action::Cmd(Cmd::CadModel) => self.cadqty.open && self.cadqty.tab == 0,
+            Action::Cmd(Cmd::CadCount) => self.cadqty.open && self.cadqty.tab == 1,
+            Action::Cmd(Cmd::CadScale) => self.cad_scale.open,
+            Action::Cmd(Cmd::Examples) => self.examples.open && self.examples.tab == 0,
+            Action::Cmd(Cmd::Verify) => self.examples.open && self.examples.tab == 1,
+            Action::Cmd(Cmd::NwdModel(k)) => self.nwui.open && self.nwui.tab == k as usize,
             Action::Cmd(Cmd::PartEdit) => self.parts_ui.open.is_some(),
             Action::Cmd(Cmd::PartPlace) => self.tool == Tool::Equip && self.defaults.equip_type.is_custom(),
             _ => false,
@@ -267,9 +297,10 @@ impl App {
             Action::Cmd(Cmd::Undo) => !self.undo_stack.is_empty(),
             Action::Cmd(Cmd::Redo) => !self.redo_stack.is_empty(),
             Action::Cmd(Cmd::PartPlace | Cmd::PartExport(_) | Cmd::PartSave) => !self.proj.parts.is_empty(),
-            Action::Cmd(Cmd::Delete | Cmd::Rotate | Cmd::Mirror | Cmd::Split | Cmd::SelectSame | Cmd::HideSel) => !self.sel.is_empty(),
+            Action::Cmd(Cmd::SelectSame | Cmd::HideSel) => !self.sel.is_empty() || !self.nwv.sel.is_empty(),
+            Action::Cmd(Cmd::Delete | Cmd::Rotate | Cmd::Mirror | Cmd::Split) => !self.sel.is_empty(),
             Action::Tool(Tool::Move | Tool::Copy) => !self.sel.is_empty(),
-            Action::Cmd(Cmd::Unhide) => !self.temp_hidden.is_empty(),
+            Action::Cmd(Cmd::Unhide) => !self.temp_hidden.is_empty() || self.nw.hides_for_now(),
             _ => true,
         };
         RBtn { label: label.to_string(), icon, action, active, enabled, tip: tip.to_string() }
@@ -291,7 +322,7 @@ impl App {
     fn panels(&self) -> Vec<RPanel> {
         use Action as A;
         use RItem::{Big, Stack};
-        let select = RPanel { title: t("선택 ▾", "Select ▾"), items: vec![Big(self.btn(t("수정", "Modify"), Icon::Select, A::Tool(Tool::Select), t("선택 및 수정 (MD)", "Select and modify (MD)")))] };
+        let select = RPanel { title: t("선택", "Select"), items: vec![Big(self.btn(t("수정", "Modify"), Icon::Select, A::Tool(Tool::Select), t("선택 및 수정 (MD)", "Select and modify (MD)")))] };
         let measure = || {
             Stack(vec![
                 self.btn(t("측정", "Measure"), Icon::Measure, A::Tool(Tool::Measure), t("두 점 사이 거리 측정", "Measure between two points")),
@@ -327,7 +358,7 @@ impl App {
                         Big(self.btn(t("공기\n터미널", "Air\nTerminal"), Icon::Terminal, A::Tool(Tool::Terminal), t("디퓨저/그릴 배치 (AT)", "Place diffuser or grille (AT)"))),
                     ],
                 },
-                RPanel { title: t("기계 ▸", "Mechanical ▸"), items: vec![Big(self.btn(t("기계\n장비", "Mechanical\nEquipment"), Icon::Equip, A::Tool(Tool::Equip), t("공조기, 팬코일, 송풍기... (ME)", "AHU, FCU, fans... (ME)")))] },
+                RPanel { title: t("기계", "Mechanical"), items: vec![Big(self.btn(t("기계\n장비", "Mechanical\nEquipment"), Icon::Equip, A::Tool(Tool::Equip), t("공조기, 팬코일, 송풍기... (ME)", "AHU, FCU, fans... (ME)")))] },
                 RPanel {
                     title: t("배관", "Plumbing & Piping"),
                     items: vec![
@@ -404,6 +435,7 @@ impl App {
                     items: vec![
                         Big(self.btn(t("열기", "Open"), Icon::Open, A::Cmd(Cmd::Open), t("프로젝트 열기 (Ctrl+O)", "Open project (Ctrl+O)"))),
                         Big(self.btn(t("예제\n프로젝트", "Sample\nProject"), Icon::Sample, A::Cmd(Cmd::LoadSample), t("예제 학교 건물 불러오기", "Load the sample school"))),
+                        Big(self.btn(t("예제\n자료실", "Example\nLibrary"), Icon::Examples, A::Cmd(Cmd::Examples), t("실제 도면과 직접 만든 도면으로 기능을 바로 시험해 봅니다", "Try the features on real and made-up drawings"))),
                     ],
                 },
                 RPanel {
@@ -416,9 +448,49 @@ impl App {
                             t("DWG/DXF 도면을 평면 아래에 깔고 그 위에 덕트를 그립니다", "Put a DWG/DXF drawing under the plan and draw ducts on it"),
                         )),
                         Big(self.btn(t("링크\n관리", "Manage\nLinks"), Icon::ManageLinks, A::Cmd(Cmd::ManageCad), t("링크된 CAD 도면의 위치·단위·레이어", "Position, units and layers of linked drawings"))),
+                        Big(self.btn(t("축척\n맞추기", "Set\nScale"), Icon::CadScale, A::Cmd(Cmd::CadScale), t("도면에서 두 점을 찍고 실제 길이를 입력해 크기를 맞춥니다", "Pick two points in the drawing and type their real distance"))),
                     ],
                 },
-                RPanel { title: t("내보내기", "Export"), items: vec![Big(self.btn(t("BOM\nCSV", "BOM\nCSV"), Icon::Export, A::Cmd(Cmd::ExportBom), t("물량표를 CSV로 내보내기", "Export the BOM as CSV")))] },
+                RPanel {
+                    title: t("도면에서 읽기", "From the Drawing"),
+                    items: vec![
+                        Big(self.btn(
+                            t("모델로\n만들기", "Build\nModel"),
+                            Icon::CadModel,
+                            A::Cmd(Cmd::CadModel),
+                            t("링크한 도면의 벽·문·창·룸·덕트·배관·기구를 찾아 모델로 만듭니다", "Finds walls, doors, windows, rooms, ducts, pipes and fixtures in the linked drawing and builds them"),
+                        )),
+                        Big(self.btn(
+                            t("물량\n세기", "Count\nItems"),
+                            Icon::CadCount,
+                            A::Cmd(Cmd::CadCount),
+                            t("링크한 도면의 심볼 개수, 선 길이, 면적을 세어 물량표에 넣습니다", "Counts symbols, line lengths and areas in the linked drawing for the BOM"),
+                        )),
+                    ],
+                },
+                RPanel {
+                    title: "Navisworks",
+                    items: vec![
+                        Big(self.btn(
+                            t("NWD\n가져오기", "Import\nNWD"),
+                            Icon::LinkNwd,
+                            A::Cmd(Cmd::LinkNwd),
+                            t("Navisworks 모델(NWD, NWC)을 3D 뷰와 평면에 불러옵니다", "Brings a Navisworks model (NWD, NWC) into the 3D view and the plans"),
+                        )),
+                        Stack(vec![
+                            self.btn(t("모델 트리", "Model tree"), Icon::NwdModel, A::Cmd(Cmd::NwdModel(0)), t("모델의 구성, 부재 찾기, 숨기기", "What is in the model: find, select and hide elements")),
+                            self.btn(t("NWD 물량", "Quantities"), Icon::Schedule, A::Cmd(Cmd::NwdModel(1)), t("부재별 개수·길이·면적·체적을 물량표(BOM)에 넣습니다", "Counts, lengths, areas and volumes of its elements for the BOM")),
+                            self.btn(t("요소로 만들기", "Build elements"), Icon::CadModel, A::Cmd(Cmd::NwdModel(2)), t("NWD의 덕트·배관·벽 등을 고칠 수 있는 요소로 바꿉니다", "Turns its ducts, pipes, walls... into editable elements")),
+                        ]),
+                    ],
+                },
+                RPanel {
+                    title: t("내보내기", "Export"),
+                    items: vec![
+                        Big(self.btn(t("평면\nDXF", "Plan\nDXF"), Icon::ExportDxf, A::Cmd(Cmd::ExportDxf), t("지금 보는 층의 평면을 CAD 도면(DXF)으로 내보내기", "Export the plan of this level as a CAD drawing (DXF)"))),
+                        Big(self.btn(t("BOM\nCSV", "BOM\nCSV"), Icon::Export, A::Cmd(Cmd::ExportBom), t("물량표를 CSV로 내보내기", "Export the BOM as CSV"))),
+                    ],
+                },
             ],
             Tab::Annotate => vec![
                 select,
@@ -448,7 +520,18 @@ impl App {
                         Big(self.btn(t("덕트\n집계", "Duct\nSchedule"), Icon::Schedule, A::Cmd(Cmd::Schedule(Sched::Ducts)), "")),
                         Big(self.btn(t("배관\n집계", "Pipe\nSchedule"), Icon::Schedule, A::Cmd(Cmd::Schedule(Sched::Pipes)), "")),
                         Big(self.btn(t("피팅\n집계", "Fitting\nSchedule"), Icon::Schedule, A::Cmd(Cmd::Schedule(Sched::Fittings)), "")),
+                        Big(self.btn(t("도면\n물량", "Drawing\nItems"), Icon::CadCount, A::Cmd(Cmd::CadCount), t("링크한 도면의 심볼 개수, 선 길이, 면적을 세어 물량표에 넣습니다", "Counts symbols, line lengths and areas in the linked drawing for the BOM"))),
+                        Big(self.btn(t("NWD\n물량", "NWD\nItems"), Icon::NwdModel, A::Cmd(Cmd::NwdModel(1)), t("가져온 NWD 모델의 부재별 물량을 물량표에 넣습니다", "Lists the elements of the imported NWD model in the BOM"))),
                     ],
+                },
+                RPanel {
+                    title: t("검증", "Verification"),
+                    items: vec![Big(self.btn(
+                        t("실증\n검증", "Check\nResults"),
+                        Icon::Verify,
+                        A::Cmd(Cmd::Verify),
+                        t("예제 도면을 프로그램이 직접 재어 손계산 값과 비교합니다", "Measures the example drawings and compares them with hand calculations"),
+                    ))],
                 },
             ],
             Tab::Massing | Tab::Collab => vec![select],
@@ -793,16 +876,20 @@ impl App {
         }
         egui::popup_below_widget(ui, popup_id, &fresp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
             ui.set_min_width(220.0);
-            let items: [(Icon, &str, Cmd); 13] = [
+            let items: [(Icon, &str, Cmd); 17] = [
                 (Icon::Home, t("시작 화면...", "Start Screen..."), Cmd::Start),
                 (Icon::New, t("새로 만들기   Ctrl+N", "New   Ctrl+N"), Cmd::New),
                 (Icon::Open, t("열기...   Ctrl+O", "Open...   Ctrl+O"), Cmd::Open),
                 (Icon::Save, t("저장   Ctrl+S", "Save   Ctrl+S"), Cmd::Save),
                 (Icon::Save, t("다른 이름으로 저장...", "Save As..."), Cmd::SaveAs),
                 (Icon::LinkCad, t("CAD 도면 링크 (DWG/DXF)...", "Link CAD drawing (DWG/DXF)..."), Cmd::LinkCad),
+                (Icon::CadModel, t("도면에서 모델 만들기...", "Build model from drawing..."), Cmd::CadModel),
+                (Icon::LinkNwd, t("NWD 모델 가져오기...", "Import NWD model..."), Cmd::LinkNwd),
                 (Icon::Part, t("부품 모델링...", "Part Modeling..."), Cmd::PartEdit),
                 (Icon::Sample, t("예제 프로젝트 열기", "Open Sample Project"), Cmd::LoadSample),
+                (Icon::Examples, t("예제 자료실...", "Example Library..."), Cmd::Examples),
                 (Icon::Export, t("물량표(BOM) CSV 내보내기...", "Export BOM to CSV..."), Cmd::ExportBom),
+                (Icon::ExportDxf, t("평면 DXF 내보내기...", "Export plan (DXF)..."), Cmd::ExportDxf),
                 (Icon::BomDraft, t("BOM 초안 작성...", "BOM Draft..."), Cmd::BomDraft),
                 (Icon::Export3d, t("3D 모델 내보내기 (glTF)...", "Export 3D model (glTF)..."), Cmd::Export3d),
                 (Icon::Settings, t("환경 설정...", "Options..."), Cmd::Options),
@@ -949,7 +1036,12 @@ impl App {
             }
             let x1 = x.max(x0 + 40.0);
             let lr = Rect::from_min_max(pos2(x0 - 2.0, body.bottom()), pos2(x1, rect.bottom()));
-            painter.text(lr.center(), Align2::CENTER_CENTER, p.title, theme::font(11.5), theme::RIBBON_LABEL_TEXT);
+            let tr = painter.text(lr.center(), Align2::CENTER_CENTER, p.title, theme::font(11.5), theme::RIBBON_LABEL_TEXT);
+            if p.title == t("선택", "Select") {
+                theme::down_mark(&painter, pos2(tr.right() + 7.0, tr.center().y + 0.5), 3.2, theme::RIBBON_LABEL_TEXT);
+            } else if p.title == t("기계", "Mechanical") {
+                theme::corner_mark(&painter, pos2(tr.right() + 9.0, tr.center().y), 3.5, theme::RIBBON_LABEL_TEXT);
+            }
             painter.line_segment([pos2(x1 + 1.0, rect.top() + 4.0), pos2(x1 + 1.0, rect.bottom() - 2.0)], Stroke::new(1.0, theme::RIBBON_SEP));
             x = x1 + 6.0;
         }
@@ -1102,19 +1194,9 @@ impl App {
         let rect = ui.max_rect();
         let painter = ui.painter().clone();
         painter.line_segment([rect.left_top() - vec2(6.0, 2.0), rect.right_top() + vec2(6.0, -2.0)], Stroke::new(1.0, Color32::from_rgb(0xC4, 0xCA, 0xD2)));
-        let hint = self.tool.hint(self.pts.len());
-        let left_w = (rect.width() * 0.46).max(300.0);
-        let hr = Rect::from_min_size(rect.min, vec2(left_w, rect.height()));
-        painter.with_clip_rect(hr).text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, hint, theme::font(12.0), theme::TEXT);
-        if !self.status.is_empty() {
-            let sr = Rect::from_min_max(pos2(hr.right() + 10.0, rect.top()), pos2(rect.right() - 420.0, rect.bottom()));
-            if sr.width() > 40.0 {
-                painter.with_clip_rect(sr).text(pos2(sr.left(), rect.center().y), Align2::LEFT_CENTER, &self.status, theme::font(12.0), Color32::from_rgb(0x1A, 0x5A, 0xB0));
-            }
-        }
         // right side: coordinates, workset, selection count
         let mut x = rect.right();
-        let cnt = format!(": {}", self.sel.len());
+        let cnt = format!(": {}", self.sel.len() + self.nwv.sel.len());
         let cr = Rect::from_min_size(pos2(x - 44.0, rect.top() + 1.0), vec2(44.0, rect.height() - 2.0));
         icons::draw(&painter, Rect::from_min_size(pos2(cr.left(), cr.top() + 2.0), vec2(16.0, 16.0)), Icon::Filter, true);
         painter.text(pos2(cr.left() + 18.0, rect.center().y), Align2::LEFT_CENTER, cnt, theme::font(12.0), theme::TEXT);
@@ -1122,7 +1204,7 @@ impl App {
         let wr = Rect::from_min_size(pos2(x - 130.0, rect.top() + 2.0), vec2(126.0, rect.height() - 4.0));
         painter.rect(wr, 1.0, Color32::from_rgb(0xF6, 0xF7, 0xF9), Stroke::new(1.0, Color32::from_rgb(0xC4, 0xCA, 0xD2)), egui::StrokeKind::Inside);
         painter.text(pos2(wr.left() + 6.0, wr.center().y), Align2::LEFT_CENTER, t("주 모델", "Main Model"), theme::font(11.5), theme::TEXT_DIM);
-        painter.text(pos2(wr.right() - 8.0, wr.center().y), Align2::CENTER_CENTER, "▾", theme::font(10.0), theme::TEXT_DIM);
+        theme::down_mark(&painter, pos2(wr.right() - 9.0, wr.center().y), 3.2, theme::TEXT_DIM);
         x = wr.left() - 10.0;
         let coord = match self.cursor_world {
             Some(w) if self.active_pane == Pane::Plan => format!("X {}   Y {}", fmt_len(w.x), fmt_len(w.y)),
@@ -1130,6 +1212,29 @@ impl App {
         };
         painter.text(pos2(x, rect.center().y), Align2::RIGHT_CENTER, coord, theme::font(11.5), theme::TEXT_DIM);
         let lvl = format!("{}: {}", t("레벨", "Level"), self.proj.level_name(self.level()));
-        painter.text(pos2(x - 170.0, rect.center().y), Align2::RIGHT_CENTER, lvl, theme::font(11.5), theme::TEXT_DIM);
+        let lr = painter.text(pos2(x - 170.0, rect.center().y), Align2::RIGHT_CENTER, lvl, theme::font(11.5), theme::TEXT_DIM);
+
+        // left: what the tool does, then what just happened; the news comes first when it is tight
+        let hint = painter.layout_no_wrap(self.tool.hint(self.pts.len()).to_string(), theme::font(12.0), theme::TEXT);
+        let room = lr.left() - 14.0 - rect.left();
+        let mut left_w = (hint.size().x + 18.0).min((rect.width() * 0.46).max(300.0));
+        if !self.status.is_empty() {
+            let blue = Color32::from_rgb(0x1A, 0x5A, 0xB0);
+            let need = painter.layout_no_wrap(self.status.clone(), theme::font(12.0), blue).size().x;
+            left_w = left_w.min((room - need.min(440.0)).max(rect.width() * 0.2));
+            let sr = Rect::from_min_max(pos2(rect.left() + left_w, rect.top()), pos2(rect.left() + room, rect.bottom()));
+            if sr.width() > 40.0 {
+                let mut job = egui::text::LayoutJob::simple_singleline(self.status.clone(), theme::font(12.0), blue);
+                job.wrap = egui::text::TextWrapping::truncate_at_width(sr.width());
+                let g = painter.layout_job(job);
+                let cut = need > sr.width();
+                painter.galley(pos2(sr.left(), rect.center().y - g.size().y * 0.5), g, blue);
+                if cut {
+                    ui.interact(sr, egui::Id::new("status_text"), Sense::hover()).on_hover_text(&self.status);
+                }
+            }
+        }
+        let hr = Rect::from_min_size(rect.min, vec2(left_w - 8.0, rect.height()));
+        painter.with_clip_rect(hr).galley(pos2(rect.left(), rect.center().y - hint.size().y * 0.5), hint, theme::TEXT);
     }
 }

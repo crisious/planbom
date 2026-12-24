@@ -602,7 +602,7 @@ impl Element {
     pub fn type_name(&self) -> String {
         match &self.kind {
             Kind::Wall { wt, .. } => wt.name().to_string(),
-            Kind::Door { w, h, .. } => format!("{} {:.0} x {:.0}", t("외여닫이", "Single-Flush"), w, h),
+            Kind::Door { w, h, .. } => format!("{} {:.0} x {:.0}", if door_leaves(*w) == 2 { t("양여닫이", "Double-Flush") } else { t("외여닫이", "Single-Flush") }, w, h),
             Kind::Window { w, h, .. } => format!("{} {:.0} x {:.0}", t("고정창", "Fixed"), w, h),
             Kind::Column { w, d, .. } => format!("{:.0} x {:.0}", w, d),
             Kind::Room { name, .. } => name.clone(),
@@ -805,6 +805,12 @@ pub struct Project {
     /// Bill of materials draft (AI or built-in rules), kept with the project
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bom_draft: Option<crate::aibom::BomDraft>,
+    /// Quantities counted in linked drawings, listed in the BOM
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cad_qty: Vec<crate::cadqty::CadQty>,
+    /// Navisworks models (NWD/NWC) linked into the 3D view and the plans
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nwlinks: Vec<crate::nwlink::NwLink>,
 }
 
 impl Project {
@@ -822,6 +828,8 @@ impl Project {
             prices: Default::default(),
             parts: vec![],
             bom_draft: None,
+            cad_qty: vec![],
+            nwlinks: vec![],
         };
         p.make_default_views();
         p
@@ -1166,6 +1174,15 @@ pub fn compute_joins(proj: &Project) -> Joins {
 /// Round to a step.
 pub fn snap_to(v: f32, step: f32) -> f32 {
     (v / step).round() * step
+}
+
+/// Doors from 1.3 m wide have two leaves.
+pub fn door_leaves(w: f32) -> usize {
+    if w >= 1300.0 {
+        2
+    } else {
+        1
+    }
 }
 
 pub fn fmt_len(mm: f32) -> String {

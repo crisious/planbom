@@ -537,6 +537,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "encoding_rs",
+ "flate2",
  "js-sys",
  "native-tls",
  "png",

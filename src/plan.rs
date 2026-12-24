@@ -51,8 +51,8 @@ pub struct SnapHit {
     pub kind: SnapKind,
     pub id: Option<u64>,
     pub anchor: Option<P2>,
-    /// the point lies on a linked CAD drawing
-    pub cad: bool,
+    /// "CAD" or "NWD" when the point lies on something linked
+    pub from: &'static str,
 }
 
 pub enum DragOp {
@@ -174,10 +174,10 @@ impl App {
     pub fn zoom_fit_plan(&mut self, rect: Rect) {
         let lvl = self.level();
         self.cad_prepare();
-        let bounds = match (self.proj.bounds(Some(lvl)), self.underlay_bounds(lvl)) {
-            (Some((a, b)), Some((c, d))) => Some((p2(a.x.min(c.x), a.y.min(c.y)), p2(b.x.max(d.x), b.y.max(d.y)))),
-            (a, b) => a.or(b),
-        };
+        let bounds = [self.proj.bounds(Some(lvl)), self.underlay_bounds(lvl), self.nw_bounds_plan()]
+            .into_iter()
+            .flatten()
+            .reduce(|(a, b), (c, d)| (p2(a.x.min(c.x), a.y.min(c.y)), p2(b.x.max(d.x), b.y.max(d.y))));
         if let Some((lo, hi)) = bounds {
             let w = (hi.x - lo.x).max(2000.0);
             let h = (hi.y - lo.y).max(2000.0);
@@ -239,7 +239,7 @@ impl App {
                 }
             }
             Kind::Room { a, b, .. } => {
-                let c = a.lerp(*b, 0.5);
+                let c = self.room_tag_at(e.id, *a, *b);
                 let tw = self.anno(14.0);
                 let th = self.anno(7.0);
                 if (w.x - c.x).abs() < tw && (w.y - c.y).abs() < th {
@@ -327,17 +327,18 @@ impl App {
         let tol = 10.0 / scale;
         // (score, hit, CAD segment the point lies on)
         let mut best: Option<(f32, SnapHit, Option<(P2, P2)>)> = None;
-        let mut consider_on = |p: P2, kind: SnapKind, prio: f32, id: Option<u64>, seg: Option<(P2, P2)>, cad: bool| {
+        let mut consider_on = |p: P2, kind: SnapKind, prio: f32, id: Option<u64>, seg: Option<(P2, P2)>, from: &'static str| {
             let d = p.dist(w);
             if d <= tol {
                 let score = d / tol + prio;
                 if best.as_ref().map_or(true, |(s, _, _)| score < *s) {
-                    best = Some((score, SnapHit { p, kind, id, anchor, cad }, seg));
+                    best = Some((score, SnapHit { p, kind, id, anchor, from }, seg));
                 }
             }
         };
-        // linked CAD drawings: model elements win ties
-        for (p, k, seg) in self.cad_snaps(w, tol) {
+        // linked CAD drawings and Navisworks models: the project's own elements win ties
+        let linked = self.cad_snaps(w, tol).into_iter().map(|s| (s, "CAD")).chain(self.nw_snaps(w, tol).into_iter().map(|s| (s, "NWD")));
+        for ((p, k, seg), from) in linked {
             let (kind, prio) = match k {
                 CadSnap::End => (SnapKind::End, 0.15),
                 CadSnap::Mid => (SnapKind::Mid, 0.4),
@@ -345,9 +346,9 @@ impl App {
                 CadSnap::Center => (SnapKind::Center, 0.2),
                 CadSnap::Cross => (SnapKind::Intersection, 0.1),
             };
-            consider_on(p, kind, prio, None, seg, true);
+            consider_on(p, kind, prio, None, seg, from);
         }
-        let mut consider = |p: P2, kind: SnapKind, prio: f32, id: Option<u64>| consider_on(p, kind, prio, id, None, false);
+        let mut consider = |p: P2, kind: SnapKind, prio: f32, id: Option<u64>| consider_on(p, kind, prio, id, None, "");
         let lvl = self.level();
         let mut grids: Vec<(P2, P2)> = vec![];
         for e in self.proj.elements.iter() {
@@ -404,7 +405,7 @@ impl App {
                         // intersect the ortho ray with the element centre line
                         let far = a + p2(sa.cos(), sa.sin()) * 1.0e6;
                         if let Some(x) = seg_intersect(a, far, ea, eb) {
-                            return SnapHit { p: x, kind: SnapKind::Nearest, id: h.id, anchor, cad: h.cad };
+                            return SnapHit { p: x, kind: SnapKind::Nearest, id: h.id, anchor, from: h.from };
                         }
                     }
                 }
@@ -420,12 +421,12 @@ impl App {
                 let sa = (ang / FRAC_PI_4).round() * FRAC_PI_4;
                 let l = snap_to(len, inc);
                 if (ang - sa).abs() < 0.05 {
-                    return SnapHit { p: a + p2(sa.cos(), sa.sin()) * l, kind: SnapKind::Ortho, id: None, anchor, cad: false };
+                    return SnapHit { p: a + p2(sa.cos(), sa.sin()) * l, kind: SnapKind::Ortho, id: None, anchor, from: "" };
                 }
-                return SnapHit { p: a + d.norm() * l, kind: SnapKind::Free, id: None, anchor, cad: false };
+                return SnapHit { p: a + d.norm() * l, kind: SnapKind::Free, id: None, anchor, from: "" };
             }
         }
-        SnapHit { p: p2(snap_to(w.x, inc), snap_to(w.y, inc)), kind: SnapKind::Free, id: None, anchor, cad: false }
+        SnapHit { p: p2(snap_to(w.x, inc), snap_to(w.y, inc)), kind: SnapKind::Free, id: None, anchor, from: "" }
     }
 
     fn wall_under(&self, w: P2) -> Option<(u64, f32, bool, f32)> {
@@ -448,37 +449,7 @@ impl App {
 
     /// Rectangle enclosed by walls around a point (orthogonal walls only).
     fn detect_room(&self, p: P2) -> Option<(P2, P2)> {
-        let lvl = self.level();
-        let (mut l, mut r, mut d, mut u) = (f32::MIN, f32::MAX, f32::MIN, f32::MAX);
-        for e in self.proj.elements.iter().filter(|e| e.level == lvl) {
-            if let Kind::Wall { a, b, t, .. } = &e.kind {
-                let h = t * 0.5;
-                if (a.x - b.x).abs() < 1.0 {
-                    let (y0, y1) = (a.y.min(b.y) - h, a.y.max(b.y) + h);
-                    if p.y >= y0 && p.y <= y1 {
-                        if a.x < p.x {
-                            l = l.max(a.x + h);
-                        } else {
-                            r = r.min(a.x - h);
-                        }
-                    }
-                } else if (a.y - b.y).abs() < 1.0 {
-                    let (x0, x1) = (a.x.min(b.x) - h, a.x.max(b.x) + h);
-                    if p.x >= x0 && p.x <= x1 {
-                        if a.y < p.y {
-                            d = d.max(a.y + h);
-                        } else {
-                            u = u.min(a.y - h);
-                        }
-                    }
-                }
-            }
-        }
-        if l > f32::MIN && r < f32::MAX && d > f32::MIN && u < f32::MAX && r - l > 300.0 && u - d > 300.0 {
-            Some((p2(l, d), p2(r, u)))
-        } else {
-            None
-        }
+        crate::convert::room_at(&self.proj, self.level(), p)
     }
 
     fn next_room_number(&self) -> String {
@@ -754,7 +725,7 @@ impl App {
             _ => p2(1.0, 0.0),
         };
         let p = a + dir * len;
-        self.tool_click(SnapHit { p, kind: SnapKind::Free, id: None, anchor: Some(a), cad: false });
+        self.tool_click(SnapHit { p, kind: SnapKind::Free, id: None, anchor: Some(a), from: "" });
     }
 
     fn push_undo_state(&mut self, orig: Vec<Element>, next_id: u64) {
@@ -882,6 +853,20 @@ impl App {
                 self.sel.insert(h);
             }
         }
+        // linked models: a box drawn to the left also takes what it only touches
+        let (c, d) = (self.plan_cam.s2w(rect, r.left_bottom()), self.plan_cam.s2w(rect, r.right_top()));
+        self.nw_box_select(c, d, !window, add, remove);
+    }
+
+    /// What a click would take: an own element or one of a linked model. A room lets through
+    /// what stands in it.
+    fn pick_any(&self, w: P2, s: Pos2) -> (Option<u64>, Option<crate::nwview::Pick>) {
+        let own = self.pick(w);
+        let open = own.is_none_or(|i| self.proj.get(i).is_some_and(|e| e.cat() == Cat::Room));
+        match if open { self.nw_pick_plan(s) } else { None } {
+            Some(p) => (None, Some(p)),
+            None => (own, None),
+        }
     }
 
     // ------------------------------------------------------------------
@@ -900,7 +885,8 @@ impl App {
                 let left = c.center.x - (rect.width() * 0.5 - 25.0) / c.scale;
                 let s = c.scale * 1.75;
                 self.plan_cam.scale = s;
-                self.plan_cam.center.x = left + (rect.width() * 0.5 - 12.0) / s;
+                // the grid bubbles stick out by their size
+                self.plan_cam.center.x = left - self.anno(9.0) + (rect.width() * 0.5 - 12.0) / s;
             }
             self.plan_cam_init = true;
         }
@@ -908,20 +894,24 @@ impl App {
         self.plan_input(ui, rect, &resp);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, Color32::WHITE);
-        // linked CAD drawings sit under the model
+        // linked models and CAD drawings sit under the project's own elements
+        self.nw_paint_plan(&painter, rect);
         self.draw_underlays(&painter, rect);
         self.draw_plan(&painter, rect);
+        self.draw_cad_qty(&painter, rect);
         self.draw_overlay(&painter, rect);
         self.nav_bar(ui, rect);
         self.text_popup(ui, rect);
 
         // hover tooltip and context menu
         if self.tool == Tool::Select && self.drag.is_none() {
-            if let Some(h) = self.hover {
-                if let Some(e) = self.proj.get(h) {
-                    let txt = e.describe();
-                    resp.clone().on_hover_text_at_pointer(txt);
-                }
+            let txt = match (self.hover, self.nwv.hover[1]) {
+                (Some(h), _) => self.proj.get(h).map(|e| e.describe()),
+                (None, Some(p)) => Some(self.nw_describe(p)),
+                _ => None,
+            };
+            if let Some(txt) = txt {
+                resp.clone().on_hover_text_at_pointer(txt);
             }
         }
         if self.pts.is_empty() {
@@ -931,6 +921,7 @@ impl App {
                     self.set_tool(Tool::Select);
                     ui.close_menu();
                 }
+                self.nwd_menu(ui);
                 if ui.button(t("줌 맞춤 (ZF)", "Zoom to fit (ZF)")).clicked() {
                     self.zoom_fit_plan(rect);
                     ui.close_menu();
@@ -960,6 +951,7 @@ impl App {
                 ui.separator();
                 if ui.button(t("선택 해제", "Deselect all")).clicked() {
                     self.sel.clear();
+                    self.nwv.sel.clear();
                     ui.close_menu();
                 }
                 if ui.button(t("가시성/그래픽... (VV)", "Visibility/Graphics... (VV)")).clicked() {
@@ -1015,6 +1007,7 @@ impl App {
             return;
         }
         self.hover = None;
+        self.nwv.hover[1] = None;
         // snapping for drawing tools
         let anchor = match self.tool {
             Tool::Dim if self.pts.len() == 2 => None,
@@ -1033,17 +1026,23 @@ impl App {
 
     fn select_input(&mut self, ui: &egui::Ui, rect: Rect, resp: &egui::Response, world: Option<P2>, mods: egui::Modifiers) {
         if self.drag.is_none() {
-            self.hover = world.and_then(|w| self.pick(w));
+            (self.hover, self.nwv.hover[1]) = match (world, resp.hover_pos()) {
+                (Some(w), Some(s)) => self.pick_any(w, s),
+                _ => (None, None),
+            };
+        } else {
+            self.nwv.hover[1] = None;
         }
         if resp.drag_started_by(PointerButton::Primary) {
             let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(rect.center());
             let w0 = self.plan_cam.s2w(rect, origin);
             if let Some((id, end)) = self.grip_at(rect, origin) {
                 self.drag = Some(DragOp::Grip { id, end, orig: self.proj.elements.clone(), next_id: self.proj.next_id });
-            } else if let Some(h) = self.pick(w0) {
+            } else if let Some(h) = self.pick_any(w0, origin).0 {
                 if !self.sel.contains(&h) {
                     if !mods.ctrl {
                         self.sel.clear();
+                        self.nwv.sel.clear();
                     }
                     self.sel.insert(h);
                 }
@@ -1105,8 +1104,8 @@ impl App {
             self.snap_info = None;
         }
         if resp.clicked_by(PointerButton::Primary) {
-            match self.hover {
-                Some(h) => {
+            match (self.hover, self.nwv.hover[1]) {
+                (Some(h), _) => {
                     if mods.shift {
                         self.sel.remove(&h);
                     } else if mods.ctrl {
@@ -1116,13 +1115,22 @@ impl App {
                     } else {
                         self.sel.clear();
                         self.sel.insert(h);
+                        self.nwv.sel.clear();
                     }
                 }
-                None => {
+                (None, Some(p)) => self.nw_click(Some(p), mods),
+                (None, None) => {
                     if !mods.ctrl && !mods.shift {
                         self.sel.clear();
+                        self.nwv.sel.clear();
                     }
                 }
+            }
+        }
+        if resp.secondary_clicked() {
+            // the menu is about what was clicked
+            if let Some(p) = self.nwv.hover[1].filter(|p| !self.nwv.sel.contains(p)) {
+                self.nw_click(Some(p), Default::default());
             }
         }
     }
@@ -1307,21 +1315,19 @@ impl App {
             match &e.kind {
                 Kind::Door { flip, .. } => {
                     let sn = if *flip { -n } else { n };
-                    let hinge = p0 + sn * (th * 0.5);
-                    let leaf_end = hinge + sn * w;
-                    pen.line(hinge, leaf_end, Stroke::new(lw + 0.8, col));
-                    let other = p1 + sn * (th * 0.5);
-                    // swing arc
-                    let mut pts = vec![];
-                    for i in 0..=16 {
-                        let k = i as f32 / 16.0;
-                        let ang = k * FRAC_PI_2;
-                        let v1 = (leaf_end - hinge).norm();
-                        let v2 = (other - hinge).norm();
-                        let dd = v1 * ang.cos() + v2 * ang.sin();
-                        pts.push(pen.s(hinge + dd * w));
+                    let leaves = door_leaves(w);
+                    let lw_leaf = w / leaves as f32;
+                    for (jamb, shut) in [(p0, dir), (p1, -dir)].into_iter().take(leaves) {
+                        let hinge = jamb + sn * (th * 0.5);
+                        pen.line(hinge, hinge + sn * lw_leaf, Stroke::new(lw + 0.8, col));
+                        // swing arc
+                        let mut pts = vec![];
+                        for i in 0..=16 {
+                            let ang = i as f32 / 16.0 * FRAC_PI_2;
+                            pts.push(pen.s(hinge + (sn * ang.cos() + shut * ang.sin()) * lw_leaf));
+                        }
+                        painter.add(Shape::line(pts, Stroke::new(lw * 0.8, if self.is_hl(e) { col } else { mix(col, Color32::WHITE, 0.3) })));
                     }
-                    painter.add(Shape::line(pts, Stroke::new(lw * 0.8, if self.is_hl(e) { col } else { mix(col, Color32::WHITE, 0.3) })));
                     pen.line(p0 + n * (th * 0.5), p1 + n * (th * 0.5), Stroke::new(0.6, mix(col, Color32::WHITE, 0.5)));
                 }
                 Kind::Window { .. } => {
@@ -1593,13 +1599,15 @@ impl App {
         for e in els.iter().filter(|e| e.cat() == Cat::Room) {
             if let Kind::Room { a, b, name, num } = &e.kind {
                 let c = self.elem_color(e, Color32::from_rgb(0x20, 0x20, 0x20));
-                let cc = a.lerp(*b, 0.5);
                 let Some(ts) = readable(pen.px(self.anno(2.6)), 8.5) else { continue };
-                let sp = pen.s(cc);
+                let sp = pen.s(self.room_tag_at(e.id, *a, *b));
                 let area = (b.x - a.x).abs() * (b.y - a.y).abs() / 1.0e6;
                 let nw = painter.layout_no_wrap(name.clone(), theme::bold_font(ts), c).size().x;
-                let back = Rect::from_center_size(sp + vec2(0.0, ts * 0.33), vec2(nw.max(ts * 4.6) + 6.0, ts * 3.5));
-                painter.rect_filled(back, 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 215));
+                // the paper behind it ends at the walls
+                let back = Rect::from_center_size(sp + vec2(0.0, ts * 0.33), vec2(nw.max(ts * 4.6) + 6.0, ts * 3.5)).intersect(Rect::from_two_pos(pen.s(*a), pen.s(*b)).shrink(3.0));
+                if back.is_positive() {
+                    painter.rect_filled(back, 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 215));
+                }
                 painter.text(sp - vec2(0.0, ts * 0.9), Align2::CENTER_CENTER, name, theme::bold_font(ts), c);
                 let nr = painter.text(sp + vec2(0.0, ts * 0.35), Align2::CENTER_CENTER, num, theme::font(ts * 0.9), c);
                 painter.rect_stroke(nr.expand2(vec2(3.0, 1.0)), 0.0, Stroke::new(0.8, c), egui::StrokeKind::Middle);
@@ -1869,7 +1877,7 @@ impl App {
                 SnapKind::Intersection => t("교차점", "Intersection"),
                 _ => "",
             };
-            let name = if hit.cad { format!("{name} (CAD)") } else { name.to_string() };
+            let name = if hit.from.is_empty() { name.to_string() } else { format!("{name} ({})", hit.from) };
             let gal = painter.layout_no_wrap(name, theme::font(11.0), Color32::from_rgb(0x20, 0x20, 0x20));
             let r = Rect::from_min_size(sp + vec2(10.0, 10.0), gal.size() + vec2(6.0, 2.0));
             painter.rect(r, 1.0, Color32::from_rgb(0xFF, 0xFF, 0xE1), Stroke::new(1.0, Color32::from_rgb(0x80, 0x80, 0x80)), egui::StrokeKind::Inside);

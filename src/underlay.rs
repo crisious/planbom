@@ -43,17 +43,25 @@ impl Underlay {
     fn key(&self) -> String {
         format!("{}|{}|{}|{}|{}", self.path, self.unit_mm, self.offset[0], self.offset[1], self.rot_deg)
     }
-    fn to_world(&self, q: [f64; 2]) -> P2 {
+    pub fn to_world(&self, q: [f64; 2]) -> P2 {
         let (s, c) = self.rot_deg.to_radians().sin_cos();
         let (x, y) = (q[0] * self.unit_mm, q[1] * self.unit_mm);
         p2((self.offset[0] + x * c - y * s) as f32, (self.offset[1] + x * s + y * c) as f32)
+    }
+    /// Make the drawing `k` times larger; the model point `keep` stays where it is.
+    pub fn rescale(&mut self, keep: P2, k: f64) {
+        self.unit_mm *= k;
+        let a = [keep.x as f64, keep.y as f64];
+        for i in 0..2 {
+            self.offset[i] = a[i] - (a[i] - self.offset[i]) * k;
+        }
     }
 }
 
 const CAD_FILTER: crate::platform::Filter = ("AutoCAD DWG, DXF", &["dwg", "dxf", "DWG", "DXF"]);
 
 /// Cache key of a drawing: its path on the desktop, "web:<name>" for a browser upload.
-fn cad_key(name: &str, path: Option<&Path>) -> String {
+pub(crate) fn cad_key(name: &str, path: Option<&Path>) -> String {
     match path {
         Some(p) => p.to_string_lossy().to_string(),
         None => format!("web:{name}"),
@@ -61,7 +69,7 @@ fn cad_key(name: &str, path: Option<&Path>) -> String {
 }
 
 /// Unit choices offered when linking: (mm per unit, label). 0 = from the file / guessed.
-const UNITS: [(f64, &str, &str); 6] = [
+pub(crate) const UNITS: [(f64, &str, &str); 6] = [
     (0.0, "자동", "Auto"),
     (1.0, "mm", "mm"),
     (10.0, "cm", "cm"),
@@ -70,7 +78,7 @@ const UNITS: [(f64, &str, &str); 6] = [
     (304.8, "피트", "feet"),
 ];
 
-fn unit_label(mm: f64) -> String {
+pub(crate) fn unit_label(mm: f64) -> String {
     for (v, ko, en) in UNITS.iter().skip(1) {
         if (v - mm).abs() < 1e-9 {
             return if is_english() { en.to_string() } else { ko.to_string() };
@@ -79,7 +87,71 @@ fn unit_label(mm: f64) -> String {
     format!("{mm} mm")
 }
 
-fn thousands(n: usize) -> String {
+/// A typed length in millimetres: "3600", "3,600 mm", "3.6m", "360 cm", "12'-6\"".
+pub fn parse_len(s: &str) -> Option<f64> {
+    let s = s.trim().replace(',', "").replace(['′', '’'], "'").replace(['″', '”'], "\"").to_lowercase();
+    let num = |q: &str| q.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0);
+    if let Some((ft, rest)) = s.split_once('\'') {
+        let inch = rest.trim_matches(|c: char| c == '"' || c == '-' || c == ' ');
+        return Some(num(ft)? * 304.8 + if inch.is_empty() { 0.0 } else { num(inch)? * 25.4 });
+    }
+    for (unit, k) in [("mm", 1.0), ("cm", 10.0), ("m", 1000.0), ("\"", 25.4)] {
+        if let Some(q) = s.strip_suffix(unit) {
+            return num(q).map(|v| v * k);
+        }
+    }
+    num(&s)
+}
+
+/// The factor nearest to `k` among those that a wrong unit or a printed scale leave behind,
+/// if it is not further off than `part` (0.01 = 1%), and what it means.
+fn factor_near(k: f64, part: f64) -> Option<(f64, String)> {
+    let named = [
+        (1.0, t("이미 실제 크기인 도면", "already at its real size")),
+        (25.4, t("인치로 그린 도면", "drawn in inches")),
+        (304.8, t("피트로 그린 도면", "drawn in feet")),
+        (1000.0, t("m로 그린 도면", "drawn in metres")),
+        (10.0, t("cm로 그린 도면", "drawn in centimetres")),
+        (0.1, t("cm가 아니라 mm로 그린 도면", "drawn in millimetres, not centimetres")),
+        (0.001, t("m가 아니라 mm로 그린 도면", "drawn in millimetres, not metres")),
+        (1.0 / 25.4, t("인치가 아니라 mm로 그린 도면", "drawn in millimetres, not inches")),
+        (1.0 / 304.8, t("피트가 아니라 mm로 그린 도면", "drawn in millimetres, not feet")),
+    ];
+    let off = |v: f64| (k / v - 1.0).abs();
+    let scales = [20.0, 30.0, 40.0, 50.0, 60.0, 100.0, 150.0, 200.0, 250.0, 300.0, 500.0, 600.0];
+    let all = named.iter().map(|(v, n)| (*v, n.to_string())).chain(scales.iter().map(|v| (*v, format!("1:{v} {}", t("축척으로 줄여 그린 도면", "scale drawing")))));
+    all.filter(|f| off(f.0) < part).min_by(|a, b| off(a.0).total_cmp(&off(b.0)))
+}
+
+/// The factor that was surely meant by two points picked with care.
+fn known_factor(k: f64) -> Option<(f64, String)> {
+    factor_near(k, 0.012)
+}
+
+/// "× 25.4", "÷ 304.8"
+fn factor_text(k: f64) -> String {
+    if k >= 1.0 {
+        format!("× {}", (k * 10_000.0).round() / 10_000.0)
+    } else {
+        format!("÷ {}", (10_000.0 / k).round() / 10_000.0)
+    }
+}
+
+/// The usual factor close to `k` (inches, 1:50, ...), else `k` itself.
+pub fn usual_factor(k: f64) -> f64 {
+    known_factor(k).map_or(k, |f| f.0)
+}
+
+/// "48.00 × 20.00 m"
+fn size_label(size: [f64; 2], mm: f64) -> String {
+    let f = |v: f64| {
+        let m = v * mm / 1000.0;
+        if m >= 1000.0 { format!("{m:.0}") } else if m >= 1.0 { format!("{m:.2}") } else { format!("{m:.3}") }
+    };
+    format!("{} × {} m", f(size[0]), f(size[1]))
+}
+
+pub(crate) fn thousands(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, ch) in s.chars().enumerate() {
@@ -333,6 +405,19 @@ impl Placed {
         }
     }
 
+    /// Boxes around the writing that is shown at `px` pixels per millimetre.
+    fn words(&self, u: &Underlay, px: f32, out: &mut Vec<(P2, P2)>) {
+        let hidden = self.hidden(u);
+        // a little below the size from which it is drawn: `px` goes in steps
+        for tx in self.texts.iter().filter(|x| x.h * px >= 3.2 && !hidden.get(x.layer as usize).copied().unwrap_or(false)).take(20_000) {
+            let size = p2(crate::tags::letters(&tx.s) * tx.h * 1.2, tx.h * 1.3);
+            let x0 = -size.x * [0.0, 0.5, 1.0][tx.ha.min(2) as usize];
+            let y0 = -size.y * [0.2, 0.0, 0.5, 1.0][tx.va.min(3) as usize];
+            let q = [p2(x0, y0), p2(x0 + size.x, y0), p2(x0 + size.x, y0 + size.y), p2(x0, y0 + size.y)];
+            out.push(crate::tags::around(&q.map(|c| tx.p + c.rotate_about(p2(0.0, 0.0), tx.rot))));
+        }
+    }
+
     /// Snap candidates near `w`: (point, kind, segment it lies on).
     fn snaps(&self, u: &Underlay, w: P2, tol: f32, out: &mut Vec<(P2, CadSnap, Option<(P2, P2)>)>) {
         let mut cand = Vec::new();
@@ -427,9 +512,12 @@ pub struct CadCache {
     pub placed: HashMap<String, Placed>,
 }
 
+/// Marks a drawing that comes with the program (`examples::builtin`).
+pub const BUILTIN: &str = "builtin:";
+
 /// File name shown for a link key ("web:" marks a drawing uploaded in a browser).
 pub fn display_name(key: &str) -> String {
-    let k = key.strip_prefix("web:").unwrap_or(key);
+    let k = key.strip_prefix("web:").or_else(|| key.strip_prefix(BUILTIN)).unwrap_or(key);
     k.rsplit(['/', '\\']).next().unwrap_or(k).to_string()
 }
 
@@ -438,7 +526,11 @@ impl CadCache {
         self.files
             .entry(path.to_string())
             .or_insert_with(|| {
-                if crate::platform::WEB || path.starts_with("web:") {
+                if let Some(name) = path.strip_prefix(BUILTIN) {
+                    // an example drawing: always at hand, in the browser too
+                    let data = crate::examples::builtin(name).ok_or_else(|| t("이 버전에는 없는 예제 도면입니다.", "This example drawing is not in this version.").to_string())?;
+                    cad::load_bytes(&data).map(Arc::new).map_err(|e| e.text(!is_english()))
+                } else if crate::platform::WEB || path.starts_with("web:") {
                     Err(t(
                         "이 도면 파일을 다시 선택해 주세요 ('링크 관리' → '파일 다시 선택').",
                         "Pick this drawing file again (Manage Links → Pick file again).",
@@ -464,16 +556,41 @@ pub struct ImportDlg {
     path: String,
     result: Result<Arc<CadDrawing>, String>,
     unit: usize,
+    /// index into `SCALES`
+    scale: usize,
     origin: bool,
     level: usize,
     halftone: bool,
 }
+
+/// Drawing scales offered when linking (1:n); 1 = drawn in real size.
+const SCALES: [u32; 9] = [1, 10, 20, 30, 50, 60, 100, 200, 500];
 
 impl ImportDlg {
     /// The picked file could be read.
     pub fn is_ok(&self) -> bool {
         self.result.is_ok()
     }
+    /// Millimetres of the building per drawing unit, as chosen.
+    fn unit_mm(&self, d: &CadDrawing) -> f64 {
+        let u = if self.unit == 0 { d.unit.mm } else { UNITS[self.unit].0 };
+        u * SCALES[self.scale] as f64
+    }
+}
+
+/// "Set scale": one known length gives a linked drawing its real size.
+#[derive(Default)]
+pub struct CadScaleUi {
+    pub open: bool,
+    /// linked drawing (index into `Project::underlays`)
+    pub which: usize,
+    /// real distance between the two points, as typed
+    pub real: String,
+    /// keep the measured factor even when it is close to a usual one
+    pub as_measured: bool,
+    /// unit and place before the last change
+    back: Option<(usize, f64, [f64; 2])>,
+    pub msg: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -481,6 +598,279 @@ impl ImportDlg {
 // ---------------------------------------------------------------------------
 
 impl App {
+    /// Open "set scale" for the drawing of this level and start picking two points.
+    pub fn open_cad_scale(&mut self) {
+        let lvl = self.level();
+        if let Some(i) = self.proj.underlays.iter().position(|u| u.level == lvl && u.visible) {
+            self.cad_scale.which = i;
+        } else if let Some(u) = self.proj.underlays.first() {
+            // the drawing is on another level: go there
+            let l = u.level;
+            self.cad_scale.which = 0;
+            self.proj.underlays[0].visible = true;
+            if let Some(v) = self.proj.views.iter().position(|v| v.level == l && !v.ceiling) {
+                self.cur_view = v;
+                self.plan_cam_init = false;
+            }
+        }
+        self.cad_scale.open = true;
+        self.cad_scale.msg.clear();
+        if !self.proj.underlays.is_empty() {
+            self.set_tool(crate::app::Tool::Measure);
+        }
+    }
+
+    /// How much larger the drawing has to become, from the two points and the typed length.
+    /// A usual factor (inches, 1:50, ...) close to it is taken exactly.
+    pub fn cad_scale_factor(&self) -> Option<(f64, Option<String>)> {
+        let (a, b) = self.measure?;
+        let drawn = (b.x as f64 - a.x as f64).hypot(b.y as f64 - a.y as f64);
+        let real = parse_len(&self.cad_scale.real).filter(|v| *v > 0.0)?;
+        if drawn < 1e-3 {
+            return None;
+        }
+        let k = real / drawn;
+        match known_factor(k).filter(|_| !self.cad_scale.as_measured) {
+            Some((v, name)) => Some((v, Some(name))),
+            None => Some((k, None)),
+        }
+    }
+
+    /// A usual factor that is only roughly what was picked: worth asking about.
+    pub fn cad_scale_hint(&self) -> Option<(f64, String)> {
+        match self.cad_scale_factor() {
+            Some((k, None)) => factor_near(k, 0.07),
+            _ => None,
+        }
+    }
+
+    pub fn apply_cad_scale(&mut self) {
+        if let Some((k, _)) = self.cad_scale_factor() {
+            self.scale_cad_by(k);
+        }
+    }
+
+    pub fn scale_cad_by(&mut self, k: f64) {
+        let Some((a, b)) = self.measure else { return };
+        let i = self.cad_scale.which;
+        let Some(u) = self.proj.underlays.get_mut(i) else { return };
+        self.cad_scale.back = Some((i, u.unit_mm, u.offset));
+        u.rescale(a, k);
+        let path = u.path.clone();
+        let mm = u.unit_mm;
+        self.measure = Some((a, a + (b - a) * k as f32));
+        self.dirty = true;
+        self.cad_prepare();
+        self.zoom_fit_underlay(i);
+        let size = self.cad.drawing(&path).map(|d| size_label(d.size(), mm)).unwrap_or_default();
+        self.cad_scale.msg = format!("{} {}", t("축척을 맞췄습니다. 도면 크기:", "Scale set. Drawing size:"), size);
+        self.status = self.cad_scale.msg.clone();
+    }
+
+    /// Put the drawing back to the size it had before "set scale".
+    pub fn undo_cad_scale(&mut self) {
+        let Some((i, mm, offset)) = self.cad_scale.back.take() else { return };
+        let Some(u) = self.proj.underlays.get_mut(i) else { return };
+        let k = (mm / u.unit_mm) as f32;
+        (u.unit_mm, u.offset) = (mm, offset);
+        self.measure = self.measure.map(|(a, b)| (a, a + (b - a) * k));
+        self.dirty = true;
+        self.cad_prepare();
+        self.zoom_fit_underlay(i);
+        self.cad_scale.msg = t("처음 크기로 되돌렸습니다.", "Back to the size it had.").into();
+        self.status = self.cad_scale.msg.clone();
+    }
+
+    fn cad_scale_window(&mut self, ctx: &egui::Context) {
+        if !self.cad_scale.open {
+            return;
+        }
+        enum Act {
+            Link,
+            Pick,
+            Apply,
+            By(f64),
+            Back,
+            Which(usize),
+        }
+        let mut act: Option<Act> = None;
+        let mut open = true;
+        let names: Vec<String> = self.proj.underlays.iter().map(|u| format!("{} · {}", u.name, self.proj.level_name(u.level))).collect();
+        self.cad_scale.which = self.cad_scale.which.min(names.len().saturating_sub(1));
+        let now = self.proj.underlays.get(self.cad_scale.which).map(|u| (u.path.clone(), u.unit_mm));
+        let size = now.as_ref().and_then(|(p, _)| self.cad.drawing(p).ok()).map(|d| d.size());
+        let factor = self.cad_scale_factor();
+        let hint = self.cad_scale_hint();
+        let drawn = self.measure.map(|(a, b)| a.dist(b));
+        let picking = self.tool == crate::app::Tool::Measure;
+        let picked = self.pts.len();
+        let mut marks: Vec<(&'static str, Rect)> = vec![];
+        let at = self.beside_plan(424.0);
+        let st = &mut self.cad_scale;
+        egui::Window::new(t("도면 축척 맞추기", "Set the drawing's scale")).id(egui::Id::new("cad_scale")).open(&mut open).collapsible(false).resizable(false).default_pos(at).default_width(380.0).show(ctx, |ui| {
+            ui.set_max_width(400.0);
+            let Some((_, mm)) = &now else {
+                ui.label(t("먼저 DWG/DXF 도면을 링크해 주세요.", "Link a DWG/DXF drawing first."));
+                if crate::aibom::icon_button(ui, crate::icons::Icon::LinkCad, true, t("CAD 도면 링크...", "Link CAD drawing..."), true, vec2(0.0, 28.0)).clicked() {
+                    act = Some(Act::Link);
+                }
+                return;
+            };
+            ui.horizontal(|ui| {
+                ui.label(t("도면", "Drawing"));
+                egui::ComboBox::from_id_salt("cadscale_pick").selected_text(names.get(st.which).cloned().unwrap_or_default()).width(290.0).show_ui(ui, |ui| {
+                    for (i, n) in names.iter().enumerate() {
+                        if ui.selectable_label(i == st.which, n).clicked() {
+                            act = Some(Act::Which(i));
+                        }
+                    }
+                });
+            });
+            if let Some(z) = size {
+                ui.label(RichText::new(format!("{} {}", t("지금 크기:", "Size now:"), size_label(z, *mm))).color(theme::TEXT_DIM));
+            }
+            ui.separator();
+            let step = |ui: &mut egui::Ui, n: &str, s: &str| {
+                ui.horizontal(|ui| {
+                    theme::step_mark(ui, n);
+                    ui.label(RichText::new(s).strong());
+                });
+            };
+            step(ui, "1", t("평면에서 실제 길이를 아는 두 점을 찍으세요", "Pick two points whose real distance you know"));
+            ui.horizontal(|ui| {
+                ui.add_space(20.0);
+                let s = match drawn {
+                    Some(d) => format!("{} {} mm", t("도면에서 잰 길이:", "Measured in the drawing:"), if d >= 100.0 { crate::model::fmt_len(d) } else { format!("{d:.2}") }),
+                    None if !picking => t("측정 도구가 꺼져 있습니다.", "The measure tool is off.").into(),
+                    None if picked == 1 => t("두 번째 점을 찍으세요. 선 끝에 붙습니다.", "Now the second point. It snaps to line ends.").into(),
+                    None => t("벽 끝, 기둥 중심선, 치수선의 양 끝이 좋습니다.", "Wall ends, grid lines or a dimension's ends work well.").into(),
+                };
+                ui.label(RichText::new(s).color(if drawn.is_some() { theme::TEXT } else { theme::TEXT_DIM }));
+                if (drawn.is_some() || !picking) && ui.small_button(t("다시 찍기", "Pick again")).clicked() {
+                    act = Some(Act::Pick);
+                }
+            });
+            ui.add_space(4.0);
+            step(ui, "2", t("그 두 점의 실제 길이를 입력하세요", "Type the real distance"));
+            ui.horizontal(|ui| {
+                ui.add_space(20.0);
+                let r = ui.add(egui::TextEdit::singleline(&mut st.real).desired_width(120.0).hint_text("6000, 6m"));
+                marks.push(("cadscale_real", r.rect));
+                let v = parse_len(&st.real);
+                ui.label(
+                    RichText::new(match v {
+                        Some(v) => format!("= {} mm", crate::model::fmt_len(v as f32)),
+                        None if st.real.trim().is_empty() => t("mm 또는 6m, 600cm처럼", "mm, or like 6m, 600cm").into(),
+                        None => t("숫자로 입력해 주세요", "Please type a number").into(),
+                    })
+                    .color(theme::TEXT_DIM),
+                );
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && factor.is_some() {
+                    act = Some(Act::Apply);
+                }
+            });
+            ui.add_space(4.0);
+            match &factor {
+                Some((k, _)) if (k - 1.0).abs() < 0.0005 => {
+                    ui.label(RichText::new(t("✔ 도면 크기가 실제와 맞습니다.", "✔ The drawing already has its real size.")).color(Color32::from_rgb(0x1E, 0x7A, 0x3A)));
+                }
+                Some((k, name)) => {
+                    let z = size.map(|z| size_label(z, mm * k)).unwrap_or_default();
+                    ui.label(RichText::new(format!("{}  →  {} {z}", factor_text(*k), t("도면 크기", "drawing size"))).strong());
+                    if let Some(n) = name {
+                        ui.label(RichText::new(format!("{} {}", n, t("비율로 정확히 맞춥니다.", "- the exact factor is used."))).color(theme::TEXT_DIM));
+                    }
+                    if let (Some((v, n)), false) = (&hint, st.as_measured) {
+                        // the points were a little off: ask instead of scaling to an odd number
+                        egui::Frame::new().fill(Color32::from_rgb(0xFF, 0xF6, 0xDC)).stroke(Stroke::new(1.0, Color32::from_rgb(0xE6, 0xC8, 0x78))).corner_radius(3.0).inner_margin(6.0).show(ui, |ui| {
+                            ui.label(format!("{} {} ({})", t("비슷한 비율:", "Close to:"), n, factor_text(*v)));
+                            let z = size.map(|z| size_label(z, mm * v)).unwrap_or_default();
+                            let r = ui.button(if (v - 1.0).abs() < 1e-9 { t("지금 크기 그대로 두기", "Leave the size as it is").to_string() } else { format!("{}  →  {z}", t("이 비율로 맞추기", "Use this factor")) });
+                            marks.push(("cadscale_near", r.rect));
+                            if r.clicked() {
+                                act = Some(Act::By(*v));
+                            }
+                        });
+                    }
+                }
+                None => {}
+            }
+            if factor.is_some() || st.as_measured {
+                ui.checkbox(&mut st.as_measured, t("찍은 길이 그대로 쓰기 (비율을 반올림하지 않음)", "Use exactly what I picked (do not round the factor)"));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let can = factor.as_ref().is_some_and(|(k, _)| (k - 1.0).abs() >= 0.0005);
+                let r = crate::aibom::icon_button(ui, crate::icons::Icon::CadScale, can, t("축척 맞추기", "Set the scale"), true, vec2(130.0, 28.0));
+                marks.push(("cadscale_apply", r.rect));
+                if r.clicked() {
+                    act = Some(Act::Apply);
+                }
+                let r = ui.add_enabled(st.back.is_some(), egui::Button::new(t("되돌리기", "Undo")).min_size(vec2(80.0, 28.0)));
+                marks.push(("cadscale_back", r.rect));
+                if r.clicked() {
+                    act = Some(Act::Back);
+                }
+            });
+            if !st.msg.is_empty() {
+                ui.label(RichText::new(&st.msg).color(Color32::from_rgb(0x1E, 0x7A, 0x3A)));
+            }
+            ui.label(RichText::new(t("이미 모델로 만든 벽·덕트의 크기는 바뀌지 않으니, 모델로 만들기 전에 맞추세요.", "Walls and ducts already built keep their size, so set the scale before building the model.")).small().color(theme::TEXT_DIM));
+        });
+        for (k, r) in marks {
+            self.marks.insert(k, r);
+        }
+        if !open {
+            self.cad_scale.open = false;
+            if self.tool == crate::app::Tool::Measure {
+                self.set_tool(crate::app::Tool::Select);
+            }
+        }
+        match act {
+            None => {}
+            Some(Act::Link) => self.link_cad(),
+            Some(Act::Pick) => {
+                self.set_tool(crate::app::Tool::Measure);
+                self.cad_scale.msg.clear();
+            }
+            Some(Act::Apply) => self.apply_cad_scale(),
+            Some(Act::By(k)) if (k - 1.0).abs() < 1e-9 => self.cad_scale.msg = t("도면 크기를 그대로 두었습니다.", "The drawing keeps its size.").into(),
+            Some(Act::By(k)) => self.scale_cad_by(k),
+            Some(Act::Back) => self.undo_cad_scale(),
+            Some(Act::Which(i)) => {
+                self.cad_scale.which = i;
+                self.cad_scale.msg.clear();
+                self.show_underlay(i);
+                self.set_tool(crate::app::Tool::Measure);
+            }
+        }
+    }
+
+    /// Where a window about the plan opens: left of the plan, over the 3D view, so that what
+    /// it marks in the plan stays in sight.
+    pub fn beside_plan(&self, width: f32) -> Pos2 {
+        let r = self.plan_rect;
+        if r.is_positive() {
+            pos2((r.left() - width - 16.0).max(12.0), r.top() + 30.0)
+        } else {
+            pos2(330.0, 190.0)
+        }
+    }
+
+    /// Go to the plan of a linked drawing and frame it.
+    pub fn show_underlay(&mut self, i: usize) {
+        let Some(u) = self.proj.underlays.get_mut(i) else { return };
+        u.visible = true;
+        let lvl = u.level;
+        if self.level() != lvl {
+            if let Some(vi) = self.proj.views.iter().position(|v| v.level == lvl && !v.ceiling) {
+                self.cur_view = vi;
+            }
+        }
+        self.cad_prepare();
+        self.zoom_fit_underlay(i);
+    }
+
     /// Load and place the drawings shown on the current level (call once per frame).
     pub fn cad_prepare(&mut self) {
         let lvl = self.level();
@@ -513,6 +903,20 @@ impl App {
         for (u, p) in self.level_underlays() {
             p.draw(painter, rect, &self.plan_cam, u);
         }
+    }
+
+    /// What is linked and shown on this level, for noticing changes.
+    pub fn underlay_stamp(&self) -> String {
+        self.level_underlays().map(|(u, _)| format!("{}{:?};", u.key(), u.hidden_layers)).collect()
+    }
+
+    /// Boxes around the writing in the drawings of this level.
+    pub fn underlay_words(&self, px: f32) -> Vec<(P2, P2)> {
+        let mut out = vec![];
+        for (u, p) in self.level_underlays() {
+            p.words(u, px, &mut out);
+        }
+        out
     }
 
     pub fn cad_snaps(&self, w: P2, tol: f32) -> Vec<(P2, CadSnap, Option<(P2, P2)>)> {
@@ -593,13 +997,13 @@ impl App {
         self.cad.files.insert(ps.clone(), result.clone());
         let origin = match &result {
             Ok(d) => {
-                let u = d.guess_unit_mm();
-                let c = [(d.lo[0] + d.hi[0]) * 0.5 * u, (d.lo[1] + d.hi[1]) * 0.5 * u];
+                let u = d.unit.mm;
+                let c =[(d.lo[0] + d.hi[0]) * 0.5 * u, (d.lo[1] + d.hi[1]) * 0.5 * u];
                 c[0].abs().max(c[1].abs()) < 1.0e6
             }
             Err(_) => true,
         };
-        self.cad_import = Some(ImportDlg { path: ps, result, unit: 0, origin, level: self.level(), halftone: true });
+        self.cad_import = Some(ImportDlg { path: ps, result, unit: 0, scale: 0, origin, level: self.level(), halftone: true });
     }
 
     /// The file of linked drawing `i` was picked again.
@@ -628,7 +1032,7 @@ impl App {
     pub fn confirm_cad_import(&mut self) {
         let Some(dlg) = self.cad_import.take() else { return };
         let Ok(d) = dlg.result.clone() else { return };
-        let unit_mm = if dlg.unit == 0 { d.guess_unit_mm() } else { UNITS[dlg.unit].0 };
+        let unit_mm = dlg.unit_mm(&d);
         let offset = if dlg.origin {
             [0.0, 0.0]
         } else {
@@ -685,14 +1089,18 @@ impl App {
     pub fn cad_windows(&mut self, ctx: &egui::Context) {
         self.cad_import_window(ctx);
         self.cad_manage_window(ctx);
+        self.cad_scale_window(ctx);
     }
 
     fn cad_import_window(&mut self, ctx: &egui::Context) {
         let Some(dlg) = self.cad_import.as_mut() else { return };
         let mut open = true;
         let mut ok = false;
+        let mut build = false;
         let mut cancel = false;
+        let mut build_rect = Rect::NOTHING;
         let levels: Vec<String> = self.proj.levels.iter().map(|l| l.name.clone()).collect();
+        let result = dlg.result.clone();
         egui::Window::new(t("CAD 도면 링크", "Link CAD drawing"))
             .id(egui::Id::new("cad_import"))
             .open(&mut open)
@@ -702,7 +1110,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.label(RichText::new(display_name(&dlg.path)).strong());
                 ui.add_space(4.0);
-                match &dlg.result {
+                match &result {
                     Err(e) => {
                         ui.label(RichText::new(e).color(Color32::from_rgb(0xB0, 0x20, 0x20)));
                         ui.add_space(6.0);
@@ -733,8 +1141,8 @@ impl App {
                             let auto = format!(
                                 "{} ({}: {})",
                                 t("자동", "Auto"),
-                                if d.unit_mm().is_some() { t("파일", "file") } else { t("추정", "guess") },
-                                unit_label(d.guess_unit_mm())
+                                if d.unit.from_file { t("파일", "file") } else { t("추정", "guess") },
+                                unit_label(d.unit.mm)
                             );
                             let label = |i: usize| if i == 0 { auto.clone() } else { (if is_english() { UNITS[i].2 } else { UNITS[i].1 }).to_string() };
                             egui::ComboBox::from_id_salt("cad_unit").selected_text(label(dlg.unit)).width(190.0).show_ui(ui, |ui| {
@@ -742,6 +1150,17 @@ impl App {
                                     ui.selectable_value(&mut dlg.unit, i, label(i));
                                 }
                             });
+                            ui.end_row();
+                            ui.label(t("축척", "Scale"));
+                            let sc = |i: usize| if SCALES[i] == 1 { t("1:1 (실제 크기로 그린 도면)", "1:1 (drawn in real size)").to_string() } else { format!("1:{}", SCALES[i]) };
+                            egui::ComboBox::from_id_salt("cad_scale_pick").selected_text(sc(dlg.scale)).width(190.0).show_ui(ui, |ui| {
+                                for i in 0..SCALES.len() {
+                                    ui.selectable_value(&mut dlg.scale, i, sc(i));
+                                }
+                            });
+                            ui.end_row();
+                            ui.label(t("실제 크기", "Real size"));
+                            ui.label(RichText::new(size_label(d.size(), dlg.unit_mm(d))).strong()).on_hover_text(t("건물 크기와 다르면 단위나 축척을 바꾸세요. 링크한 뒤 '축척 맞추기'로 재서 맞출 수도 있습니다.", "If this is not the size of the building, change the units or the scale. 'Set Scale' can also measure it after linking."));
                             ui.end_row();
                             ui.label(t("배치", "Placement"));
                             ui.vertical(|ui| {
@@ -760,10 +1179,35 @@ impl App {
                             ui.checkbox(&mut dlg.halftone, t("회색으로 흐리게 (하프톤)", "Grey halftone"));
                             ui.end_row();
                         });
+                        ui.scope(|ui| {
+                            ui.set_max_width(400.0);
+                            if let (Some(says), 0) = (d.unit.file_says, dlg.unit) {
+                                let s = if is_english() {
+                                    format!("The file says {}, but its lettering only fits {}. Check the real size above.", unit_label(says), unit_label(d.unit.mm))
+                                } else {
+                                    format!("파일에는 '{}'로 적혀 있지만 글자 크기가 맞지 않아 '{}'로 읽었습니다. 위의 실제 크기를 확인하세요.", unit_label(says), unit_label(d.unit.mm))
+                                };
+                                ui.label(RichText::new(s).color(Color32::from_rgb(0x9A, 0x5A, 0x00)));
+                            }
+                            if let (Some(p), 0) = (d.paper, dlg.scale) {
+                                let s = if is_english() {
+                                    format!("Drawn on an {p} sheet. A schematic can stay as it is; for a floor plan pick the scale written on it.")
+                                } else {
+                                    format!("{p} 용지 크기로 그린 도면입니다. 계통도면 그대로 두고, 평면도면 도면에 적힌 축척을 고르세요.")
+                                };
+                                ui.label(RichText::new(s).color(Color32::from_rgb(0x9A, 0x5A, 0x00)));
+                            }
+                        });
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             if ui.add(egui::Button::new(RichText::new(t("확인", "OK")).strong()).min_size(vec2(84.0, 24.0))).clicked() {
                                 ok = true;
+                            }
+                            let r = ui.add(egui::Button::new(t("링크하고 모델 만들기", "Link and build model")).min_size(vec2(130.0, 24.0))).on_hover_text(t("도면을 깔고, 벽·문·창·덕트를 찾아 모델로 만드는 창을 바로 엽니다", "Link the drawing and go straight to building walls, doors, windows and ducts from it"));
+                            build_rect = r.rect;
+                            if r.clicked() {
+                                ok = true;
+                                build = true;
                             }
                             if ui.add(egui::Button::new(t("취소", "Cancel")).min_size(vec2(84.0, 24.0))).clicked() {
                                 cancel = true;
@@ -772,8 +1216,14 @@ impl App {
                     }
                 }
             });
+        self.marks.insert("cad_import_build", build_rect);
         if ok {
             self.confirm_cad_import();
+            if build {
+                self.open_cad_qty(0);
+                self.cadqty.which = self.proj.underlays.len() - 1;
+                self.cad_qty_refresh();
+            }
         } else if cancel || !open {
             self.cad_import = None;
         }
@@ -789,6 +1239,8 @@ impl App {
         let mut reload: Option<usize> = None;
         let mut repick: Option<usize> = None;
         let mut fit: Option<usize> = None;
+        let mut scale: Option<usize> = None;
+        let mut build: Option<usize> = None;
         let mut add = false;
         let mut changed = false;
         let infos: Vec<Result<Arc<CadDrawing>, String>> = self.proj.underlays.clone().iter().map(|u| self.cad.drawing(&u.path)).collect();
@@ -843,6 +1295,12 @@ impl App {
                             ui.horizontal(|ui| {
                                 if ui.button(t("줌 맞춤", "Zoom to drawing")).clicked() {
                                     fit = Some(i);
+                                }
+                                if ui.button(t("축척 맞추기", "Set scale")).on_hover_text(t("도면에서 두 점을 찍고 실제 길이를 입력해 크기를 맞춥니다", "Pick two points in the drawing and type their real distance")).clicked() {
+                                    scale = Some(i);
+                                }
+                                if ui.button(t("모델로 만들기", "Build model")).on_hover_text(t("도면의 벽·문·창·덕트를 찾아 모델로 만듭니다", "Finds walls, doors, windows and ducts in the drawing and builds them")).clicked() {
+                                    build = Some(i);
                                 }
                                 if !crate::platform::WEB && ui.button(t("다시 불러오기", "Reload")).clicked() {
                                     reload = Some(i);
@@ -921,8 +1379,74 @@ impl App {
         if let Some(i) = repick {
             self.pick_cad_again(i);
         }
+        if let Some(i) = scale {
+            self.show_underlay(i);
+            self.open_cad_scale();
+            self.cad_scale.which = i;
+            self.cad_manage = false;
+        }
+        if let Some(i) = build {
+            self.show_underlay(i);
+            self.open_cad_qty(0);
+            self.cadqty.which = i;
+            self.cad_qty_refresh();
+            self.cad_manage = false;
+        }
         if add {
             self.link_cad();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lengths_are_read_the_way_people_write_them() {
+        for (s, want) in [
+            ("6000", Some(6000.0)),
+            (" 6,000 mm", Some(6000.0)),
+            ("6m", Some(6000.0)),
+            ("6.25 M", Some(6250.0)),
+            ("600cm", Some(6000.0)),
+            ("10'", Some(3048.0)),
+            ("10' 6\"", Some(3200.4)),
+            ("10′-6″", Some(3200.4)),
+            ("24\"", Some(609.6)),
+            ("", None),
+            ("긴 벽", None),
+            ("-5", None),
+        ] {
+            let got = parse_len(s);
+            assert!(match (got, want) { (Some(a), Some(b)) => (a - b as f64).abs() < 1e-6, (None, None) => true, _ => false }, "{s}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn a_factor_picked_by_hand_becomes_the_usual_one() {
+        for (k, want) in [(25.38, 25.4), (304.5, 304.8), (99.6, 100.0), (1003.0, 1000.0), (0.0394, 1.0 / 25.4), (50.3, 50.0)] {
+            assert!((usual_factor(k) - want).abs() < 1e-9, "{k} -> {}", usual_factor(k));
+        }
+        // nothing usual is near: exactly what was picked
+        assert_eq!(usual_factor(1.37), 1.37);
+        // a drawing that is right already is not stretched by half a percent
+        assert_eq!(usual_factor(1.005), 1.0);
+        // feet and 1:300 lie close together: the nearer one
+        assert_eq!((usual_factor(300.4), usual_factor(304.4)), (300.0, 304.8));
+        // a careless pick is only a hint
+        assert_eq!(known_factor(1.0 / 24.13).map(|f| f.0), None);
+        assert_eq!(factor_near(1.0 / 24.13, 0.07).map(|f| f.0), Some(1.0 / 25.4));
+        assert_eq!((factor_text(25.4), factor_text(1.0 / 304.8)), ("× 25.4".into(), "÷ 304.8".into()));
+    }
+
+    #[test]
+    fn a_drawing_grows_around_the_picked_point() {
+        let mut u = Underlay { path: "a".into(), name: "a".into(), level: 0, unit_mm: 1.0, offset: [500.0, -200.0], rot_deg: 30.0, visible: true, halftone: true, snap: true, hidden_layers: vec![] };
+        let (a, b) = ([10.0, 20.0], [250.0, 80.0]);
+        let (keep, was) = (u.to_world(a), u.to_world(a).dist(u.to_world(b)));
+        u.rescale(keep, 25.4);
+        assert!(u.to_world(a).dist(keep) < 0.01, "{:?} {:?}", u.to_world(a), keep);
+        assert!((u.to_world(a).dist(u.to_world(b)) / was - 25.4).abs() < 0.001);
     }
 }

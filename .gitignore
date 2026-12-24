@@ -2,3 +2,7 @@
 /target/
 # test pictures made by --screenshot / --demo runs
 /shots/
+# Navisworks models put here for testing are the owner's own work, not public examples
+/examples/*.nwd
+/examples/*.nwc
+/examples/*.nwf

@@ -1853,6 +1853,17 @@ pub fn info(id: u64) -> Option<PartInfo> {
     INFO.with(|i| i.borrow().get(&id).cloned())
 }
 
+/// Changes when the name, size, material or weight of a part does (the BOM lists them).
+pub fn info_stamp() -> u64 {
+    INFO.with(|i| {
+        i.borrow().iter().fold(0u64, |acc, (id, p)| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (id, &p.name, p.material.name(), p.mass.to_bits(), p.size.0.to_bits(), p.size.1.to_bits(), p.size.2.to_bits()).hash(&mut h);
+            acc.wrapping_add(h.finish())
+        })
+    })
+}
+
 pub fn part_name(id: u64) -> Option<String> {
     INFO.with(|i| i.borrow().get(&id).map(|p| p.name.clone()))
 }

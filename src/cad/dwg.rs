@@ -898,6 +898,229 @@ fn read_classes(d: &[u8], start: usize, v: u32, cp: u16) -> HashMap<u16, String>
     out
 }
 
+/// Class numbers (500+) to DXF names, R2004 and later (section "AcDb:Classes").
+fn read_classes_2004(d: &[u8], v: u32, maint: u8) -> HashMap<u16, String> {
+    let mut out = HashMap::new();
+    if d.len() < 32 {
+        return out;
+    }
+    let size = le32(d, 16) as usize;
+    let at = if v >= 32 || (v >= 24 && maint > 3) { 24 } else { 20 };
+    let mut r = Bits::new(d, at * 8, v);
+    r.end = ((at + size).min(d.len())) * 8;
+    let mut s = None;
+    if v >= 21 {
+        let bits = r.rl() as usize;
+        let end = (at * 8 + bits).min(d.len() * 8);
+        s = string_stream(d, end, d.len() * 8, v);
+    }
+    let max = r.bs();
+    r.rc();
+    r.rc();
+    r.b();
+    let count = (max as usize).saturating_sub(499).min(4000);
+    for _ in 0..count {
+        let num = r.bs();
+        r.bs();
+        let dxf = if v >= 21 {
+            match s.as_mut() {
+                Some(s) => {
+                    s.tu();
+                    s.tu();
+                    s.tu()
+                }
+                None => String::new(),
+            }
+        } else {
+            r.t8();
+            r.t8();
+            decode(&r.t8(), 30)
+        };
+        r.b();
+        r.bs();
+        for _ in 0..5 {
+            r.bl();
+        }
+        if r.err || num < 500 {
+            break;
+        }
+        out.insert(num, dxf.to_ascii_uppercase());
+    }
+    out
+}
+
+/// What the header says about the drawing's units.
+#[derive(Clone, Copy, Debug, Default)]
+struct HeadUnits {
+    insunits: Option<u16>,
+    lunits: Option<u16>,
+}
+
+/// Walk the header variables up to INSUNITS (they are stored without names, in a fixed order).
+fn header_units(d: &[u8], v: u32, maint: u8) -> HeadUnits {
+    const MARK: [u8; 16] = [0xCF, 0x7B, 0x1F, 0x23, 0xFD, 0xDE, 0x38, 0xA9, 0x5F, 0x7C, 0x68, 0xB8, 0x4E, 0x6D, 0x33, 0x5F];
+    let mut out = HeadUnits::default();
+    if d.len() < 64 || d[0..16] != MARK {
+        return out;
+    }
+    let size = le32(d, 16) as usize;
+    let at = if v >= 32 || (v >= 24 && maint > 3) { 24 } else { 20 };
+    let mut r = Bits::new(d, at * 8, v);
+    r.end = (at + size).min(d.len()) * 8;
+    if v >= 21 {
+        r.rl();
+    }
+    // text and handles sit in their own streams from 2007 on
+    fn tx(r: &mut Bits, n: usize) {
+        if r.v < 21 {
+            for _ in 0..n {
+                r.t8();
+            }
+        }
+    }
+    fn ha(r: &mut Bits, n: usize) {
+        if r.v < 21 {
+            for _ in 0..n {
+                r.h();
+            }
+        }
+    }
+    fn bs(r: &mut Bits, n: usize) {
+        for _ in 0..n {
+            r.bs();
+        }
+    }
+    fn bl(r: &mut Bits, n: usize) {
+        for _ in 0..n {
+            r.bl();
+        }
+    }
+    fn bd(r: &mut Bits, n: usize) {
+        for _ in 0..n {
+            r.bd();
+        }
+    }
+    fn cmc(r: &mut Bits, n: usize) {
+        for _ in 0..n {
+            r.bs();
+            if r.v >= 18 {
+                r.bl();
+                let fl = r.rc();
+                tx(r, (fl & 1) as usize + (fl >> 1 & 1) as usize);
+            }
+        }
+    }
+    let old = v <= 14;
+    let r = &mut r;
+    if v >= 27 {
+        r.bll();
+    }
+    bd(r, 4);
+    tx(r, 4);
+    bl(r, 2);
+    if old {
+        bs(r, 1);
+    }
+    if v < 18 {
+        ha(r, 1);
+    }
+    // on/off settings: DIMASO DIMSHO (DIMSAV) PLINEGEN … LIMCHECK (BLIPMODE) USRTIMER … SPLFRAME
+    // (ATTREQ ATTDIA) MIRRTEXT WORLDVIEW (WIREFRAME) TILEMODE PLIMCHECK VISRETAIN (DELOBJ) DISPSILH PELLIPSE
+    r.skip(2 + 7 + 4 + 2 + 3 + 2 + if old { 6 } else { 0 } + (v >= 18) as usize);
+    bs(r, 1); // PROXIGRAPHICS
+    if old {
+        bs(r, 1);
+    }
+    bs(r, 1); // TREEDEPTH
+    let lunits = r.bs();
+    if r.err || !(1..=5).contains(&lunits) {
+        return out;
+    }
+    out.lunits = Some(lunits);
+    if old {
+        return out; // INSUNITS came with R2000
+    }
+    bs(r, 3); // LUPREC AUNITS AUPREC
+    bs(r, 2); // ATTMODE PDMODE
+    if v >= 18 {
+        bl(r, 3);
+    }
+    bs(r, 19);
+    bd(r, 21);
+    if v <= 18 {
+        tx(r, 1); // MENUNAME
+    }
+    bl(r, 4);
+    if v >= 18 {
+        bl(r, 3);
+    }
+    bl(r, 4);
+    cmc(r, 1); // CECOLOR
+    r.h(); // HANDSEED stays in this stream
+    ha(r, 5);
+    bd(r, 1); // PSVPSCALE
+    for _ in 0..2 {
+        // paper space, then model space
+        bd(r, 9);
+        r.skip(4 * 64);
+        bd(r, 10);
+        ha(r, 2);
+        bs(r, 1);
+        ha(r, 1);
+        bd(r, 18);
+    }
+    // dimension settings
+    tx(r, 2);
+    bd(r, 9);
+    if v >= 21 {
+        bd(r, 2);
+        bs(r, 1);
+        cmc(r, 1);
+    }
+    r.skip(6);
+    bs(r, if v >= 21 { 4 } else { 3 });
+    bd(r, 9);
+    r.skip(1);
+    bs(r, 1);
+    r.skip(4);
+    cmc(r, 3);
+    bs(r, 11);
+    r.skip(2);
+    bs(r, 4);
+    r.skip(1);
+    bs(r, 1);
+    if v >= 21 {
+        r.skip(1);
+    }
+    if v >= 24 {
+        r.skip(1);
+        bd(r, 2);
+    }
+    ha(r, 5);
+    bs(r, 2);
+    // table and dictionary handles
+    ha(r, if v <= 15 { 13 } else { 12 });
+    bs(r, 2); // TSTACKALIGN TSTACKSIZE
+    tx(r, 2);
+    ha(r, if v >= 18 { 5 } else { 3 });
+    let weights = r.bl();
+    let ins = r.bs();
+    if !r.err && ins <= 24 && weights <= 0xFFFF {
+        out.insunits = Some(ins);
+    }
+    out
+}
+
+/// MEASUREMENT from the template section: false = imperial, true = metric.
+fn template_metric(d: &[u8]) -> Option<bool> {
+    let n = u16::from_le_bytes([*d.first()?, *d.get(1)?]) as usize;
+    match u16::from_le_bytes([*d.get(2 + n)?, *d.get(3 + n)?]) {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // objects
 // ---------------------------------------------------------------------------
@@ -923,11 +1146,14 @@ struct EntRec {
     next: u64,
     flip: bool,
     kind: Kind,
+    /// annotation or fill, not work to measure
+    aux: bool,
 }
 
 enum Obj {
     Layer(RawLayer),
-    BlockHdr { name: String, base: [f64; 2], xref: bool },
+    /// `rep`: the dynamic block that an anonymous block stands for (0 = none)
+    BlockHdr { name: String, base: [f64; 2], xref: bool, rep: u64 },
     Ent(EntRec),
     Other,
 }
@@ -982,7 +1208,8 @@ impl<'a> Reader<'a> {
         let fl = raw >> 8;
         let idx = (raw & 0x1FF) as i32;
         let mut c = aci(idx);
-        if fl & 0x80 != 0 {
+        // a colour-book colour (0x40) is only a handle: no RGB value follows
+        if fl & 0xC0 == 0x80 {
             let rgb = r.bl();
             c = method(rgb, idx);
         }
@@ -996,6 +1223,8 @@ impl<'a> Reader<'a> {
         if t >= 500 {
             return match self.classes.get(&t).map(|s| s.as_str()) {
                 Some("LWPOLYLINE") => Some(77),
+                // a table starts like a block reference to the block that draws it
+                Some("ACAD_TABLE") => Some(7),
                 _ => None,
             };
         }
@@ -1033,6 +1262,7 @@ impl<'a> Reader<'a> {
             hpos = base + r.rl() as usize;
         }
         r.h(); // own handle (the object map's is used)
+        let mut rep = 0u64;
         loop {
             // extended entity data
             let n = r.bs() as usize;
@@ -1040,7 +1270,15 @@ impl<'a> Reader<'a> {
                 break;
             }
             r.h();
-            r.skip(n * 8);
+            if typ == 49 && n == 12 {
+                // AcDbBlockRepBTag: 70 = 1, 5 = handle of the dynamic block
+                let b: Vec<u8> = (0..12).map(|_| r.rc()).collect();
+                if b[0..4] == [70, 1, 0, 5] {
+                    rep = b[4..12].iter().fold(0, |a, x| (a << 8) | *x as u64);
+                }
+            } else {
+                r.skip(n * 8);
+            }
         }
         if r.err {
             return None;
@@ -1076,7 +1314,7 @@ impl<'a> Reader<'a> {
                     r.bl();
                 }
                 let b = r.bd3();
-                Obj::BlockHdr { name, base: p2(b), xref: xref || overlaid }
+                Obj::BlockHdr { name, base: p2(b), xref: xref || overlaid, rep }
             } else {
                 let (frozen, off) = if v <= 14 {
                     // frozen, off (0 on every visible layer; "off" is mostly the
@@ -1202,7 +1440,20 @@ impl<'a> Reader<'a> {
         if h.err {
             layer = 0;
         }
-        Some(Obj::Ent(EntRec { handle, entmode, owner, layer, color, invisible, next, flip, kind }))
+        let aux = matches!(typ, 28 | 31 | 32 | 45);
+        Some(Obj::Ent(EntRec { handle, entmode, owner, layer, color, invisible, next, flip, kind, aux }))
+    }
+
+    /// (raw type, size) of the object at an address, for diagnostics.
+    fn type_at(&self, addr: usize) -> (u16, usize) {
+        let mut r = Bits::new(self.buf, addr * 8, self.v);
+        let size = r.ms() as usize;
+        if self.v >= 24 {
+            r.umc();
+            (r.bot(), size)
+        } else {
+            (r.bs(), size)
+        }
     }
 
     fn ent_data(&self, typ: u16, r: &mut Bits, s: &mut Option<Bits>, flip: &mut bool, invisible: &mut bool) -> Option<Kind> {
@@ -1660,23 +1911,40 @@ pub fn read(d: &[u8]) -> Result<RawDrawing, CadError> {
         _ => return Err(CadError::Version(ver)),
     };
     let cp = u16::from_le_bytes([d[0x13], d[0x14]]);
+    let maint = d[0x0B];
+    let debug = std::env::var_os("PLANBOM_DEBUG").is_some();
     let mut classes = HashMap::new();
+    let mut units = HeadUnits::default();
+    let mut metric = None;
     let (objs, map): (Cow<[u8]>, Cow<[u8]>) = if v <= 15 {
         let locs = locators(d);
         let &(_, ms, ml) = locs.iter().find(|l| l.0 == 2).ok_or_else(|| CadError::Broken("object map".into()))?;
         if let Some(&(_, cs, _)) = locs.iter().find(|l| l.0 == 1) {
             classes = read_classes(d, cs, v, cp);
         }
+        if let Some(b) = locs.iter().find(|l| l.0 == 0).and_then(|l| d.get(l.1..)) {
+            units = header_units(b, v, maint);
+        }
+        if let Some(b) = locs.iter().find(|l| l.0 == 4).and_then(|l| d.get(l.1..)) {
+            metric = template_metric(b);
+        }
         let m = d.get(ms..(ms + ml).min(d.len())).ok_or_else(|| CadError::Broken("object map".into()))?;
         (Cow::Borrowed(d), Cow::Borrowed(m))
     } else {
-        let want = ["AcDb:Handles", "AcDb:AcDbObjects"];
+        let want = ["AcDb:Handles", "AcDb:AcDbObjects", "AcDb:Header", "AcDb:Classes", "AcDb:Template"];
         let mut s = if v == 21 { sections_2007(d, &want)? } else { sections_2004(d, &want)? };
-        if std::env::var_os("PLANBOM_DEBUG").is_some() {
+        if debug {
             for (k, b) in &s {
                 eprintln!("  section {k}: {} bytes, starts {:02X?}", b.len(), &b[..b.len().min(8)]);
             }
         }
+        if let Some(b) = s.get("AcDb:Header") {
+            units = header_units(b, v, maint);
+        }
+        if let Some(b) = s.get("AcDb:Classes") {
+            classes = read_classes_2004(b, v, maint);
+        }
+        metric = s.get("AcDb:Template").and_then(|b| template_metric(b));
         let m = s.remove("AcDb:Handles").ok_or_else(|| CadError::Broken("object map".into()))?;
         let o = s.remove("AcDb:AcDbObjects").ok_or_else(|| CadError::Broken("objects".into()))?;
         (Cow::Owned(o), Cow::Owned(m))
@@ -1686,8 +1954,21 @@ pub fn read(d: &[u8]) -> Result<RawDrawing, CadError> {
 
     let mut layers: HashMap<u64, RawLayer> = HashMap::new();
     let mut bhs: HashMap<u64, (String, [f64; 2], bool)> = HashMap::new();
+    let mut reps: Vec<(u64, u64)> = vec![];
     let mut ents: Vec<EntRec> = Vec::new();
     let mut failed = 0;
+    if debug {
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for &(_, off) in entries.iter().filter(|e| e.1 >= 0 && (e.1 as usize) < objs.len()) {
+            let t = rd.type_at(off as usize).0;
+            if rd.resolve(t).is_none() {
+                *seen.entry(rd.classes.get(&t).cloned().unwrap_or_else(|| format!("type {t}"))).or_default() += 1;
+            }
+        }
+        let mut seen: Vec<_> = seen.into_iter().collect();
+        seen.sort_by(|a, b| b.1.cmp(&a.1));
+        eprintln!("  units {:?} metric {:?} maint {} classes {} not drawn: {:?}", units, metric, maint, rd.classes.len(), seen);
+    }
     for &(h, off) in &entries {
         if off < 0 || off as usize >= objs.len() {
             failed += 1;
@@ -1697,16 +1978,42 @@ pub fn read(d: &[u8]) -> Result<RawDrawing, CadError> {
             Some(Obj::Layer(l)) => {
                 layers.insert(h, l);
             }
-            Some(Obj::BlockHdr { name, base, xref }) => {
+            Some(Obj::BlockHdr { name, base, xref, rep }) => {
                 bhs.insert(h, (name, base, xref));
+                if rep != 0 {
+                    reps.push((h, rep));
+                }
             }
             Some(Obj::Ent(e)) => ents.push(e),
             Some(Obj::Other) => {}
-            None => failed += 1,
+            None => {
+                failed += 1;
+                if debug {
+                    let (t, size) = rd.type_at(off as usize);
+                    let o = off as usize;
+                    eprintln!("  failed object {:X}: type {} {:?}, {} bytes {:02X?}", h, t, rd.classes.get(&t), size, &objs[o..(o + size + 4).min(objs.len())]);
+                }
+            }
+        }
+    }
+    // variants of a dynamic block are stored as anonymous blocks: show the real name
+    for (h, rep) in reps {
+        let named = |x: u64| bhs.get(&x).map(|b| b.0.clone()).filter(|n| !n.is_empty() && !n.starts_with('*'));
+        let name = named(rep).or_else(|| named(rep.swap_bytes()));
+        if let (Some(n), Some(b)) = (name, bhs.get_mut(&h)) {
+            if b.0.to_ascii_uppercase().starts_with("*U") {
+                b.0 = n;
+            }
+        }
+    }
+    // DWG calls every anonymous block "*U": keep different ones apart
+    for (h, b) in bhs.iter_mut() {
+        if b.0.eq_ignore_ascii_case("*U") {
+            b.0 = format!("*U{h:X}");
         }
     }
 
-    if std::env::var_os("PLANBOM_DEBUG").is_some() {
+    if debug {
         eprintln!("  map {} entities {} layers {} blocks {} failed {}", entries.len(), ents.len(), layers.len(), bhs.len(), failed);
         for &(h, off) in entries.iter().take(6) {
             let o = off.max(0) as usize;
@@ -1720,7 +2027,7 @@ pub fn read(d: &[u8]) -> Result<RawDrawing, CadError> {
         }
     }
     let key = |h: u64| format!("#{:X}", h);
-    let mut raw = RawDrawing { version: format!("DWG {}", release_name(&ver)), ..Default::default() };
+    let mut raw = RawDrawing { version: format!("DWG {}", release_name(&ver)), insunits: units.insunits, lunits: units.lunits, metric, ..Default::default() };
     raw.info = format!("map {} entities {} layers {} blocks {} failed {}", entries.len(), ents.len(), layers.len(), bhs.len(), failed);
     for (h, l) in layers {
         raw.layers.insert(key(h), l);
@@ -1787,7 +2094,7 @@ pub fn read(d: &[u8]) -> Result<RawDrawing, CadError> {
             },
         };
         for x in list {
-            target.push(RawEnt { ent: x, layer: key(e.layer), color: e.color, flip: e.flip });
+            target.push(RawEnt { ent: x, layer: key(e.layer), color: e.color, flip: e.flip, aux: e.aux });
         }
     }
     if raw.model.is_empty() {

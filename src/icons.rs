@@ -70,6 +70,22 @@ pub enum Icon {
     AiBom,
     /// bill of materials with a pencil: the BOM draft from the model
     BomDraft,
+    /// plan lines turning into a solid: a drawing becomes the model
+    CadModel,
+    /// a drawing with counted symbols
+    CadCount,
+    /// a ruler on a drawing: set its scale by a known length
+    CadScale,
+    /// a drawing sheet going out: DXF export
+    ExportDxf,
+    /// a check list: measured against expected
+    Verify,
+    /// a stack of drawings: the example library
+    Examples,
+    /// solid blocks and a chain link: import a Navisworks model
+    LinkNwd,
+    /// solid blocks: a linked Navisworks model
+    NwdModel,
 }
 
 const INK: Color32 = Color32::from_rgb(0x3A, 0x3F, 0x47);
@@ -538,6 +554,86 @@ pub fn draw(p: &Painter, r: Rect, icon: Icon, enabled: bool) {
             poly(vec![q(0.813, 0.527), q(0.87, 0.47), q(0.97, 0.57), q(0.913, 0.627)], MAG, st(INK));
             poly(vec![q(0.515, 0.825), q(0.615, 0.925), q(0.47, 0.97)], Color32::from_rgb(0xF0, 0xD8, 0xA8), st(INK));
             p.circle_filled(q(0.485, 0.955), s * 0.025, if enabled { INK } else { GRAY });
+        }
+        Icon::CadModel => {
+            // two plan lines...
+            poly(vec![q(0.04, 0.06), q(0.5, 0.06), q(0.5, 0.46), q(0.04, 0.46)], Color32::WHITE, st(INK));
+            for (a, b) in [(q(0.12, 0.38), q(0.12, 0.14)), (q(0.12, 0.14), q(0.42, 0.14)), (q(0.2, 0.38), q(0.2, 0.22)), (q(0.2, 0.22), q(0.42, 0.22))] {
+                line(a, b, st(GRAY));
+            }
+            let g = if enabled { GREEN } else { GRAY };
+            line(q(0.3, 0.56), q(0.3, 0.72), Stroke::new(lw * 1.6, g));
+            line(q(0.3, 0.72), q(0.42, 0.72), Stroke::new(lw * 1.6, g));
+            poly(vec![q(0.52, 0.72), q(0.4, 0.63), q(0.4, 0.81)], GREEN, Stroke::NONE);
+            // ...become a wall
+            iso_box(0.56, 0.44, 0.26, 0.38, 0.13, Color32::from_rgb(0xE8, 0xDC, 0xCE), Color32::from_rgb(0xC9, 0xB8, 0xA6), Color32::from_rgb(0xA8, 0x94, 0x80));
+        }
+        Icon::CadCount => {
+            poly(vec![q(0.06, 0.08), q(0.78, 0.08), q(0.78, 0.8), q(0.06, 0.8)], Color32::WHITE, st(INK));
+            for (x, y) in [(0.24, 0.27), (0.52, 0.27), (0.24, 0.57)] {
+                p.circle_stroke(q(x, y), s * 0.09, st(BLUE));
+                line(q(x - 0.05, y), q(x + 0.05, y), st(BLUE));
+                line(q(x, y - 0.05), q(x, y + 0.05), st(BLUE));
+            }
+            p.circle(q(0.72, 0.72), s * 0.22, if enabled { ORANGE } else { LGRAY }, Stroke::NONE);
+            p.text(q(0.72, 0.73), eframe::egui::Align2::CENTER_CENTER, "3", eframe::egui::FontId::proportional(s * 0.34), Color32::WHITE);
+        }
+        Icon::CadScale => {
+            poly(vec![q(0.1, 0.06), q(0.9, 0.06), q(0.9, 0.56), q(0.1, 0.56)], Color32::WHITE, st(INK));
+            line(q(0.24, 0.16), q(0.24, 0.44), st(BLUE));
+            line(q(0.76, 0.16), q(0.76, 0.44), st(BLUE));
+            line(q(0.24, 0.3), q(0.76, 0.3), st(BLUE));
+            poly(vec![q(0.04, 0.68), q(0.96, 0.68), q(0.96, 0.92), q(0.04, 0.92)], Color32::from_rgb(0xFF, 0xE9, 0xA8), st(INK));
+            for k in 0..8 {
+                let x = 0.13 + k as f32 * 0.105;
+                line(q(x, 0.68), q(x, if k % 2 == 0 { 0.82 } else { 0.77 }), st(INK));
+            }
+        }
+        Icon::ExportDxf => {
+            poly(vec![q(0.1, 0.26), q(0.66, 0.26), q(0.66, 0.92), q(0.1, 0.92)], Color32::WHITE, st(INK));
+            for (a, b) in [(q(0.2, 0.8), q(0.2, 0.42)), (q(0.2, 0.42), q(0.56, 0.42)), (q(0.56, 0.42), q(0.56, 0.8)), (q(0.2, 0.62), q(0.38, 0.62)), (q(0.38, 0.62), q(0.38, 0.8))] {
+                line(a, b, st(BLUE));
+            }
+            line(q(0.46, 0.15), q(0.86, 0.15), Stroke::new(lw * 1.6, if enabled { GREEN } else { GRAY }));
+            poly(vec![q(0.97, 0.15), q(0.82, 0.04), q(0.82, 0.26)], GREEN, Stroke::NONE);
+        }
+        Icon::Examples => {
+            // two sheets behind, a plan in front
+            poly(vec![q(0.3, 0.06), q(0.94, 0.06), q(0.94, 0.62), q(0.3, 0.62)], Color32::from_rgb(0xDD, 0xE6, 0xF5), st(INK));
+            poly(vec![q(0.18, 0.2), q(0.82, 0.2), q(0.82, 0.76), q(0.18, 0.76)], Color32::from_rgb(0xEE, 0xF3, 0xFB), st(INK));
+            poly(vec![q(0.06, 0.34), q(0.7, 0.34), q(0.7, 0.92), q(0.06, 0.92)], Color32::WHITE, st(INK));
+            for (a, b) in [
+                (q(0.16, 0.82), q(0.16, 0.46)),
+                (q(0.16, 0.46), q(0.6, 0.46)),
+                (q(0.6, 0.46), q(0.6, 0.82)),
+                (q(0.6, 0.82), q(0.44, 0.82)),
+                (q(0.3, 0.82), q(0.16, 0.82)),
+                (q(0.38, 0.46), q(0.38, 0.62)),
+            ] {
+                line(a, b, st(BLUE));
+            }
+            line(q(0.3, 0.82), q(0.41, 0.73), st(ORANGE));
+        }
+        Icon::Verify => {
+            poly(vec![q(0.14, 0.12), q(0.8, 0.12), q(0.8, 0.92), q(0.14, 0.92)], Color32::WHITE, st(INK));
+            poly(vec![q(0.34, 0.05), q(0.6, 0.05), q(0.6, 0.18), q(0.34, 0.18)], GRAY, st(INK));
+            for y in [0.36, 0.56, 0.76] {
+                p.add(Shape::line(vec![q(0.22, y), q(0.28, y + 0.06), q(0.38, y - 0.07)], Stroke::new(lw * 1.5, if enabled { GREEN } else { GRAY })));
+                line(q(0.46, y), q(0.7, y), st(GRAY));
+            }
+        }
+        Icon::LinkNwd | Icon::NwdModel => {
+            // a building of blocks with a pipe on it, as a coordination model shows one
+            let up = if icon == Icon::LinkNwd { 0.0 } else { 0.06 };
+            iso_box(0.06, 0.4 + up, 0.5, 0.34, 0.2, Color32::from_rgb(0xDF, 0xE9, 0xDC), Color32::from_rgb(0xA6, 0xC2, 0x9C), Color32::from_rgb(0x7E, 0x9E, 0x74));
+            iso_box(0.2, 0.12 + up, 0.24, 0.24, 0.12, Color32::from_rgb(0xC9, 0xD8, 0xF0), Color32::from_rgb(0x8C, 0xA6, 0xD6), Color32::from_rgb(0x6A, 0x86, 0xBC));
+            line(q(0.06, 0.57 + up), q(0.56, 0.57 + up), st(Color32::WHITE));
+            if icon == Icon::LinkNwd {
+                let c = if enabled { BLUE } else { GRAY };
+                let lk = Stroke::new(lw * 1.4, c);
+                p.add(Shape::ellipse_stroke(q(0.66, 0.78), vec2(s * 0.13, s * 0.08), lk));
+                p.add(Shape::ellipse_stroke(q(0.82, 0.9), vec2(s * 0.13, s * 0.08), lk));
+            }
         }
     }
 }

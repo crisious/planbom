@@ -38,6 +38,8 @@ pub enum Step {
     Hover(Target),
     Drag(Target, Target),
     Check(&'static str, CheckFn),
+    /// Wait for something that takes time, like reading a file (at most 40 s)
+    Until(&'static str, CheckFn),
     Do(fn(&mut App)),
 }
 
@@ -49,6 +51,8 @@ enum Low {
     Key(Key, Modifiers),
     Text(String),
     Check(&'static str, CheckFn),
+    /// Wait for something that takes time, like reading a file (at most 40 s)
+    Until(&'static str, CheckFn),
     Do(fn(&mut App)),
 }
 
@@ -56,6 +60,7 @@ pub struct Demo {
     queue: VecDeque<Low>,
     last: Pos2,
     scratch: Vec<f64>,
+    waiting: Option<f64>,
     pub results: Vec<(String, bool)>,
     pub finished: bool,
 }
@@ -100,10 +105,11 @@ impl Demo {
                     queue.push_back(Low::Idle);
                 }
                 Step::Check(n, f) => queue.push_back(Low::Check(n, f)),
+                Step::Until(n, f) => queue.push_back(Low::Until(n, f)),
                 Step::Do(f) => queue.push_back(Low::Do(f)),
             }
         }
-        Demo { queue, last: pos2(0.0, 0.0), scratch: vec![], results: vec![], finished: false }
+        Demo { queue, last: pos2(0.0, 0.0), scratch: vec![], waiting: None, results: vec![], finished: false }
     }
 
     fn resolve(app: &App, t: Target) -> Pos2 {
@@ -157,6 +163,18 @@ impl Demo {
                 eprintln!("{} {}", if ok { "PASS" } else { "FAIL" }, name);
                 self.results.push((name.to_string(), ok));
             }
+            Low::Until(name, f) => {
+                let now = crate::platform::millis();
+                let since = *self.waiting.get_or_insert(now);
+                let ok = f(app, &mut self.scratch);
+                if !ok && now - since < 40_000.0 {
+                    self.queue.push_front(Low::Until(name, f));
+                    return;
+                }
+                self.waiting = None;
+                eprintln!("{} {} ({:.1} s)", if ok { "PASS" } else { "FAIL" }, name, (now - since) / 1000.0);
+                self.results.push((name.to_string(), ok));
+            }
             Low::Do(f) => f(app),
         }
     }
@@ -190,6 +208,9 @@ fn near(p: P2, x: f32, y: f32) -> bool {
 fn script(name: &str) -> Vec<Step> {
     use Step::*;
     use Target::W;
+    if let Some(v) = crate::demo_drawings::script(name).or_else(|| crate::demo_nwd::script(name)) {
+        return v;
+    }
     if name == "cad-dialog" {
         // stop at the link dialog (for a picture of it)
         return vec![
@@ -341,6 +362,13 @@ fn script(name: &str) -> Vec<Step> {
             s.push(a.proj.elements.len() as f64); // s[0]
             a.tool == Tool::Select && a.plan_rect.width() > 100.0
         }),
+        // ---- the panel on the left ----
+        Check("the left panel keeps its width while the window redraws", |a, _| a.marks.get("dock").is_some_and(|r| (r.width() - 277.0).abs() < 1.5)),
+        Drag(Target::Mark("dock_edge"), Target::S(360.0, 500.0)),
+        Wait(40),
+        Check("dragged wider, it stays that wide", |a, _| a.marks.get("dock").is_some_and(|r| (r.width() - 355.0).abs() < 6.0)),
+        Drag(Target::Mark("dock_edge"), Target::S(282.0, 500.0)),
+        Wait(10),
         // ---- draw two connected ducts with the DT shortcut ----
         Text("DT"),
         Wait(2),
@@ -1074,7 +1102,7 @@ fn cad_script() -> Vec<Step> {
             let Some(c) = a.cad_corner_near_center() else { return false };
             let off = 4.0 / a.plan_cam.scale;
             let h = a.snap(p2(c.x + off, c.y - off), None, &Default::default());
-            let ok = h.cad && (h.p.dist(c) < 0.5 || matches!(h.kind, SnapKind::Mid | SnapKind::Intersection | SnapKind::Center));
+            let ok = h.from == "CAD" && (h.p.dist(c) < 0.5 || matches!(h.kind, SnapKind::Mid | SnapKind::Intersection | SnapKind::Center));
             if !ok {
                 eprintln!("  corner {:?} hit {:?}", c, h);
             }

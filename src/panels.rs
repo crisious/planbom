@@ -380,7 +380,7 @@ fn apply_preset(k: &mut Kind, p: Preset) {
     }
 }
 
-fn cat_icon(c: Cat) -> Icon {
+pub fn cat_icon(c: Cat) -> Icon {
     match c {
         Cat::Wall => Icon::Wall,
         Cat::Door => Icon::Door,
@@ -402,7 +402,7 @@ fn cat_icon(c: Cat) -> Icon {
 }
 
 /// Two-column property row; returns (label rect, value rect).
-fn row(ui: &mut egui::Ui, label: &str, h: f32) -> Rect {
+pub(crate) fn row(ui: &mut egui::Ui, label: &str, h: f32) -> Rect {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
     let split = rect.left() + (rect.width() * 0.47).round();
     let lr = Rect::from_min_max(rect.min, pos2(split, rect.max.y));
@@ -415,7 +415,7 @@ fn row(ui: &mut egui::Ui, label: &str, h: f32) -> Rect {
     vr
 }
 
-fn group_header(ui: &mut egui::Ui, label: &str, open: &mut bool) {
+pub(crate) fn group_header(ui: &mut egui::Ui, label: &str, open: &mut bool) {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::click());
     let p = ui.painter();
     p.rect_filled(rect, 0.0, theme::GROUP_ROW);
@@ -427,19 +427,24 @@ fn group_header(ui: &mut egui::Ui, label: &str, open: &mut bool) {
     }
 }
 
-fn value_text(ui: &mut egui::Ui, vr: Rect, s: &str, dim: bool) {
+pub(crate) fn value_text(ui: &mut egui::Ui, vr: Rect, s: &str, dim: bool) {
     ui.painter().with_clip_rect(vr).text(pos2(vr.left() + 6.0, vr.center().y), Align2::LEFT_CENTER, s, theme::font(12.0), if dim { theme::TEXT_DIM } else { theme::TEXT });
 }
 
-fn in_rect<R>(ui: &mut egui::Ui, r: Rect, f: impl FnOnce(&mut egui::Ui) -> R) -> R {
+pub(crate) fn in_rect<R>(ui: &mut egui::Ui, r: Rect, f: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.scope_builder(UiBuilder::new().max_rect(r), f).inner
 }
 
 impl App {
     pub fn dock(&mut self, ui: &mut egui::Ui) {
         let avail = ui.available_rect_before_wrap();
+        // The panel is as wide as what is in it: claim all of it, or it gets a pixel
+        // narrower with every frame and never keeps the width it was dragged to.
+        ui.expand_to_include_rect(avail);
+        self.marks.insert("dock", avail);
+        self.marks.insert("dock_edge", Rect::from_center_size(pos2(avail.right() + 2.0, avail.center().y), vec2(4.0, 4.0)));
         if self.show_props && self.show_browser {
-            let h = (avail.height() * 0.47).clamp(220.0, avail.height() - 140.0);
+            let h =(avail.height() * 0.47).clamp(220.0, avail.height() - 140.0);
             let r1 = Rect::from_min_size(avail.min, vec2(avail.width(), h));
             let r2 = Rect::from_min_max(pos2(avail.left(), r1.bottom() + 5.0), avail.max);
             self.panel_frame(ui, r1, 0);
@@ -587,6 +592,10 @@ impl App {
     }
 
     fn properties(&mut self, ui: &mut egui::Ui, body: Rect) {
+        if self.sel.is_empty() && self.tool == Tool::Select && !self.nwv.sel.is_empty() {
+            self.nwd_properties(ui, body);
+            return;
+        }
         let sel: Vec<u64> = self.sel.iter().copied().filter(|i| self.proj.get(*i).is_some()).collect();
         let first = sel.first().and_then(|i| self.proj.get(*i)).cloned();
         let same_cat = first.as_ref().map(|f| sel.iter().all(|i| self.proj.get(*i).map(|e| e.cat()) == Some(f.cat()))).unwrap_or(false);
@@ -607,7 +616,7 @@ impl App {
         painter.with_clip_rect(tr).text(tr.min + vec2(58.0, 18.0), Align2::LEFT_CENTER, l1, theme::font(12.5), theme::TEXT);
         painter.with_clip_rect(tr).text(tr.min + vec2(58.0, 37.0), Align2::LEFT_CENTER, l2, theme::font(12.5), Color32::from_rgb(0x44, 0x48, 0x50));
         let can_pick = ctx_el.as_ref().map(|e| !presets(e.cat()).is_empty()).unwrap_or(false);
-        painter.text(pos2(tr.right() - 12.0, tr.center().y), Align2::CENTER_CENTER, "▾", theme::font(13.0), if can_pick { theme::TEXT } else { theme::TEXT_DIM });
+        theme::down_mark(&painter, pos2(tr.right() - 12.0, tr.center().y), 4.0, if can_pick { theme::TEXT } else { theme::TEXT_DIM });
         if tresp.hovered() && can_pick {
             painter.rect_stroke(tr.shrink(1.0), 1.0, Stroke::new(1.0, theme::BTN_HOVER_STROKE), egui::StrokeKind::Inside);
         }
@@ -970,6 +979,8 @@ impl App {
             SelectCat(Cat),
             CadLink(usize),
             LinkCad,
+            NwLink(usize),
+            LinkNwd,
             Part(u64),
             NewPart,
         }
@@ -1088,6 +1099,14 @@ impl App {
                 }
                 push(&mut nodes, "cadadd", t("CAD 도면 링크...", "Link CAD drawing...").to_string(), 2, false, Act::LinkCad, false, Some(Icon::Open));
             }
+            push(&mut nodes, "nwlinks", format!("{} ({})", t("NWD 모델", "NWD Models"), self.proj.nwlinks.len()), 1, true, Act::None, false, None);
+            if is_open(self, "nwlinks") {
+                for (i, l) in self.proj.nwlinks.iter().enumerate() {
+                    let shown = if l.visible { "" } else { t(" (숨김)", " (hidden)") };
+                    push(&mut nodes, &format!("nwd{}", i), format!("{}{shown}", l.name), 2, false, Act::NwLink(i), self.nwui.open && self.nwui.which == i, Some(Icon::NwdModel));
+                }
+                push(&mut nodes, "nwdadd", t("NWD 모델 가져오기...", "Import NWD model...").to_string(), 2, false, Act::LinkNwd, false, Some(Icon::Open));
+            }
         }
 
         let mut toggle: Option<String> = None;
@@ -1191,6 +1210,11 @@ impl App {
                 }
             }
             Act::LinkCad => self.link_cad(),
+            Act::NwLink(i) => {
+                self.open_nwd(0);
+                self.nwd_which(i);
+            }
+            Act::LinkNwd => self.link_nwd(),
             Act::Part(id) => self.open_part(id),
             Act::NewPart => self.part_new(),
         }
@@ -1207,6 +1231,11 @@ impl App {
         self.aibom_window(ctx);
         self.options_window(ctx);
         self.cad_windows(ctx);
+        self.cad_qty_window(ctx);
+        self.nwd_import_windows(ctx);
+        self.nwd_window(ctx);
+        self.examples_window(ctx);
+        self.dxf_window(ctx);
         self.parts_window(ctx);
         if self.vv_open {
             let vi = self.cur_view;
@@ -1338,6 +1367,18 @@ impl App {
                 ui.label(t(
                     "• 클릭 선택, CTRL 추가, SHIFT 제외. 왼→오 끌기는 완전히 포함된 것만, 오→왼 끌기는 걸친 것도 선택합니다.\n• 선택한 요소를 끌면 이동하고, 끝의 파란 점을 끌면 길이를 바꿉니다. 연결된 덕트/벽은 따라옵니다.\n• 속성 창에서 크기, 시스템, 높이를 바로 고칠 수 있습니다.",
                     "• Click selects, CTRL adds, SHIFT removes. Drag left-to-right for a window box, right-to-left for crossing.\n• Drag a selected element to move it, drag the blue end dots to stretch it. Connected ducts/walls follow.\n• Edit size, system and height in the Properties palette.",
+                ));
+                ui.add_space(4.0);
+                ui.label(RichText::new(t("CAD 도면에서 모델과 물량 만들기", "Model and quantities from a CAD drawing")).strong());
+                ui.label(t(
+                    "• '삽입' 탭의 'CAD 링크'로 DWG/DXF를 평면 아래에 깐 뒤 '모델로 만들기'를 누르면 벽·문·창·룸·기둥과 덕트·배관·기구를 찾아 미리 보여 주고, 켜 둔 것만 3D 모델로 만듭니다. Ctrl+Z 한 번으로 모두 되돌립니다.\n• '물량 세기'는 심볼 개수, 선 길이, 면적을 셉니다. BOM 칸을 켜면 물량표에 들어가고, 품목명을 알기 쉽게 바꿀 수 있습니다.\n• 도면 크기가 실제와 다르면 '축척 맞추기'에서 두 점을 찍고 실제 길이를 입력합니다.\n• '평면 DXF'는 지금 보는 층을 다른 CAD에서 열 수 있는 도면으로 저장합니다.\n• 처음이라면 '예제 자료실'의 도면으로 해 보세요. '실증 검증'에서는 이 예제들을 잰 값과 기준값을 견줘 볼 수 있습니다.",
+                    "• Put a DWG/DXF under the plan with 'Link CAD' (Insert tab), then press 'Build Model': walls, doors, windows, rooms, columns, ducts, pipes and fixtures are found and shown first, and what you keep ticked becomes a 3D model. One Ctrl+Z takes all of it back.\n• 'Count quantities' counts symbols and measures lines and areas. Tick BOM to list an item; you can give it a clearer name.\n• If the drawing has the wrong size, 'Set Scale' asks for two points and their real distance.\n• 'Plan DXF' saves the level you see as a drawing for other CAD programs.\n• New to this? Try the drawings in the 'Example Library'. 'Check results' compares what the program measures in them with known values.",
+                ));
+                ui.add_space(4.0);
+                ui.label(RichText::new(t("Navisworks 모델 (NWD)", "Navisworks models (NWD)")).strong());
+                ui.label(t(
+                    "• '삽입' 탭의 'NWD 가져오기'를 누르거나 파일을 창에 끌어다 놓으면 NWD·NWC를 읽어 3D 뷰와 평면에 함께 보여 줍니다. 아무것도 없는 프로젝트라면 파일의 레벨로 새 프로젝트를 만듭니다.\n• 부재를 누르면 속성 창에 Revit 속성이 보이고, 오른쪽 클릭 메뉴로 같은 유형 선택·숨기기·트리에서 보기를 합니다. HH로 숨기고 HR로 다시 봅니다.\n• 'NWD 물량'에서 종류·이름·규격·시스템별 개수와 길이·면적·체적을 세어 BOM 칸을 켜면 물량표와 금액에 들어갑니다.\n• '요소로 만들기'는 덕트·배관·벽·문·창·기구를 고칠 수 있는 요소로 바꿉니다. 만든 부재는 NWD 물량에서 빠지므로 두 번 세지 않습니다.\n• 측량 좌표로 내보낸 모델은 가운데로 옮기고 Revit 레벨 높이에 맞춰 놓습니다. 멀리 떨어진 부재가 있어도 화면은 건물에 맞춰집니다.\n• 플랜트 설계 프로그램(E3D·PDMS 등)과 철골 프로그램(Tekla 등, IFC)에서 온 모델은 배관·이음·밸브, 케이블 트레이, 장비, 철골 보·기둥, 판재·그레이팅, 볼트로 나누고, 배관 사양·구경, 철골 규격, 파일에 적힌 중량을 물량에 넣습니다. 철골은 규격별로 묶어 무게(kg)로, 판재는 두께별(PL10 등)로 셉니다. 층이 하나뿐인 모델은 평면에 모든 높이의 배관·트레이·장비를 보여 줍니다.\n• 같은 자리에 같은 부재가 한 번 더 들어 있으면(같은 모델을 두 번 넣었거나, 같은 철골이 플랜트 모델과 IFC에 함께 있으면) 가져오기 창에서 알려 주고 물량에서는 한 번만 셉니다. 'NWD 물량'의 '모두 세기'로 모두 셀 수도 있습니다. 선 하나뿐인 철골 표식과, 점검·통행에 비워 둘 공간을 나타낸 상자(이름이 '-VOLUME'으로 끝나거나 ACCESS·MAINTENANCE가 든 것)는 보조로 보고 세지 않으며 처음에는 숨겨 둡니다.\n• 아주 오래된 Navisworks 형식과 NWF(파일 목록만 있는 파일)는 읽지 못합니다. 새 버전에서 NWD로 저장해 주세요.",
+                    "• 'Import NWD' on the Insert tab, or dropping a file on the window, reads an NWD or NWC and shows it in the 3D view and the plans. An empty project gets the levels of the file.\n• Click an element to see its Revit properties in the Properties palette; the right-click menu selects the same type, hides, or shows it in the tree. HH hides, HR shows again.\n• 'Quantities' in the Navisworks group counts and measures by kind, name, size and system; tick BOM to list a row with its price.\n• 'Build elements' turns ducts, pipes, walls, doors, windows and fixtures into editable elements. What was built leaves the NWD quantities, so nothing is counted twice.\n• A model exported in survey coordinates is moved to the middle and put onto the heights Revit gives its levels. Something lying far away does not make the building small in the views.\n• Models from plant design programs (E3D, PDMS and the like) and steel programs (Tekla and the like, through IFC) are sorted into pipes, fittings and valves, cable trays, equipment, steel beams and columns, plates and gratings, and bolts; pipe specs and bores, steel sizes and the weights written in the file go into the quantities. Steel is listed by section and weighed in kg, plates by thickness (PL10 and so on). With a single level, the plan shows pipes, trays and equipment at all heights.\n• When the same element is in the model twice at the same place (a model put in twice, or the same steel in the plant model and in IFC), the import dialog says so and the quantities count it once; 'Count all' in Quantities counts every copy. Steel that is only a line, and boxes that keep a space free for access or maintenance (names ending in '-VOLUME', or with ACCESS or MAINTENANCE), are taken for helpers: not counted, and hidden at first.\n• Files of a very old Navisworks format and NWF files (lists of files only) can't be read: save them as NWD with a newer release.",
                 ));
                 ui.add_space(4.0);
                 ui.label(RichText::new(t("부품 모델링", "Part modeling")).strong());

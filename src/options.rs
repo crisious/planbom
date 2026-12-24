@@ -94,7 +94,7 @@ impl App {
                     }
                     ui.add_space(2.0);
                     egui::Grid::new("opt_ai_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                        ui.label(t("① API 키", "① API key"));
+                        ui.label(t("1. API 키", "1. API key"));
                         ui.horizontal(|ui| {
                             let r = ui.add(egui::TextEdit::singleline(&mut ai.key).password(!ai.show_key).hint_text("sk-ant-...").desired_width(260.0));
                             marks.push(("opt_ai_key", r.rect));
@@ -104,7 +104,7 @@ impl App {
                             ui.hyperlink_to(t("키 만들기 ↗", "Get a key ↗"), "https://console.anthropic.com/settings/keys");
                         });
                         ui.end_row();
-                        ui.label(t("② 모델", "② Model"));
+                        ui.label(t("2. 모델", "2. Model"));
                         ui.horizontal(|ui| {
                             egui::ComboBox::from_id_salt("opt_ai_model").selected_text(model_name(&ai.model)).width(170.0).show_ui(ui, |ui| {
                                 for (id, name, note) in models() {
@@ -115,7 +115,7 @@ impl App {
                             marks.push(("opt_ai_remember", r.rect));
                         });
                         ui.end_row();
-                        ui.label(t("③ 설정 완료", "③ Finish"));
+                        ui.label(t("3. 설정 완료", "3. Finish"));
                         ui.horizontal(|ui| {
                             let b = ui.add_enabled(!verifying, egui::Button::new(RichText::new(t("설정 완료 (연결 확인)", "Finish setup (check)")).color(Color32::WHITE).strong()).fill(theme::FILE_TAB).min_size(vec2(170.0, 26.0)));
                             marks.push(("opt_ai_verify", b.rect));

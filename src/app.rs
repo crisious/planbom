@@ -328,8 +328,23 @@ pub struct App {
     pub marks: std::collections::HashMap<&'static str, egui::Rect>,
     /// BOM draft window (rules by default, Claude when set up).
     pub aibom: crate::aibom::AiBomUi,
+    /// Quantities from a linked drawing, and building the model from it.
+    pub cadqty: crate::cadqty::CadQtyUi,
+    /// "Set scale" window for a linked drawing.
+    pub cad_scale: crate::underlay::CadScaleUi,
+    /// Example library and the check of measured against known quantities.
+    pub examples: crate::examples::ExamplesUi,
+    /// "Export plan (DXF)" window.
+    pub dxf: crate::dxfout::DxfUi,
+    /// Where the room tags of the current view are.
+    pub room_tags: crate::tags::RoomTags,
     /// Options window.
     pub options: crate::options::OptionsUi,
+    /// Linked Navisworks models: the files as they were read, and what is shown of them
+    pub nw: crate::nwlink::NwCache,
+    pub nwv: crate::nwview::NwView,
+    pub nwui: crate::nwui::NwUi,
+    pub nwin: crate::nwimport::NwIn,
 }
 
 impl App {
@@ -410,7 +425,16 @@ impl App {
             persist,
             marks: Default::default(),
             aibom: Default::default(),
+            cadqty: Default::default(),
+            cad_scale: Default::default(),
+            examples: Default::default(),
+            dxf: Default::default(),
+            room_tags: Default::default(),
             options: Default::default(),
+            nw: Default::default(),
+            nwv: Default::default(),
+            nwui: Default::default(),
+            nwin: Default::default(),
         };
         app.aibom_init();
         crate::parts::sync(&app.proj.parts);
@@ -453,6 +477,7 @@ impl App {
             self.redo_stack.push((cur, self.proj.next_id));
             self.proj.next_id = nid;
             self.after_restore();
+            self.cadqty.built = false;
             self.status = t("실행 취소했습니다.", "Undone.").into();
         }
     }
@@ -586,6 +611,12 @@ impl App {
 
     /// Select every element of the same category and type as the selection.
     pub fn select_same_type(&mut self) {
+        if !self.nwv.sel.is_empty() {
+            self.nwd_select_same();
+            if self.sel.is_empty() {
+                return;
+            }
+        }
         let keys: BTreeSet<(Cat, String)> = self
             .proj
             .elements
@@ -608,7 +639,14 @@ impl App {
     pub fn hide_selected(&mut self) {
         let s = std::mem::take(&mut self.sel);
         self.temp_hidden.extend(s);
+        self.nw_hide_sel(false);
         self.status = t("선택 항목을 임시로 숨겼습니다. 상태 막대의 전구로 다시 표시합니다.", "Temporarily hidden. Use the light bulb to show again.").into();
+    }
+
+    /// Everything that was hidden for a while shows again.
+    pub fn show_all_again(&mut self) {
+        self.temp_hidden.clear();
+        self.nw.show_again();
     }
 
     /// Split the selected duct/pipe/tray/wall at its midpoint.
@@ -674,6 +712,8 @@ impl App {
             Purpose::Cad => self.import_cad_bytes(&p.name, p.path.as_deref(), &p.bytes),
             Purpose::CadRelink(i) => self.relink_cad(i, &p.name, p.path.as_deref(), &p.bytes),
             Purpose::Parts => self.import_parts(&p.name, &p.bytes),
+            Purpose::Nwd => self.import_nwd_bytes(&p.name, p.path.as_deref(), p.bytes),
+            Purpose::NwdRelink(i) => self.relink_nwd(i, &p.name, p.path.as_deref(), p.bytes),
         }
     }
 
@@ -724,7 +764,14 @@ impl App {
         self.drag = None;
         self.cad_import = None;
         self.cad.placed.clear();
+        self.cadqty = Default::default();
+        self.cad_scale = Default::default();
+        self.dxf = Default::default();
         self.parts_ui = Default::default();
+        self.nw.clear();
+        self.nwv = Default::default();
+        self.nwui = Default::default();
+        self.nwin = Default::default();
         crate::parts::sync(&self.proj.parts);
         self.changed();
     }
@@ -733,7 +780,8 @@ impl App {
         if !self.confirm_discard() {
             return;
         }
-        let filter: crate::platform::Filter = (t("PlanBOM 프로젝트", "PlanBOM project"), &["pbom", "json"]);
+        // a Navisworks model can be opened too: it asks what to do with it
+        let filter: crate::platform::Filter = (t("PlanBOM 프로젝트 또는 NWD 모델", "PlanBOM project or NWD model"), &["pbom", "json", "nwd", "nwc"]);
         if let Some(r) = crate::platform::pick(Purpose::Project, t("프로젝트 열기", "Open project"), filter) {
             self.file_opened(r);
         }
@@ -747,6 +795,12 @@ impl App {
     }
 
     fn load_bytes(&mut self, name: &str, path: Option<PathBuf>, bytes: &[u8]) {
+        if crate::nwd::is_navisworks(bytes) {
+            self.import_nwd_bytes(name, path.as_deref(), bytes.to_vec());
+            // whoever opens a model as a project agreed to close this one already
+            self.nwin.agreed = true;
+            return;
+        }
         match std::str::from_utf8(bytes).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str::<Project>(s).map_err(|e| e.to_string())) {
             Ok(mut p) => {
                 if p.views.is_empty() {
@@ -951,6 +1005,7 @@ impl App {
             self.set_tool(Tool::Select);
         } else {
             self.sel.clear();
+            self.nwv.sel.clear();
         }
         self.measure = None;
     }
@@ -1184,7 +1239,7 @@ impl App {
             let resp = ui.interact(r, egui::Id::new(("vbar", pane == Pane::Plan, code)), egui::Sense::click());
             let on = match code {
                 3 => self.proj.views[vi].crop_visible,
-                5 => !self.temp_hidden.is_empty(),
+                5 => !self.temp_hidden.is_empty() || self.nw.hides_for_now(),
                 6 => self.all_levels_3d,
                 _ => false,
             };
@@ -1209,7 +1264,7 @@ impl App {
                     }
                     3 => self.proj.views[vi].crop_visible = !self.proj.views[vi].crop_visible,
                     4 => self.hide_selected(),
-                    5 => self.temp_hidden.clear(),
+                    5 => self.show_all_again(),
                     6 => {
                         self.all_levels_3d = !self.all_levels_3d;
                         self.cam3d_init = false;
@@ -1218,7 +1273,7 @@ impl App {
                 }
             }
         }
-        if !self.temp_hidden.is_empty() {
+        if !self.temp_hidden.is_empty() || self.nw.hides_for_now() {
             painter.text(egui::pos2(x + 6.0, bar.center().y), egui::Align2::LEFT_CENTER, t("임시 숨기기 적용됨", "Temporary hide on"), theme::font(11.0), Color32::from_rgb(0x1E, 0x8E, 0x9E));
         }
         // scroll-bar look on the right
@@ -1255,10 +1310,13 @@ impl eframe::App for App {
         for p in crate::platform::take_picked() {
             self.file_opened(Ok(p));
         }
+        self.take_drops(ctx);
         // part meshes and names, and the sizes of placed parts
         crate::parts::sync(&self.proj.parts);
         self.sync_part_sizes();
         self.ensure_joins();
+        self.ensure_room_tags();
+        self.nw_prepare();
         self.handle_keys(ctx);
         self.handle_close(ctx);
         self.update_title(ctx);
@@ -1269,8 +1327,10 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("options").exact_height(27.0).frame(Frame::new().fill(theme::OPTIONS_BG).inner_margin(Margin::symmetric(6, 2))).show(ctx, |ui| self.options_bar(ui));
         egui::TopBottomPanel::bottom("status").exact_height(25.0).frame(Frame::new().fill(theme::STATUS_BG).inner_margin(Margin::symmetric(6, 2))).show(ctx, |ui| self.status_bar(ui));
         if self.show_props || self.show_browser {
-            egui::SidePanel::left("dock")
-                .default_width(282.0)
+            // a small window starts with a narrower panel (and keeps its own width)
+            let small = ctx.screen_rect().width() < 1250.0;
+            egui::SidePanel::left(if small { "dock_small" } else { "dock" })
+                .default_width(if small { 214.0 } else { 282.0 })
                 .width_range(200.0..=460.0)
                 .resizable(true)
                 .frame(Frame::new().fill(theme::DOCK_BG).inner_margin(Margin { left: 3, right: 2, top: 3, bottom: 3 }))

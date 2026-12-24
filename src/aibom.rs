@@ -44,7 +44,7 @@ pub fn model_name(id: &str) -> String {
 
 /// A button with an icon in front of its text.
 pub fn icon_button(ui: &mut egui::Ui, icon: crate::icons::Icon, enabled: bool, label: &str, primary: bool, min: egui::Vec2) -> egui::Response {
-    let text = RichText::new(format!("      {label}"));
+    let text = RichText::new(format!("        {label}"));
     let b = if primary { egui::Button::new(text.color(Color32::WHITE).strong()).fill(theme::FILE_TAB) } else { egui::Button::new(text) };
     let r = ui.add_enabled(enabled, b.min_size(min));
     let ir = egui::Rect::from_center_size(egui::pos2(r.rect.left() + 16.0, r.rect.center().y), vec2(17.0, 17.0));
@@ -128,7 +128,7 @@ impl BomDraft {
     }
 
     pub fn total(&self) -> f64 {
-        self.lines.iter().filter(|l| l.on).map(|l| l.amount()).sum()
+        self.lines.iter().filter(|l| l.on).map(|l| l.amount()).sum::<f64>() + 0.0
     }
 
     pub fn to_csv(&self) -> String {
@@ -315,7 +315,13 @@ pub fn takeoff(proj: &Project, joins: &Joins, level: Option<usize>, arch: bool, 
             qty: (qty * 100.0).round() / 100.0,
             unit_price: price,
             estimated: false,
-            basis: t("도면에서 실측", "Measured in the drawing").into(),
+            basis: if key.starts_with("cad:") {
+                t("링크한 CAD 도면에서 센 수량", "Counted in the linked CAD drawing").into()
+            } else if key.starts_with(crate::nwqty::PRICE) {
+                t("가져온 NWD 모델에서 잰 물량", "Measured in the imported NWD model").into()
+            } else {
+                t("도면에서 실측", "Measured in the drawing").into()
+            },
             key,
         });
     }
@@ -585,7 +591,7 @@ pub fn rule_draft(tk: &Takeoff) -> BomDraft {
     }
     if tk.lights > 0 {
         let n = tk.lights as f64;
-        est.add(c_elec, t("전선", "Wire"), "HFIX 2.5㎟".into(), "m", 18.0 * n, p(650.0), t("등기구 1개당 6 m × 3가닥 (평균값, 도면에 배선 없음)", "6 m x 3 conductors per fixture (typical; wiring is not drawn)").into());
+        est.add(c_elec, t("전선", "Wire"), "HFIX 2.5 mm²".into(), "m", 18.0 * n, p(650.0), t("등기구 1개당 6 m × 3가닥 (평균값, 도면에 배선 없음)", "6 m x 3 conductors per fixture (typical; wiring is not drawn)").into());
         est.add(c_elec, t("전선관", "Conduit"), "CD 16C".into(), "m", 6.0 * n, p(700.0), t("등기구 1개당 6 m (평균값)", "6 m per fixture (typical)").into());
     }
     if tk.doors > 0 {
@@ -1150,6 +1156,19 @@ fn cell(ui: &mut egui::Ui, w: f32, text: &str, color: Option<Color32>) {
 const NOTHING_YET: (&str, &str) = ("아직 셀 물량이 없습니다. 먼저 덕트·배관·장비 등을 그려 주세요.", "Nothing to count yet. Draw ducts, pipes or equipment first.");
 
 impl App {
+    /// Why there is no draft, and what to do about it.
+    fn nothing_yet(&self) -> String {
+        if self.proj.nwlinks.is_empty() {
+            return t(NOTHING_YET.0, NOTHING_YET.1).into();
+        }
+        // a model is linked, but none of its quantities is in the BOM yet
+        t(
+            "아직 BOM에 넣은 물량이 없습니다. 가져온 NWD 모델은 '삽입 > NWD 물량'에서 BOM 칸을 켜면 초안에 들어갑니다.",
+            "Nothing is in the BOM yet. Tick BOM under 'Insert > Quantities' (Navisworks) to bring the imported NWD model into the draft.",
+        )
+        .into()
+    }
+
     /// Take the BOM draft and AI choices kept between runs.
     pub fn aibom_init(&mut self) {
         let s = &self.settings;
@@ -1200,7 +1219,7 @@ impl App {
     pub fn bom_draft_make(&mut self) {
         let tk = self.aibom_takeoff();
         if tk.measured.is_empty() {
-            self.aibom.error = Some(t(NOTHING_YET.0, NOTHING_YET.1).into());
+            self.aibom.error = Some(self.nothing_yet());
             return;
         }
         let d = rule_draft(&tk);
@@ -1258,7 +1277,7 @@ impl App {
         }
         let tk = self.aibom_takeoff();
         if tk.measured.is_empty() {
-            self.aibom.error = Some(t(NOTHING_YET.0, NOTHING_YET.1).into());
+            self.aibom.error = Some(self.nothing_yet());
             return;
         }
         let start = rule_draft(&tk);

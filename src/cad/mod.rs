@@ -6,8 +6,70 @@
 
 pub mod dwg;
 pub mod dxf;
+pub mod symbols;
+pub mod walls;
+
+#[cfg(test)]
+mod houses;
 
 use std::collections::HashMap;
+
+/// What a layer or symbol is for, judged by its name (AIA codes, English or Korean).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LayerRole {
+    #[default]
+    Other,
+    Wall,
+    Door,
+    Window,
+    Column,
+    Duct,
+    Terminal,
+    Pipe,
+    Sprinkler,
+    Tray,
+    Light,
+    Panel,
+    Equip,
+    Room,
+    /// dimensions, title blocks, furniture, grids: nothing to order
+    Note,
+}
+
+pub fn layer_role(name: &str) -> LayerRole {
+    use LayerRole::*;
+    let up = name.to_uppercase();
+    // whole words ("A-WALL-FULL" -> A, WALL, FULL)
+    let words: Vec<&str> = up.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let word = |list: &[&str]| words.iter().any(|w| list.contains(w));
+    let has = |list: &[&str]| list.iter().any(|k| up.contains(k));
+    let table: [(LayerRole, &[&str], &[&str]); 14] = [
+        (Note, &["DIM", "DIMS", "ANNO", "HATCH", "PATT", "TITLE", "TTLB", "FRAME", "BORDER", "DEFPOINTS", "NPLT", "FURN", "GRID", "AXIS", "SYMB"], &["DIMENSION", "치수", "도곽", "표제", "가구", "해치", "중심선", "BLATTRAHMEN", "PLANKOPF"]),
+        (Sprinkler, &["SP", "SPKL", "SPRN", "SPK", "HEAD"], &["SPRINK", "스프링", "헤드"]),
+        (Terminal, &["DIFF", "SAD", "RAG", "EAG", "SAG", "GRD", "CDFF"], &["DIFFUS", "GRILL", "REGISTER", "디퓨", "그릴", "취출", "흡입구", "TERMINAL"]),
+        (Light, &["LITE", "LGHT", "LUM", "LAMP", "LED", "LTG"], &["LIGHT", "LUMIN", "조명", "등기구", "형광등", "다운라이트"]),
+        (Tray, &["TRAY", "CABL", "RACE"], &["CABLE", "트레이"]),
+        (Duct, &["DUCT", "HVAC"], &["DUCT", "덕트"]),
+        (Pipe, &["PIPE", "PIPING", "CWS", "CWR", "HWS", "HWR", "CHWS", "CHWR", "DOMW", "SANR", "PLBG"], &["PIPE", "배관", "급수", "급탕", "오수", "배수", "소화"]),
+        (Panel, &["PANL", "PNL", "LP", "MCC", "EP"], &["PANEL", "분전반", "배전반"]),
+        (Equip, &["EQPM", "EQUIP", "AHU", "FCU", "PUMP", "FAN", "CHLR", "BOIL"], &["EQUIPMENT", "장비", "공조기", "펌프", "송풍기", "냉동기", "보일러"]),
+        (Column, &["COL", "COLS", "COLN"], &["COLUMN", "기둥"]),
+        (Door, &["DOOR", "DOORS", "DR", "OPEN", "OPNG", "OPENING", "OPENINGS"], &["DOOR", "도어", "문틀", "출입문", "개구부"]),
+        (Window, &["GLAZ", "WIND", "WIN", "WDW", "WINDOW"], &["WINDOW", "GLASS", "GLAZ", "창"]),
+        (Wall, &["WALL", "WALLS", "WA"], &["WALL", "벽", "WAND", "MUR"]),
+        (Room, &["ROOM", "AREA", "IDEN", "SPACE"], &["ROOM", "실명", "면적"]),
+    ];
+    for (role, exact, part) in table {
+        if word(exact) || has(part) {
+            // "WALL-DIMS" is about dimensions, but "ANNO" inside a longer name is not decisive
+            return role;
+        }
+    }
+    if words.contains(&"문") {
+        return Door;
+    }
+    Other
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Color {
@@ -39,6 +101,8 @@ pub struct RawEnt {
     pub color: Color,
     /// Object coordinate system points down (extrusion -Z): mirror X.
     pub flip: bool,
+    /// Annotation or fill (leaders, solids, faces): drawn, but never measured.
+    pub aux: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -63,6 +127,10 @@ pub struct RawDrawing {
     pub model: Vec<RawEnt>,
     pub blocks: HashMap<String, Block>,
     pub insunits: Option<u16>,
+    /// LUNITS: 2 decimal, 3 engineering and 4 architectural (feet and inches), …
+    pub lunits: Option<u16>,
+    /// MEASUREMENT: metric (true) or imperial (false) settings
+    pub metric: Option<bool>,
     /// reader statistics, for testing
     pub info: String,
 }
@@ -71,7 +139,6 @@ pub struct RawDrawing {
 pub enum CadError {
     Io(String),
     Version(String),
-    BinaryDxf,
     NotCad,
     Empty,
     Broken(String),
@@ -87,7 +154,6 @@ impl CadError {
             } else {
                 format!("Unsupported DWG version ({v}). Save the drawing as an R13–2018 DWG or as DXF in your CAD program.")
             },
-            BinaryDxf => if ko { "바이너리 DXF는 읽지 못합니다. ASCII DXF나 DWG로 저장해 주세요.".into() } else { "Binary DXF isn't supported. Save as ASCII DXF or DWG.".into() },
             NotCad => if ko { "DWG/DXF 도면 파일이 아닙니다.".into() } else { "This is not a DWG/DXF drawing.".into() },
             Empty => if ko { "도면의 모형 공간에 그릴 내용이 없습니다.".into() } else { "The drawing's model space is empty.".into() },
             Broken(e) => if ko { format!("도면 파일을 해석하지 못했습니다 ({e}).") } else { format!("Could not decode the drawing ({e}).") },
@@ -157,6 +223,40 @@ pub struct Prim {
     pub corners: Option<Vec<u32>>,
     /// Centre of a circle, arc or ellipse.
     pub center: Option<[f64; 2]>,
+    pub shape: Shape,
+    /// True length (arcs exactly, not along the drawn chords).
+    pub len: f64,
+    /// Radius of a full circle, else 0.
+    pub r: f64,
+    /// Block reference it belongs to (index into `inserts`), [`NO_INS`] = none.
+    pub ins: u32,
+}
+
+pub const NO_INS: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shape {
+    Line,
+    Poly,
+    Arc,
+    Circle,
+    Curve,
+    /// leaders, fills: drawn, but never measured
+    Aux,
+}
+
+/// A placed block reference: a symbol, or a group of other things.
+#[derive(Clone, Debug)]
+pub struct CadIns {
+    pub name: String,
+    pub layer: u32,
+    pub p: [f64; 2],
+    /// direction of the block's X axis, radians
+    pub rot: f64,
+    /// surrounding block reference (index), [`NO_INS`] = none
+    pub parent: u32,
+    pub lo: [f64; 2],
+    pub hi: [f64; 2],
 }
 
 #[derive(Clone, Debug)]
@@ -169,6 +269,24 @@ pub struct PText {
     pub va: u8,
     pub layer: u32,
     pub color: [u8; 3],
+    /// Block reference it belongs to, [`NO_INS`] = none.
+    pub ins: u32,
+}
+
+/// How long one drawing unit is, and where that came from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Unit {
+    pub mm: f64,
+    /// the file says so
+    pub from_file: bool,
+    /// the file says this many millimetres, but the drawing would be a wrong size
+    pub file_says: Option<f64>,
+}
+
+impl Default for Unit {
+    fn default() -> Self {
+        Unit { mm: 1.0, from_file: false, file_says: None }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -177,9 +295,15 @@ pub struct CadDrawing {
     pub layers: Vec<CadLayer>,
     pub prims: Vec<Prim>,
     pub texts: Vec<PText>,
+    pub inserts: Vec<CadIns>,
     pub lo: [f64; 2],
     pub hi: [f64; 2],
     pub insunits: Option<u16>,
+    pub lunits: Option<u16>,
+    pub metric: Option<bool>,
+    pub unit: Unit,
+    /// Drawn on a sheet of this size ("A2"): lengths are paper millimetres.
+    pub paper: Option<&'static str>,
     pub truncated: bool,
 }
 
@@ -188,29 +312,155 @@ impl CadDrawing {
         self.prims.iter().map(|p| p.pts.len().saturating_sub(1) + p.closed as usize).sum()
     }
     /// Millimetres per drawing unit from the file's unit setting, if it has one.
-    pub fn unit_mm(&self) -> Option<f64> {
+    fn file_unit(&self) -> Option<f64> {
         match self.insunits? {
             1 => Some(25.4),
-            2 => Some(304.8),
+            2 | 21 => Some(304.8),
             4 => Some(1.0),
             5 => Some(10.0),
             6 => Some(1000.0),
+            10 => Some(914.4),
             14 => Some(100.0),
             _ => None,
         }
     }
-    /// Best guess when the file does not say: building plans in metres are small numbers.
-    pub fn guess_unit_mm(&self) -> f64 {
-        if let Some(u) = self.unit_mm() {
-            return u;
-        }
-        let w = (self.hi[0] - self.lo[0]).max(self.hi[1] - self.lo[1]);
-        if w > 0.0 && w < 1500.0 {
-            1000.0
-        } else {
-            1.0
-        }
+    pub fn size(&self) -> [f64; 2] {
+        [(self.hi[0] - self.lo[0]).max(0.0), (self.hi[1] - self.lo[1]).max(0.0)]
     }
+
+    /// Decide what one drawing unit means.
+    ///
+    /// Many real drawings carry no unit, or the wrong one (a metric plan started from an
+    /// inch template). So the file's setting is checked against the lettering: writing on
+    /// a drawing is always readable in print, and dimensions are written as 3600, 3.60 or 12'-6".
+    fn find_unit(&mut self) {
+        let mut hs: Vec<f64> = self.texts.iter().map(|t| t.h).filter(|h| h.is_finite() && *h > 0.0).collect();
+        hs.sort_by(|a, b| a.total_cmp(b));
+        let letter = if hs.len() >= 3 { Some(hs[hs.len() / 2]) } else { None };
+        // how lengths are written: feet and inches, whole millimetres, metres with decimals
+        let (mut feet, mut whole, mut metres) = (0, 0, 0);
+        for t in &self.texts {
+            match written_length(&t.s) {
+                Some(Written::Feet) => feet += 1,
+                Some(Written::Whole) => whole += 1,
+                Some(Written::Decimal) => metres += 1,
+                None => {}
+            }
+        }
+        let size = self.size();
+        let big = size[0].max(size[1]);
+        self.paper = self.sheet();
+        let imperial = (matches!(self.lunits, Some(3 | 4)) && whole < 3) || (feet >= 3 && feet > whole);
+        let far = self.lo[0].abs().max(self.lo[1].abs()) > big * 20.0;
+        let guess = if imperial {
+            match letter {
+                Some(h) if h < 2.0 && !matches!(self.lunits, Some(3 | 4)) => 304.8,
+                _ => 25.4,
+            }
+        } else if self.paper.is_some() {
+            1.0
+        } else {
+            match letter {
+                Some(h) if h < 1.2 => 1000.0,
+                // site plans: survey coordinates are always metres
+                Some(h) if h < 10.0 && big < 1500.0 && far => 1000.0,
+                Some(_) => 1.0,
+                None if big < 1500.0 => 1000.0,
+                None => 1.0,
+            }
+        };
+        let fits = |u: f64| {
+            if let Some(h) = letter {
+                if !(0.3..=1600.0).contains(&(h * u)) {
+                    return false;
+                }
+            } else if big * u > 2.0e7 || big * u < 5.0 {
+                return false;
+            }
+            let inch = u == 25.4 || u == 304.8;
+            !(inch && feet == 0 && (whole >= 3 || metres >= 3))
+        };
+        self.unit = match self.file_unit() {
+            Some(u) if fits(u) => Unit { mm: u, from_file: true, file_says: None },
+            Some(u) if (u - guess).abs() > 1e-9 => Unit { mm: guess, from_file: false, file_says: Some(u) },
+            _ => Unit { mm: guess, from_file: false, file_says: None },
+        };
+    }
+
+    /// ISO sheet that frames the drawing, in paper millimetres.
+    fn sheet(&self) -> Option<&'static str> {
+        const SHEETS: [(&str, f64, f64); 5] = [("A0", 1189.0, 841.0), ("A1", 841.0, 594.0), ("A2", 594.0, 420.0), ("A3", 420.0, 297.0), ("A4", 297.0, 210.0)];
+        let fit = |w: f64, h: f64| {
+            let (l, s) = (w.max(h), w.min(h));
+            SHEETS.iter().find(|q| (l - q.1).abs() < q.1 * 0.012 && (s - q.2).abs() < q.2 * 0.012).map(|q| q.0)
+        };
+        let size = self.size();
+        if let Some(n) = fit(size[0], size[1]) {
+            return Some(n);
+        }
+        if size[0].max(size[1]) > 1600.0 {
+            return None;
+        }
+        // a frame inside, when notes or a cut mark stick out
+        self.prims.iter().filter(|p| p.closed && p.pts.len() == 4).find_map(|p| {
+            let (lo, hi) = bounds(&p.pts);
+            let (w, h) = (hi[0] - lo[0], hi[1] - lo[1]);
+            if w * h > size[0] * size[1] * 0.6 { fit(w, h) } else { None }
+        })
+    }
+}
+
+/// Lowest and highest corner of some points.
+pub fn bounds(pts: &[[f64; 2]]) -> ([f64; 2], [f64; 2]) {
+    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for q in pts {
+        lo = [lo[0].min(q[0]), lo[1].min(q[1])];
+        hi = [hi[0].max(q[0]), hi[1].max(q[1])];
+    }
+    (lo, hi)
+}
+
+enum Written {
+    /// 12'-6"
+    Feet,
+    /// 3600 or 3,600
+    Whole,
+    /// 3.60
+    Decimal,
+}
+
+/// Is a text a written length, and in which style?
+fn written_length(s: &str) -> Option<Written> {
+    let s = s.trim();
+    if s.len() > 24 || !s.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let c: Vec<char> = s.chars().collect();
+    if c.windows(2).any(|w| w[0].is_ascii_digit() && matches!(w[1], '\'' | '"' | '′' | '″' | '’' | '”')) {
+        return Some(Written::Feet);
+    }
+    let plain: String = c.iter().filter(|c| **c != ',').collect();
+    if let Ok(n) = plain.parse::<u32>() {
+        return (300..=200_000).contains(&n).then_some(Written::Whole);
+    }
+    let (a, b) = plain.split_once('.')?;
+    let digits = |x: &str| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit());
+    (digits(a) && digits(b) && a.len() <= 3 && (2..=3).contains(&b.len())).then_some(Written::Decimal)
+}
+
+/// Is a text only a measure: "3600", "12'-6\"", "400 cm", "24.5 m²", "2%"?
+pub fn is_measure(s: &str) -> bool {
+    let s = s.trim();
+    if written_length(s).is_some() {
+        return true;
+    }
+    let num = s.trim_start_matches(['+', '-', '±', '=', '≈', '~', ' ']);
+    let end = num.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | ',' | ' '))).unwrap_or(num.len());
+    if !num[..end].contains(|c: char| c.is_ascii_digit()) {
+        return false;
+    }
+    let unit = num[end..].trim().to_lowercase();
+    matches!(unit.as_str(), "" | "mm" | "cm" | "m" | "m2" | "m²" | "㎡" | "sqm" | "m3" | "m³" | "ft" | "in" | "sf" | "sq ft" | "sq.ft" | "sq. ft." | "%" | "°" | "평" | "x" | "×")
 }
 
 /// Load a DWG or DXF file.
@@ -232,8 +482,6 @@ pub fn load_bytes(data: &[u8]) -> Result<CadDrawing, CadError> {
 pub fn parse(data: &[u8]) -> Result<RawDrawing, CadError> {
     if data.len() >= 6 && data.starts_with(b"AC10") {
         dwg::read(data)
-    } else if data.starts_with(b"AutoCAD Binary DXF") {
-        Err(CadError::BinaryDxf)
     } else {
         dxf::read(data)
     }
@@ -429,19 +677,54 @@ impl Xf {
     fn mirror_x() -> Xf {
         Xf { a: -1.0, ..Xf::ID }
     }
-    fn det(&self) -> f64 {
-        self.a * self.d - self.b * self.c
+    /// The scale factor, if it is the same in every direction.
+    fn uniform(&self) -> Option<f64> {
+        let sx = self.a.hypot(self.b);
+        let sy = self.c.hypot(self.d);
+        let skew = self.a * self.c + self.b * self.d;
+        ((sx - sy).abs() <= 1e-6 * sx.max(sy) && skew.abs() <= 1e-6 * sx * sy).then_some(sx)
     }
 }
 
+/// Counter-clockwise angle from `a0` to `a1`, above 0 and at most a full turn.
+fn sweep(a0: f64, a1: f64) -> f64 {
+    let s = (a1 - a0).rem_euclid(std::f64::consts::TAU);
+    if s < 1e-9 {
+        std::f64::consts::TAU
+    } else {
+        s
+    }
+}
+
+/// Length of a polyline along its points.
+pub fn path_len(pts: &[[f64; 2]], closed: bool) -> f64 {
+    let d = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+    let open: f64 = pts.windows(2).map(|w| d(w[0], w[1])).sum();
+    match (closed, pts.first(), pts.last()) {
+        (true, Some(a), Some(b)) => open + d(*b, *a),
+        _ => open,
+    }
+}
+
+/// Area inside a closed line.
+pub fn area(pts: &[[f64; 2]]) -> f64 {
+    let n = pts.len();
+    if n < 3 {
+        return 0.0;
+    }
+    // relative to the first point: survey coordinates are huge numbers
+    let o = pts[0];
+    let s: f64 = (0..n)
+        .map(|i| {
+            let (a, b) = (pts[i], pts[(i + 1) % n]);
+            (a[0] - o[0]) * (b[1] - o[1]) - (b[0] - o[0]) * (a[1] - o[1])
+        })
+        .sum();
+    (s * 0.5).abs()
+}
+
 fn arc_points(c: [f64; 2], r: f64, a0: f64, a1: f64, out: &mut Vec<[f64; 2]>) {
-    let mut sweep = a1 - a0;
-    while sweep <= 0.0 {
-        sweep += std::f64::consts::TAU;
-    }
-    while sweep > std::f64::consts::TAU + 1e-9 {
-        sweep -= std::f64::consts::TAU;
-    }
+    let sweep = sweep(a0, a1);
     let n = ((sweep / (std::f64::consts::PI / 36.0)).ceil() as usize).clamp(2, 144);
     for i in 0..=n {
         let a = a0 + sweep * i as f64 / n as f64;
@@ -564,7 +847,7 @@ impl<'a> Flat<'a> {
         }
     }
 
-    fn emit(&mut self, ents: &[RawEnt], xf: Xf, parent: Option<(u32, [u8; 3])>, depth: u32) {
+    fn emit(&mut self, ents: &[RawEnt], xf: Xf, parent: Option<(u32, [u8; 3])>, depth: u32, ins: u32) {
         for re in ents {
             if self.budget == 0 {
                 self.out.truncated = true;
@@ -585,10 +868,15 @@ impl<'a> Flat<'a> {
             let mut closed = false;
             let mut corners: Option<Vec<u32>> = None;
             let mut center: Option<[f64; 2]> = None;
+            let mut shape = Shape::Poly;
+            let mut radius = 0.0;
+            // length in the entity's own units, where the drawn points only approximate it
+            let mut exact: Option<f64> = None;
             match &re.ent {
                 Ent::Line(a, b) => {
                     pts.push(*a);
                     pts.push(*b);
+                    shape = Shape::Line;
                 }
                 Ent::Poly { pts: p, bulges, closed: cl } => {
                     if p.is_empty() {
@@ -600,9 +888,13 @@ impl<'a> Flat<'a> {
                     let segs = if *cl { n } else { n - 1 };
                     let curved = bulges.iter().any(|b| b.abs() > 1e-9);
                     let mut cs = vec![0u32];
+                    let mut sum = 0.0;
                     for i in 0..segs {
                         let b = bulges.get(i).copied().unwrap_or(0.0);
                         let q = p[(i + 1) % n];
+                        let half = 2.0 * b.abs().atan();
+                        let chord = (q[0] - p[i][0]).hypot(q[1] - p[i][1]);
+                        sum += if half > 1e-9 { chord * half / half.sin() } else { chord };
                         bulge_points(p[i], q, b, &mut pts);
                         cs.push(pts.len() as u32 - 1);
                     }
@@ -612,12 +904,15 @@ impl<'a> Flat<'a> {
                     }
                     if curved {
                         corners = Some(cs);
+                        exact = Some(sum);
                     }
                 }
                 Ent::Arc { c, r, a0, a1 } => {
                     arc_points(*c, *r, *a0, *a1, &mut pts);
                     corners = Some(vec![0, pts.len() as u32 - 1]);
                     center = Some(*c);
+                    shape = Shape::Arc;
+                    exact = Some(r.abs() * sweep(*a0, *a1));
                 }
                 Ent::Circle { c, r } => {
                     arc_points(*c, *r, 0.0, std::f64::consts::TAU, &mut pts);
@@ -625,8 +920,12 @@ impl<'a> Flat<'a> {
                     closed = true;
                     corners = Some(vec![]);
                     center = Some(*c);
+                    shape = Shape::Circle;
+                    radius = r.abs();
+                    exact = Some(r.abs() * std::f64::consts::TAU);
                 }
                 Ent::Ellipse { c, major, ratio, t0, t1 } => {
+                    shape = Shape::Curve;
                     let mut sweep = t1 - t0;
                     while sweep <= 0.0 {
                         sweep += std::f64::consts::TAU;
@@ -643,6 +942,7 @@ impl<'a> Flat<'a> {
                     center = Some(*c);
                 }
                 Ent::Spline { degree, knots, ctrl, weights, fit, closed: cl } => {
+                    shape = Shape::Curve;
                     pts = spline_points(*degree, knots, ctrl, weights, fit);
                     closed = *cl && pts.len() > 2 && {
                         let (a, b) = (pts[0], pts[pts.len() - 1]);
@@ -664,7 +964,7 @@ impl<'a> Flat<'a> {
                     if !q[0].is_finite() || !q[1].is_finite() || !h.is_finite() {
                         continue;
                     }
-                    self.out.texts.push(PText { p: q, h, rot, s, ha: *ha, va: *va, layer, color });
+                    self.out.texts.push(PText { p: q, h, rot, s, ha: *ha, va: *va, layer, color, ins });
                     self.budget = self.budget.saturating_sub(4);
                     continue;
                 }
@@ -686,7 +986,23 @@ impl<'a> Flat<'a> {
                                 .mul(&Xf::scale(sx, sy))
                                 .mul(&Xf::translate(-b.base[0], -b.base[1]));
                             let ents: &'a [RawEnt] = &self.raw.blocks[block].ents;
-                            self.emit(ents, m, Some((layer, color)), depth + 1);
+                            let at = xf.mul(&Xf::translate(p[0], p[1])).mul(&Xf::rotate(*rot)).apply([ci as f64 * dx, ri as f64 * dy]);
+                            let id = self.out.inserts.len() as u32;
+                            self.out.inserts.push(CadIns { name: b.name.clone(), layer, p: at, rot: m.b.atan2(m.a), parent: ins, lo: at, hi: at });
+                            let (np, nt) = (self.out.prims.len(), self.out.texts.len());
+                            self.emit(ents, m, Some((layer, color)), depth + 1, id);
+                            let mut seen = false;
+                            let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+                            for q in self.out.prims[np..].iter().flat_map(|p| p.pts.iter()).chain(self.out.texts[nt..].iter().map(|t| &t.p)) {
+                                lo = [lo[0].min(q[0]), lo[1].min(q[1])];
+                                hi = [hi[0].max(q[0]), hi[1].max(q[1])];
+                                seen = true;
+                            }
+                            if seen {
+                                let e = &mut self.out.inserts[id as usize];
+                                e.lo = lo;
+                                e.hi = hi;
+                            }
                         }
                     }
                     continue;
@@ -698,15 +1014,31 @@ impl<'a> Flat<'a> {
             let pts: Vec<[f64; 2]> = pts.iter().map(|p| xf.apply(*p)).collect();
             self.budget = self.budget.saturating_sub(pts.len());
             let center = center.map(|c| xf.apply(c));
-            self.out.prims.push(Prim { pts, closed, layer, color, corners, center });
+            let scale = xf.uniform();
+            let len = match (exact, scale) {
+                (Some(l), Some(s)) => l * s,
+                _ => path_len(&pts, closed),
+            };
+            if re.aux {
+                shape = Shape::Aux;
+            } else if shape == Shape::Circle && scale.is_none() {
+                shape = Shape::Curve;
+            }
+            let r = if shape == Shape::Circle { radius * scale.unwrap_or(1.0) } else { 0.0 };
+            self.out.prims.push(Prim { pts, closed, layer, color, corners, center, shape, len, r, ins });
         }
     }
 }
 
 /// Expand blocks, tessellate curves and resolve colours.
 pub fn flatten(raw: &RawDrawing) -> CadDrawing {
-    let mut f = Flat { raw, out: CadDrawing { version: raw.version.clone(), insunits: raw.insunits, ..Default::default() }, layer_ix: HashMap::new(), budget: 4_000_000 };
-    f.emit(&raw.model, Xf::ID, None, 0);
+    let mut f = Flat {
+        raw,
+        out: CadDrawing { version: raw.version.clone(), insunits: raw.insunits, lunits: raw.lunits, metric: raw.metric, ..Default::default() },
+        layer_ix: HashMap::new(),
+        budget: 4_000_000,
+    };
+    f.emit(&raw.model, Xf::ID, None, 0, NO_INS);
     let mut out = f.out;
     // Extents. Drawings often hold a few stray objects far away from the plan; when the
     // full extents are many times larger than where nearly everything is, use the core.
@@ -765,6 +1097,7 @@ pub fn flatten(raw: &RawDrawing) -> CadDrawing {
             out.hi = hi;
         }
     }
+    out.find_unit();
     out
 }
 
@@ -778,9 +1111,15 @@ mod tests {
 
     /// Draw a flattened drawing into a PNG (for eyeballing reader output).
     fn render(d: &CadDrawing, path: &std::path::Path) {
-        let (w, h) = (900usize, 640usize);
+        // PLANBOM_VIEW = "x0,y0,x1,y1": only that part, as fractions of the drawing, larger
+        let part: Vec<f64> = std::env::var("PLANBOM_VIEW").map(|s| s.split(',').filter_map(|v| v.parse().ok()).collect()).unwrap_or_default();
+        let (w, h) = if part.len() == 4 { (1500usize, 1000usize) } else { (900, 640) };
         let mut img = vec![255u8; w * h * 3];
-        let (lo, hi) = (d.lo, d.hi);
+        let (mut lo, mut hi) = (d.lo, d.hi);
+        if let [x0, y0, x1, y1] = part[..] {
+            let z = d.size();
+            (lo, hi) = ([d.lo[0] + z[0] * x0, d.lo[1] + z[1] * y0], [d.lo[0] + z[0] * x1, d.lo[1] + z[1] * y1]);
+        }
         let s = ((w - 20) as f64 / (hi[0] - lo[0]).max(1e-9)).min((h - 20) as f64 / (hi[1] - lo[1]).max(1e-9));
         let tx = |p: [f64; 2]| -> (f64, f64) { (10.0 + (p[0] - lo[0]) * s, h as f64 - 10.0 - (p[1] - lo[1]) * s) };
         let mut plot = |x: f64, y: f64, c: [u8; 3]| {
@@ -818,6 +1157,33 @@ mod tests {
     }
 
     #[test]
+    fn layer_names_tell_what_they_are_for() {
+        use LayerRole::*;
+        for (n, r) in [
+            ("A-WALL", Wall),
+            ("벽체", Wall),
+            ("0-WALL-CON", Wall),
+            ("A-WALL-PATT", Note),
+            ("A-DOOR", Door),
+            ("창호", Window),
+            ("A-GLAZ", Window),
+            ("S-COLS", Column),
+            ("M-DUCT-SUPP", Duct),
+            ("급기덕트", Duct),
+            ("M-DIFF", Terminal),
+            ("F-SPRN-HEAD", Sprinkler),
+            ("소화배관", Pipe),
+            ("E-LITE", Light),
+            ("케이블트레이", Tray),
+            ("A-ANNO-DIMS", Note),
+            ("0", Other),
+            ("Layer1", Other),
+        ] {
+            assert_eq!(layer_role(n), r, "{n}");
+        }
+    }
+
+    #[test]
     fn read_samples() {
         let Some(dir) = samples() else {
             eprintln!("PLANBOM_SAMPLES not set; skipping");
@@ -845,21 +1211,39 @@ mod tests {
             }
             match load(&p) {
                 Ok(d) => {
+                    let u = d.unit.mm / 1000.0;
+                    let mut hs: Vec<f64> = d.texts.iter().map(|t| t.h).collect();
+                    hs.sort_by(|a, b| a.total_cmp(b));
                     eprintln!(
-                        "{:<22} {:<9} layers {:>3} prims {:>6} segs {:>7} texts {:>5} ext [{:.1},{:.1}]-[{:.1},{:.1}] units {:?} {:?}",
+                        "{:<22} {:<9} layers {:>3} prims {:>6} segs {:>7} texts {:>5} ins {:>4} size {:.1} x {:.1} letters {:.2} file {:?}/{:?}/{:?} -> {:?} {:?} = {:.2} x {:.2} m {:?}",
                         name,
                         d.version,
                         d.layers.len(),
                         d.prims.len(),
                         d.segment_count(),
                         d.texts.len(),
-                        d.lo[0],
-                        d.lo[1],
-                        d.hi[0],
-                        d.hi[1],
+                        d.inserts.len(),
+                        d.size()[0],
+                        d.size()[1],
+                        hs.get(hs.len() / 2).copied().unwrap_or(0.0),
                         d.insunits,
+                        d.lunits,
+                        d.metric,
+                        d.unit,
+                        d.paper,
+                        d.size()[0] * u,
+                        d.size()[1] * u,
                         t0.elapsed()
                     );
+                    if std::env::var_os("PLANBOM_COUNT").is_some() {
+                        let mut by: HashMap<&str, usize> = HashMap::new();
+                        for i in &d.inserts {
+                            *by.entry(&i.name).or_default() += 1;
+                        }
+                        let mut by: Vec<_> = by.into_iter().collect();
+                        by.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+                        eprintln!("   blocks {:?}", &by[..by.len().min(40)]);
+                    }
                     if std::env::var_os("PLANBOM_DEBUG").is_some() {
                         let mut v: Vec<&Prim> = d.prims.iter().collect();
                         let span = |p: &Prim| p.pts.iter().map(|q| q[0].abs().max(q[1].abs())).fold(0.0, f64::max);

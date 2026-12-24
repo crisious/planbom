@@ -4,6 +4,7 @@ use crate::app::{App, Pane};
 use crate::i18n::t;
 use crate::icons::{self, Icon};
 use crate::model::*;
+use crate::nwview::Under;
 use crate::theme::{self, mix};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Painter, PointerButton, Pos2, Rect, Sense, Shape, Stroke};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
@@ -421,7 +422,8 @@ impl App {
                     any = true;
                 }
             }
-            if any {
+            // (a linked model has floors of its own)
+            if any && !self.nw_has_floors() {
                 m.slab(lo, hi, elev - 200.0, elev, Color32::from_rgb(0xE4, 0xE5, 0xE8), Color32::from_rgb(0x9A, 0x9E, 0xA6));
             }
         }
@@ -467,7 +469,12 @@ impl App {
                 }
                 Kind::Door { host, d, w, h, .. } => {
                     if let Some((c, dir, _, _)) = self.proj.host_frame(*host, *d) {
-                        m.box_seg(c - dir * (w * 0.5), c + dir * (w * 0.5), 45.0, elev, elev + h, 0.0, 0.0, Color32::from_rgb(0xB8, 0x8A, 0x58), Color32::from_rgb(0x6A, 0x48, 0x22), e.id, chunk);
+                        let n = door_leaves(*w);
+                        let leaf = w / n as f32;
+                        for i in 0..n {
+                            let a = c - dir * (w * 0.5 - leaf * i as f32);
+                            m.box_seg(a, a + dir * leaf, 45.0, elev, elev + h, 0.0, 0.0, Color32::from_rgb(0xB8, 0x8A, 0x58), Color32::from_rgb(0x6A, 0x48, 0x22), e.id, chunk);
+                        }
                     }
                 }
                 Kind::Window { host, d, w, h, sill } => {
@@ -537,6 +544,11 @@ impl App {
                 hi = hi.max(*p);
             }
         }
+        // linked Navisworks models as well
+        if let Some((a, b)) = self.nw_bounds_3d() {
+            lo = lo.min(a);
+            hi = hi.max(b);
+        }
         if lo.x > hi.x {
             return;
         }
@@ -565,6 +577,7 @@ impl App {
     }
 
     pub fn view3d(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        self.marks.insert("view3d", rect);
         let resp = ui.interact(rect, egui::Id::new("view3d"), Sense::click_and_drag());
         if resp.is_pointer_button_down_on() {
             self.active_pane = Pane::ThreeD;
@@ -633,6 +646,103 @@ impl App {
         let painter = ui.painter_at(rect);
         // soft background like the reference: white with a faint gradient
         painter.rect_filled(rect, 0.0, Color32::WHITE);
+        let linked = self.nw_in_3d();
+        let screen_polys = if linked {
+            self.nw_paint_3d(&painter, rect, &faces);
+            vec![]
+        } else {
+            self.paint_faces(&painter, rect, &faces)
+        };
+
+        // picking
+        self.hover3d = None;
+        self.nwv.hover[0] = None;
+        if let Some(hp) = resp.hover_pos().filter(|_| !resp.dragged()) {
+            if linked {
+                match self.nw_under(hp) {
+                    Under::Own(i) => self.hover3d = faces.get(i).map(|f| f.id).filter(|id| *id != 0),
+                    Under::Model(p) => self.nwv.hover[0] = Some(p),
+                    Under::Nothing => {}
+                }
+            } else {
+                self.hover3d = screen_polys.iter().rev().find(|(_, poly)| poly.len() >= 3 && point_in(hp, poly)).map(|x| x.0);
+            }
+        }
+        if resp.clicked_by(PointerButton::Primary) {
+            match (self.hover3d, self.nwv.hover[0]) {
+                (Some(id), _) => {
+                    if mods.shift {
+                        self.sel.remove(&id);
+                    } else if mods.ctrl {
+                        if !self.sel.insert(id) {
+                            self.sel.remove(&id);
+                        }
+                    } else {
+                        self.sel.clear();
+                        self.sel.insert(id);
+                        self.nwv.sel.clear();
+                    }
+                }
+                (None, Some(p)) => self.nw_click(Some(p), mods),
+                (None, None) => {
+                    if !mods.ctrl && !mods.shift {
+                        self.sel.clear();
+                        self.nwv.sel.clear();
+                    }
+                }
+            }
+        }
+        if resp.secondary_clicked() {
+            // the menu is about what was clicked
+            if let Some(p) = self.nwv.hover[0].filter(|p| !self.nwv.sel.contains(p)) {
+                self.nw_click(Some(p), Default::default());
+            }
+        }
+        let txt = match (self.hover3d, self.nwv.hover[0]) {
+            (Some(id), _) => self.proj.get(id).map(|e| e.describe()),
+            (None, Some(p)) => Some(self.nw_describe(p)),
+            _ => None,
+        };
+        if let Some(txt) = txt {
+            resp.clone().on_hover_text_at_pointer(txt);
+        }
+        resp.context_menu(|ui| {
+            ui.set_min_width(170.0);
+            self.nwd_menu(ui);
+            if ui.button(t("홈 뷰", "Home view")).clicked() {
+                self.set_view_dir(-2.25, 0.62);
+                ui.close_menu();
+            }
+            if ui.button(t("창에 맞게 줌", "Zoom to fit")).clicked() {
+                self.cam3d_init = false;
+                ui.close_menu();
+            }
+            ui.separator();
+            for s in [VisualStyle::Wireframe, VisualStyle::Hidden, VisualStyle::Shaded, VisualStyle::Consistent] {
+                if ui.radio(self.style3d == s, s.name()).clicked() {
+                    self.style3d = s;
+                    ui.close_menu();
+                }
+            }
+            ui.separator();
+            if ui.checkbox(&mut self.all_levels_3d, t("모든 레벨 표시", "Show all levels")).clicked() {
+                self.cam3d_init = false;
+                ui.close_menu();
+            }
+        });
+
+        self.view_cube(ui, rect);
+        // level label
+        let lv = if self.all_levels_3d { t("모든 레벨", "All levels").to_string() } else { format!("{}: {}", t("단면 상자", "Section box"), self.proj.level_name(self.level())) };
+        let galley = painter.layout_no_wrap(lv, theme::font(11.0), Color32::from_rgb(0x58, 0x60, 0x70));
+        let lr = Rect::from_min_size(pos2(rect.left() + 6.0, rect.bottom() - 8.0 - galley.size().y), galley.size()).expand2(vec2(3.0, 1.0));
+        painter.rect_filled(lr, 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 225));
+        painter.galley(lr.min + vec2(3.0, 1.0), galley, Color32::from_rgb(0x58, 0x60, 0x70));
+    }
+
+    /// Paint the program's own elements from back to front. Returns what can be clicked, in
+    /// the same order.
+    fn paint_faces(&self, painter: &Painter, rect: Rect, faces: &[Face]) -> Vec<(u64, Vec<Pos2>)> {
         let cam = self.cam3d;
         let eye = cam.eye();
         let style = self.style3d;
@@ -707,78 +817,7 @@ impl App {
                 screen_polys.push((f.id, orig));
             }
         }
-
-        // picking
-        let hp = resp.hover_pos();
-        self.hover3d = None;
-        if let Some(hp) = hp {
-            if !resp.dragged() {
-                for (id, poly) in screen_polys.iter().rev() {
-                    if poly.len() >= 3 && point_in(hp, poly) {
-                        self.hover3d = Some(*id);
-                        break;
-                    }
-                }
-            }
-        }
-        if resp.clicked_by(PointerButton::Primary) {
-            match self.hover3d {
-                Some(id) => {
-                    if mods.shift {
-                        self.sel.remove(&id);
-                    } else if mods.ctrl {
-                        if !self.sel.insert(id) {
-                            self.sel.remove(&id);
-                        }
-                    } else {
-                        self.sel.clear();
-                        self.sel.insert(id);
-                    }
-                }
-                None => {
-                    if !mods.ctrl && !mods.shift {
-                        self.sel.clear();
-                    }
-                }
-            }
-        }
-        if let Some(id) = self.hover3d {
-            if let Some(e) = self.proj.get(id) {
-                let txt = e.describe();
-                resp.clone().on_hover_text_at_pointer(txt);
-            }
-        }
-        resp.context_menu(|ui| {
-            ui.set_min_width(170.0);
-            if ui.button(t("홈 뷰", "Home view")).clicked() {
-                self.set_view_dir(-2.25, 0.62);
-                ui.close_menu();
-            }
-            if ui.button(t("창에 맞게 줌", "Zoom to fit")).clicked() {
-                self.cam3d_init = false;
-                ui.close_menu();
-            }
-            ui.separator();
-            for s in [VisualStyle::Wireframe, VisualStyle::Hidden, VisualStyle::Shaded, VisualStyle::Consistent] {
-                if ui.radio(self.style3d == s, s.name()).clicked() {
-                    self.style3d = s;
-                    ui.close_menu();
-                }
-            }
-            ui.separator();
-            if ui.checkbox(&mut self.all_levels_3d, t("모든 레벨 표시", "Show all levels")).clicked() {
-                self.cam3d_init = false;
-                ui.close_menu();
-            }
-        });
-
-        self.view_cube(ui, rect);
-        // level label
-        let lv = if self.all_levels_3d { t("모든 레벨", "All levels").to_string() } else { format!("{}: {}", t("단면 상자", "Section box"), self.proj.level_name(self.level())) };
-        let galley = painter.layout_no_wrap(lv, theme::font(11.0), Color32::from_rgb(0x58, 0x60, 0x70));
-        let lr = Rect::from_min_size(pos2(rect.left() + 6.0, rect.bottom() - 8.0 - galley.size().y), galley.size()).expand2(vec2(3.0, 1.0));
-        painter.rect_filled(lr, 2.0, Color32::from_rgba_unmultiplied(255, 255, 255, 225));
-        painter.galley(lr.min + vec2(3.0, 1.0), galley, Color32::from_rgb(0x58, 0x60, 0x70));
+        screen_polys
     }
 
     fn view_cube(&mut self, ui: &mut egui::Ui, rect: Rect) {

@@ -50,6 +50,8 @@ pub fn sample_project() -> Project {
         prices: Default::default(),
         parts: vec![],
         bom_draft: None,
+        cad_qty: vec![],
+        nwlinks: vec![],
     };
     p.make_default_views();
 

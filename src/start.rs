@@ -369,7 +369,9 @@ enum StartAct {
     Create,
     Open,
     Sample,
+    Library,
     Cad,
+    Nwd,
     Parts,
     Help,
     Recent(usize),
@@ -481,6 +483,7 @@ impl App {
                 match other {
                     StartAct::Open => self.open_project(),
                     StartAct::Sample => self.load_sample(),
+                    StartAct::Library => self.open_examples(0),
                     StartAct::Cad => {
                         if self.confirm_discard() {
                             let mut f = self.start.form.clone();
@@ -490,6 +493,7 @@ impl App {
                             self.link_cad();
                         }
                     }
+                    StartAct::Nwd => self.link_nwd(),
                     StartAct::Parts => self.part_edit(),
                     StartAct::Help => self.help_open = true,
                     StartAct::Recent(i) => {
@@ -604,19 +608,23 @@ impl App {
             painter.line_segment([side.left_top(), side.left_bottom()], Stroke::new(1.0, LINE));
 
             // ---- left: what to do ----
-            let items: [(Icon, &str, &str, Option<StartAct>, &'static str); 6] = [
+            let items: [(Icon, &str, &str, Option<StartAct>, &'static str); 7] = [
                 (Icon::New, t("새 프로젝트", "New project"), t("오른쪽 설정으로 만들기", "From the settings on the right"), None, "start_new"),
                 (Icon::Open, t("열기...", "Open..."), t("저장한 프로젝트 (.pbom)", "A saved project (.pbom)"), Some(StartAct::Open), "start_open"),
                 (Icon::Sample, t("예제 프로젝트", "Sample project"), t("학교 증축 - 기계설비", "School extension - MEP"), Some(StartAct::Sample), "start_sample_nav"),
                 (Icon::LinkCad, t("CAD 도면으로 시작...", "Start from CAD..."), t("DWG/DXF 위에 그리기", "Draw over a DWG/DXF"), Some(StartAct::Cad), "start_cad"),
+                (Icon::LinkNwd, t("NWD 모델로 시작...", "Start from NWD..."), t("Navisworks 모델 가져오기", "Import a Navisworks model"), Some(StartAct::Nwd), "start_nwd"),
                 (Icon::Part, t("부품 모델링", "Part modeling"), t("매개변수 3D 부품 만들기", "Make parametric 3D parts"), Some(StartAct::Parts), "start_parts"),
                 (Icon::Help, t("도움말", "Help"), t("사용 방법과 단축키", "How-to and shortcuts"), Some(StartAct::Help), "start_help"),
             ];
             painter.text(nav.min + vec2(16.0, 14.0), Align2::LEFT_TOP, t("시작하기", "Get started"), theme::bold_font(12.5), theme::RIBBON_LABEL_TEXT);
             let mut y = nav.top() + 38.0;
+            // closer together in a low window
+            let step = ((nav.height() - 42.0) / items.len() as f32).clamp(40.0, 52.0);
+            let pad = if step < 49.0 { 5.0 } else { 8.0 };
             for (k, (icon, label, sub, a, mark)) in items.iter().enumerate() {
-                let rr = Rect::from_min_size(pos2(nav.left() + 8.0, y), vec2(nav.width() - 16.0, 48.0));
-                y += 52.0;
+                let rr = Rect::from_min_size(pos2(nav.left() + 8.0, y), vec2(nav.width() - 16.0, step - 4.0));
+                y += step;
                 let r = ui.interact(rr, egui::Id::new(("start_nav", k)), Sense::click());
                 marks.insert(*mark, rr);
                 let selected = a.is_none();
@@ -626,8 +634,8 @@ impl App {
                     painter.rect(rr, 3.0, theme::BTN_HOVER, Stroke::new(1.0, theme::BTN_HOVER_STROKE), egui::StrokeKind::Inside);
                 }
                 icons::draw(&painter, Rect::from_center_size(pos2(rr.left() + 22.0, rr.center().y), vec2(26.0, 26.0)), *icon, true);
-                painter.text(pos2(rr.left() + 44.0, rr.top() + 8.0), Align2::LEFT_TOP, *label, theme::bold_font(13.0), theme::TEXT);
-                painter.text(pos2(rr.left() + 44.0, rr.bottom() - 8.0), Align2::LEFT_BOTTOM, *sub, theme::font(11.0), theme::TEXT_DIM);
+                painter.text(pos2(rr.left() + 44.0, rr.top() + pad), Align2::LEFT_TOP, *label, theme::bold_font(13.0), theme::TEXT);
+                painter.text(pos2(rr.left() + 44.0, rr.bottom() - pad), Align2::LEFT_BOTTOM, *sub, theme::font(11.0), theme::TEXT_DIM);
                 if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     if let Some(a) = a {
                         act = Some(*a);
@@ -650,7 +658,9 @@ impl App {
                 painter.galley(pos2(side.left() + 16.0, ry), g, theme::TEXT_DIM);
                 ry += gh + 12.0;
             } else {
-                for (i, path) in recent.iter().take(5).enumerate() {
+                // as many as leave room for the examples below
+                let fit = ((side.height() - 246.0) / 42.0).clamp(2.0, 5.0) as usize;
+                for (i, path) in recent.iter().take(fit).enumerate() {
                     let rr = Rect::from_min_size(pos2(side.left() + 8.0, ry), vec2(side.width() - 16.0, 40.0));
                     ry += 42.0;
                     let r = ui.interact(rr, egui::Id::new(("start_recent", i)), Sense::click());
@@ -690,6 +700,17 @@ impl App {
             painter.galley(pos2(tx, card.top() + 32.0), desc, theme::TEXT_DIM);
             if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 act = Some(StartAct::Sample);
+            }
+            // the other examples: real drawings, a small office, checked quantities
+            let more = Rect::from_min_size(pos2(card.left(), card.bottom() + 8.0), vec2(card.width(), 44.0));
+            let r = ui.interact(more, egui::Id::new("start_library"), Sense::click());
+            marks.insert("start_library", more);
+            painter.rect(more, 4.0, if r.hovered() { theme::BTN_HOVER } else { Color32::WHITE }, Stroke::new(1.0, if r.hovered() { theme::BTN_HOVER_STROKE } else { LINE }), egui::StrokeKind::Inside);
+            icons::draw(&painter, Rect::from_center_size(pos2(more.left() + 22.0, more.center().y), vec2(26.0, 26.0)), Icon::Examples, true);
+            painter.text(pos2(more.left() + 44.0, more.top() + 6.0), Align2::LEFT_TOP, t("예제 자료실", "Example library"), theme::bold_font(12.5), theme::TEXT);
+            painter.text(pos2(more.left() + 44.0, more.bottom() - 6.0), Align2::LEFT_BOTTOM, t("실무·공개 도면과 직접 만든 예제", "Real, published and made-up drawings"), theme::font(11.0), theme::TEXT_DIM);
+            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                act = Some(StartAct::Library);
             }
 
             // ---- middle: new project settings ----

@@ -2,11 +2,12 @@
 //! and amounts.
 
 use crate::app::App;
-use crate::i18n::t;
+use crate::i18n::{is_english, t};
 use crate::model::*;
 use crate::theme;
 use eframe::egui::{self, Color32, RichText};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Sched {
@@ -144,6 +145,7 @@ fn pipe_kg_per_m(dia: f32) -> f32 {
         (50.0, 5.31),
         (65.0, 7.47),
         (80.0, 8.79),
+        (90.0, 10.1),
         (100.0, 12.2),
         (125.0, 15.6),
         (150.0, 19.8),
@@ -608,7 +610,7 @@ fn build_table(s: Sched, proj: &Project, joins: &Joins, level: Option<usize>) ->
             }
             for ((k, w, h), ids) in g {
                 let (c, ty, key) = if k == 0 {
-                    (Cat::Door.name(), t("외여닫이", "Single-Flush"), format!("door:{}x{}", w, h))
+                    (Cat::Door.name(), if door_leaves(w as f32) == 2 { t("양여닫이", "Double-Flush") } else { t("외여닫이", "Single-Flush") }, format!("door:{}x{}", w, h))
                 } else {
                     (Cat::Window.name(), t("고정창", "Fixed"), format!("window:{}x{}", w, h))
                 };
@@ -627,7 +629,7 @@ fn build_table(s: Sched, proj: &Project, joins: &Joins, level: Option<usize>) ->
                 }
             }
             list.sort_by(|a, b| a.0.cmp(&b.0));
-            let total: f32 = list.iter().map(|r| r.3).sum();
+            let total: f32 = list.iter().map(|r| r.3).sum::<f32>() + 0.0;
             for (num, name, lvl, area, per, id) in list {
                 rows.push(Row { cells: vec![num, name, lvl, m(area), m(per)], ids: vec![id], price: None });
             }
@@ -657,7 +659,7 @@ fn build_table(s: Sched, proj: &Project, joins: &Joins, level: Option<usize>) ->
                 let c = e.cat().name();
                 match &e.kind {
                     Kind::Wall { wt, .. } => put(1, c, wt.name().into(), t("면적", "Area").into(), "m²", wall_area(proj, e), e),
-                    Kind::Door { w, h, .. } => put(2, c, t("외여닫이 문", "Single door").into(), format!("{:.0} x {:.0}", w, h), "EA", 1.0, e),
+                    Kind::Door { w, h, .. } => put(2, c, if door_leaves(*w) == 2 { t("양여닫이 문", "Double door") } else { t("외여닫이 문", "Single door") }.into(), format!("{:.0} x {:.0}", w, h), "EA", 1.0, e),
                     Kind::Window { w, h, .. } => put(3, c, t("고정창", "Fixed window").into(), format!("{:.0} x {:.0}", w, h), "EA", 1.0, e),
                     Kind::Column { w, d, .. } => put(4, c, t("콘크리트 기둥", "Concrete column").into(), format!("{:.0} x {:.0}", w, d), "EA", 1.0, e),
                     Kind::Duct { a, b, w, h, sys, .. } => put(10, c, format!("{} ({})", t("사각 덕트", "Rect. duct"), sys.name()), format!("{:.0}x{:.0}", w, h), "m²", duct_area(*a, *b, *w, *h), e),
@@ -693,18 +695,88 @@ fn build_table(s: Sched, proj: &Project, joins: &Joins, level: Option<usize>) ->
                 let price = keys.get(&key).map(|k| (k.clone(), if unit == "EA" { q.round() as f64 } else { q as f64 }));
                 rows.push(Row { cells: vec![no.to_string(), key.1.clone(), key.2.clone(), key.3.clone(), unit.into(), qty], ids, price });
             }
+            // counted in linked drawings and models: the same item of several files is one row
+            let mut cad: BTreeMap<(String, String, String, String), (f64, String)> = BTreeMap::new();
+            for q in proj.cad_qty.iter().filter(|q| level.map_or(true, |l| q.level == l)) {
+                let cat = crate::nwqty::bom_category(q).unwrap_or_else(|| t("도면 물량", "From drawing").to_string());
+                let e = cad.entry((cat, q.item.clone(), q.spec.clone(), q.unit.clone())).or_insert((0.0, q.price_key()));
+                e.0 += q.qty;
+            }
+            for ((cat, item, spec, unit), (q, key)) in cad {
+                no += 1;
+                let qty = if unit == "EA" { format!("{:.0}", q) } else { format!("{:.2}", q) };
+                rows.push(Row { cells: vec![no.to_string(), cat, item, if spec.is_empty() { "-".into() } else { spec }, unit, qty], ids: vec![], price: Some((key, q)) });
+            }
             Table::new(vec![t("번호", "No."), t("범주", "Category"), t("품목", "Item"), t("규격", "Specification"), t("단위", "Unit"), t("수량", "Quantity")], rows, None)
         }
     }
 }
 
+/// The widest the category, item and size columns of the BOM may be (∞ for the others), so
+/// that the whole table fits the width of the window: the category and size are held to a
+/// sensible width and the item gets what is left, at least enough to tell names apart.
+fn fit_columns(ui: &egui::Ui, table: &Table) -> Vec<f32> {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let wide = |s: &str| ui.fonts(|f| f.layout_no_wrap(s.to_owned(), font.clone(), Color32::BLACK).size().x);
+    // each column as wide as its longest text (in letters: measuring them all would be slow)
+    let need: Vec<f32> = (0..table.headers.len())
+        .map(|c| {
+            let long = table.rows.iter().filter_map(|r| r.cells.get(c)).max_by_key(|s| s.chars().count()).map_or(0.0, |s| wide(s));
+            // a unit price is typed in a box a little wider than its text
+            let pad = if Some(c) == table.price_col { 12.0 } else { 0.0 };
+            (long + pad).max(wide(table.headers[c])).max(56.0)
+        })
+        .collect();
+    let mut caps = vec![f32::INFINITY; need.len()];
+    if need.len() < 4 {
+        return caps;
+    }
+    caps[1] = need[1].min(190.0);
+    caps[3] = need[3].min(160.0);
+    let others: f32 = need.iter().enumerate().filter(|(c, _)| ![1, 2, 3].contains(c)).map(|(_, w)| *w).sum();
+    let gaps = 14.0 * (need.len() - 1) as f32 + 18.0;
+    caps[2] = (ui.available_width() - others - gaps - caps[1] - caps[3]).max(180.0).min(need[2]);
+    caps
+}
+
 impl App {
+    /// The table of a schedule, made again only when something it lists has changed (the long
+    /// BOM of a linked model takes a while to make), and twice a second all the same.
+    fn schedule_table(&mut self, ctx: &egui::Context, s: Sched) -> Arc<Table> {
+        use std::hash::{Hash, Hasher};
+        self.ensure_joins();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let p = &self.proj;
+        (s.title(), self.sched_level, is_english(), self.rev, &p.name, p.elements.len(), p.next_id, crate::parts::info_stamp()).hash(&mut h);
+        for e in &p.elements {
+            (e.id, e.level).hash(&mut h);
+        }
+        for q in &p.cad_qty {
+            (&q.key, &q.item, &q.spec, &q.unit, q.qty.to_bits(), &q.from, q.level).hash(&mut h);
+        }
+        for (k, v) in &p.prices {
+            (k, v.to_bits()).hash(&mut h);
+        }
+        for l in &p.levels {
+            (&l.name, l.elev.to_bits()).hash(&mut h);
+        }
+        let stamp = h.finish();
+        let id = egui::Id::new("sched_table");
+        let now = ctx.input(|i| i.time);
+        if let Some((_, _, tb)) = ctx.data(|d| d.get_temp::<(u64, f64, Arc<Table>)>(id)).filter(|c| c.0 == stamp && (0.0..0.5).contains(&(now - c.1))) {
+            return tb;
+        }
+        let tb = Arc::new(build(s, &self.proj, &self.joins, self.sched_level));
+        ctx.data_mut(|d| d.insert_temp(id, (stamp, now, tb.clone())));
+        tb
+    }
+
     pub fn schedule_window(&mut self, ctx: &egui::Context) {
         let Some(s) = self.schedule else { return };
-        self.ensure_joins();
-        let table = build(s, &self.proj, &self.joins, self.sched_level);
+        let table = self.schedule_table(ctx, s);
         let mut open = true;
         let mut pick: Option<Vec<u64>> = None;
+        let mut nwd: Option<String> = None;
         let mut export = false;
         let mut new_s = s;
         let mut level = self.sched_level;
@@ -715,7 +787,8 @@ impl App {
         egui::Window::new(format!("{}: {}", t("집계표", "Schedule"), s.title()))
             .id(egui::Id::new("schedule_window"))
             .open(&mut open)
-            .default_size([820.0, 460.0])
+            // the BOM has prices and amounts too
+            .default_size([if s == Sched::Bom { 960.0 } else { 820.0 }, 460.0])
             .default_pos([470.0, 200.0])
             .resizable(true)
             .show(ctx, |ui| {
@@ -770,6 +843,23 @@ impl App {
                 }
                 ui.add_space(2.0);
                 egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                    // long names, as models from other programs have, are cut short so that the
+                    // quantity, price and amount stay in sight; the whole name shows on hover
+                    let caps = if s == Sched::Bom {
+                        // measured again only when the window or the list changes size
+                        let key = (table.rows.len(), table.headers.len(), ui.available_width().round() as i32, is_english());
+                        let id = egui::Id::new("sched_caps");
+                        match ui.data(|d| d.get_temp::<(usize, usize, i32, bool, Vec<f32>)>(id)).filter(|c| (c.0, c.1, c.2, c.3) == key) {
+                            Some(c) => c.4,
+                            None => {
+                                let caps = fit_columns(ui, &table);
+                                ui.data_mut(|d| d.insert_temp(id, (key.0, key.1, key.2, key.3, caps.clone())));
+                                caps
+                            }
+                        }
+                    } else {
+                        vec![]
+                    };
                     egui::Grid::new("sched_grid").striped(true).min_col_width(56.0).spacing([14.0, 4.0]).show(ui, |ui| {
                         for h in &table.headers {
                             ui.label(RichText::new(*h).strong().color(Color32::from_rgb(0x1E, 0x3E, 0x70)));
@@ -781,6 +871,7 @@ impl App {
                                 if ci == 0 {
                                     if ui.selectable_label(selected, c).clicked() {
                                         pick = Some(r.ids.clone());
+                                        nwd = r.price.as_ref().map(|p| p.0.clone()).filter(|k| k.starts_with(crate::nwqty::PRICE));
                                     }
                                 } else if Some(ci) == table.price_col && r.price.is_some() {
                                     let key = &r.price.as_ref().unwrap().0;
@@ -807,6 +898,12 @@ impl App {
                                 } else if Some(ci) == table.price_col.map(|p| p + 1) {
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                         ui.label(RichText::new(c).color(Color32::from_rgb(0x10, 0x20, 0x40)));
+                                    });
+                                } else if let Some(w) = caps.get(ci).copied().filter(|w| w.is_finite() && c.len() as f32 * 12.0 > *w) {
+                                    // (a text of so few bytes fits anyway: no letter is wider)
+                                    ui.scope(|ui| {
+                                        ui.set_max_width(w);
+                                        ui.add(egui::Label::new(c.as_str()).truncate());
                                     });
                                 } else {
                                     ui.label(c);
@@ -859,7 +956,13 @@ impl App {
             self.dirty = true;
             self.status = t("단가를 모두 지웠습니다.", "All unit prices cleared.").into();
         }
-        if let Some(ids) = pick {
+        if pick.as_ref().map_or(false, |p| p.is_empty()) {
+            // counted in something linked: there is nothing to select in the project itself
+            match nwd {
+                Some(k) => self.nwd_from_bom(&k),
+                None => self.open_cad_qty(1),
+            }
+        } else if let Some(ids) = pick {
             self.sel = ids.iter().copied().collect();
             // switch plan to the level of the first element if needed
             if let Some(e) = ids.first().and_then(|i| self.proj.get(*i)) {

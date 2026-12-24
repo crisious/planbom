@@ -204,7 +204,112 @@ pub fn halftone(c: Color32) -> Color32 {
     mix(c, Color32::WHITE, 0.55)
 }
 
+/// A small triangle pointing down, for lists that open. Drawn, because the fonts lack the sign.
+pub fn down_mark(p: &egui::Painter, c: egui::Pos2, r: f32, col: Color32) {
+    use egui::vec2;
+    p.add(egui::Shape::convex_polygon(vec![c + vec2(-r, -r * 0.5), c + vec2(r, -r * 0.5), c + vec2(0.0, r * 0.65)], col, egui::Stroke::NONE));
+}
+
+/// The corner with an arrow that stands beside some panel titles of the ribbon.
+pub fn corner_mark(p: &egui::Painter, c: egui::Pos2, r: f32, col: Color32) {
+    use egui::vec2;
+    let s = egui::Stroke::new(1.0, col);
+    p.line_segment([c + vec2(-r, -r), c + vec2(r * 0.3, -r)], s);
+    p.line_segment([c + vec2(-r, -r), c + vec2(-r, r * 0.3)], s);
+    p.line_segment([c + vec2(-r * 0.2, -r * 0.2), c + vec2(r, r)], s);
+    p.line_segment([c + vec2(r, r), c + vec2(r, r * 0.1)], s);
+    p.line_segment([c + vec2(r, r), c + vec2(r * 0.1, r)], s);
+}
+
+/// The number of a step, in a filled circle.
+pub fn step_mark(ui: &mut egui::Ui, n: &str) {
+    let (r, _) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+    ui.painter().circle_filled(r.center(), 8.5, FILE_TAB);
+    ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, n, bold_font(11.5), Color32::WHITE);
+}
+
 pub fn scale(c: Color32, k: f32) -> Color32 {
     let f = |x: u8| ((x as f32) * k).round().clamp(0.0, 255.0) as u8;
     Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// Characters outside ASCII and Hangul in the string literals of a source file.
+    fn special(src: &str) -> Vec<char> {
+        let src = src.split("#[cfg(test)]\nmod tests").next().unwrap_or(src);
+        let mut out = vec![];
+        let c: Vec<char> = src.chars().collect();
+        let mut i = 0;
+        while i < c.len() {
+            if c[i] == '/' && c.get(i + 1) == Some(&'/') {
+                while i < c.len() && c[i] != '\n' {
+                    i += 1;
+                }
+            } else if c[i] == '\'' && (c.get(i + 2) == Some(&'\'') || c.get(i + 1) == Some(&'\\')) {
+                // a character
+                i += if c[i + 1] == '\\' { 3 } else { 2 };
+            } else if c[i] == '"' {
+                i += 1;
+                while i < c.len() && c[i] != '"' {
+                    if c[i] == '\\' {
+                        i += 1;
+                    } else if !c[i].is_ascii() && !('가'..='힣').contains(&c[i]) {
+                        out.push(c[i]);
+                    }
+                    i += 1;
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Every sign the program writes has to be in the fonts, or a box is shown instead:
+    /// Windows (Segoe UI, Malgun Gothic) and the web page (Nanum Gothic).
+    #[test]
+    fn every_sign_in_the_interface_can_be_drawn() {
+        // read from what people type or from drawings, never shown
+        let input = "φΦ⌀øØ✕′’″”，．－–—\u{FEFF}";
+        let mut used: BTreeMap<char, Vec<String>> = BTreeMap::new();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for e in std::fs::read_dir(&root).unwrap().filter_map(|e| e.ok()) {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.ends_with(".rs") || name.starts_with("demo") {
+                continue;
+            }
+            for ch in special(&std::fs::read_to_string(e.path()).unwrap().replace("\r\n", "\n")) {
+                let v = used.entry(ch).or_default();
+                if !input.contains(ch) && !v.contains(&name) {
+                    v.push(name.clone());
+                }
+            }
+        }
+        used.retain(|_, v| !v.is_empty());
+        assert!(used.len() > 10, "{used:?}");
+
+        let desktop = egui::Context::default();
+        let windows = setup_fonts(&desktop);
+        let web = egui::Context::default();
+        let mut f = egui::FontDefinitions::default();
+        f.font_data.insert("ko".into(), Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/NanumGothic-Regular.ttf"))));
+        f.families.entry(FontFamily::Proportional).or_default().insert(0, "ko".into());
+        web.set_fonts(f);
+        let mut missing = vec![];
+        for (name, ctx, on) in [("desktop", &desktop, windows), ("web", &web, true)] {
+            if !on {
+                continue;
+            }
+            let _ = ctx.run(egui::RawInput::default(), |_| {});
+            for (ch, files) in &used {
+                if !ctx.fonts(|f| f.has_glyph(&font(12.0), *ch)) {
+                    missing.push(format!("{ch} U+{:04X} ({name}: {})", *ch as u32, files.join(", ")));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "no picture for: {missing:#?}\nall: {:?}", used.keys().collect::<String>());
+    }
 }

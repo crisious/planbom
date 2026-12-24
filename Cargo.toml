@@ -13,6 +13,8 @@ eframe = "=0.31.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 png = "0.18"
+# unpacking Navisworks models (.nwd, .nwc)
+flate2 = "1"
 # decoding Korean (CP949) and other code-page text inside older DWG/DXF files
 encoding_rs = "0.8"
 

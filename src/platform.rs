@@ -19,6 +19,10 @@ pub enum Purpose {
     CadRelink(usize),
     /// part definitions (.json) to add to the part library
     Parts,
+    /// a Navisworks model to link
+    Nwd,
+    /// pick the file of linked model `i` again
+    NwdRelink(usize),
 }
 
 /// A file the person picked.
@@ -40,6 +44,12 @@ mod imp {
     use super::*;
 
     pub fn set_ctx(_ctx: &eframe::egui::Context) {}
+
+    /// Milliseconds on a clock that only moves forward, for measuring how long something takes.
+    pub fn millis() -> f64 {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1e3
+    }
 
     /// Ask for a file to open. On the desktop it is returned at once.
     pub fn pick(purpose: Purpose, title: &str, filter: Filter) -> Option<Result<Picked, String>> {
@@ -108,6 +118,29 @@ mod imp {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::write(f, s);
+    }
+
+    /// Work that may take a while, done beside the window so that it stays usable.
+    pub struct Job<T>(std::sync::mpsc::Receiver<T>);
+
+    impl<T: Send + 'static> Job<T> {
+        pub fn new(f: impl FnOnce() -> T + Send + 'static) -> Job<T> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            // when no thread can be had, `tx` is gone and `poll` says so
+            let _ = std::thread::Builder::new().stack_size(16 << 20).spawn(move || {
+                let _ = tx.send(f());
+            });
+            Job(rx)
+        }
+
+        /// None while it runs, `Some(None)` when it broke off.
+        pub fn poll(&mut self) -> Option<Option<T>> {
+            match self.0.try_recv() {
+                Ok(v) => Some(Some(v)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+            }
+        }
     }
 
     /// A web request running in the background.
@@ -181,6 +214,11 @@ mod imp {
     /// Remember the UI context so a file that arrives later can wake it up.
     pub fn set_ctx(ctx: &eframe::egui::Context) {
         CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
+    }
+
+    /// Milliseconds on the browser's clock, for measuring how long something takes.
+    pub fn millis() -> f64 {
+        js_sys::Date::now()
     }
 
     fn doc() -> Option<web_sys::Document> {
@@ -270,6 +308,28 @@ mod imp {
     pub fn save_settings(s: &str) {
         if let Some(st) = storage() {
             let _ = st.set_item(SETTINGS_KEY, s);
+        }
+    }
+
+    /// Work that may take a while. A page has one thread: the work waits for a few frames, so
+    /// that the message about it can be seen, and is then done at once.
+    pub struct Job<T> {
+        f: Option<Box<dyn FnOnce() -> T>>,
+        wait: u8,
+    }
+
+    impl<T: Send + 'static> Job<T> {
+        pub fn new(f: impl FnOnce() -> T + Send + 'static) -> Job<T> {
+            Job { f: Some(Box::new(f)), wait: 3 }
+        }
+
+        /// None while it waits, then the result.
+        pub fn poll(&mut self) -> Option<Option<T>> {
+            if self.wait > 0 {
+                self.wait -= 1;
+                return None;
+            }
+            Some(self.f.take().map(|f| f()))
         }
     }
 
