@@ -1,0 +1,43 @@
+# PlanBOM
+
+[한국어](README.md) · [English](README.en.md) · **中文** · [日本語](README.ja.md)
+
+**建筑与机电设备（MEP）平面/3D 绘图及工程量清单（BOM）算量工具**
+
+一款可并排对照平面图与 3D 视图绘制墙体、风管、管道及电气设备，并直接依据所绘模型生成物料清单（BOM）、辅材与造价汇总的设计辅助软件。同时支持无需安装、浏览器直接打开的单文件 HTML 网页版与基于 Direct3D 12 的 Windows 原生桌面版。
+
+[快速运行](#快速运行) · [设计与算量流程](#设计与算量流程) · [从源码构建](#从源码构建) · [项目结构与许可证](#项目结构与许可证)
+
+![PlanBOM 运行界面。顶部为功能区菜单，下方左侧为属性与项目浏览器面板，中间为 3D 等轴测设备视图，右侧为一层 HVAC 平面图。](docs/screenshot.png)
+
+## 快速运行
+
+- **浏览器单文件运行（无需安装）**：下载 [`web/PlanBOM.html`](web/PlanBOM.html)（Download raw file）后双击即可在浏览器中立即打开，无需联网或启动本地服务器。
+- **Windows 桌面端运行**：按下方[从源码构建](#从源码构建)步骤编译基于 `wgpu`（Direct3D 12，兼容驱动下可回退至 OpenGL）的原生可执行文件。
+
+## 设计与算量流程
+
+1. **导入底图并绘制建筑与机电构件。** 支持导入包含旧版 CP949 韩文编码在内的 DWG/DXF 图纸作为底图，通过功能区或快捷键（`WA` 墙体、`DT` 风管、`PI` 管道、`AT` 风口末端、`ME` 设备、`DI` 尺寸标注）布置墙、门、窗、柱及风管、管道、电缆桥架与照明灯具。
+2. **并排对照平面视图与 3D 视图校核尺寸和构件。** 在项目浏览器和属性面板中切换各楼层视图比例与详图等级，还可根据尺寸直接建模 3D 零件并导出为 `STL` / `OBJ` / `glTF` 格式。
+3. **自动生成工程量清单（BOM）与费用汇总并导出 CSV。** 默认情况下无需连接任何外部 AI，仅依据已绘模型即可算出包含吊架、保温层、风阀、阀门等辅材与单价的 BOM 草案，以及风管、管道和管件统计表。
+
+### 可选 AI BOM 草案辅助
+
+在环境设置中开启 AI 草案功能并填入 Anthropic Claude API 密钥完成连通校验后，可仅基于品目、规格与数量摘要获取补充完善的 BOM 草案。程序不会上传原始完整图纸，且仅在用户主动选择保存时才将 API 密钥保存在本地电脑上。
+
+## 从源码构建
+
+在已安装 [Rust](https://rustup.rs) 工具链（Edition 2021）的环境中，于仓库根目录执行编译：
+
+```powershell
+cargo build --release
+.\target\release\bom_like_plan.exe
+```
+
+重新打包基于 WebAssembly 的单文件网页版（`web/PlanBOM.html`）的步骤详见 [`web/README.md`](web/README.md)。
+
+## 项目结构与许可证
+
+- [`src/`](src/)：`eframe` / `egui` 功能区界面、2D 平面与 3D 等轴测渲染器、DWG/DXF 解析器、基于规则及 Claude 联动的 BOM 算量引擎
+- [`web/`](web/)：内嵌 WebAssembly 包的离线单文件网页版（[`web/PlanBOM.html`](web/PlanBOM.html)）及网页打包脚本
+- [`assets/fonts/`](assets/fonts/)：用于韩/英界面切换（`한/EN`）与图纸标注的 NanumGothic 字体 — 依据 SIL Open Font License 1.1（[`assets/fonts/OFL.txt`](assets/fonts/OFL.txt)）随项目一同分发。
