@@ -1112,6 +1112,7 @@ impl App {
         self.paint_clashes_plan(&painter, rect);
         self.paint_airflow_plan(&painter, rect);
         self.paint_array_preview(&painter, rect);
+        self.paint_copilot_ghost_plan(&painter, rect);
         self.nav_bar(ui, rect);
         self.text_popup(ui, rect);
 

@@ -6,9 +6,11 @@
 mod aibom;
 mod aiauto;
 mod aicli;
+mod aicopilot;
 mod airflow;
 mod app;
 mod array;
+mod autoroute;
 mod cad;
 mod cadqty;
 mod clash;
@@ -22,6 +24,8 @@ mod dxfout;
 mod examples;
 mod i18n;
 mod icons;
+#[cfg(not(target_arch = "wasm32"))]
+mod mcp;
 mod model;
 mod nwd;
 mod nwbuild;
@@ -32,6 +36,7 @@ mod nwqty;
 mod nwsample;
 mod nwui;
 mod nwview;
+mod planscript;
 mod raster;
 mod options;
 mod panels;
@@ -87,9 +92,12 @@ fn main() -> eframe::Result<()> {
     let mut shot: Option<std::path::PathBuf> = None;
     let mut open_file: Option<std::path::PathBuf> = None;
     let mut demo: Option<String> = None;
+    let mut mcp_mode = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
-        if a == "--demo" {
+        if a == "--mcp" {
+            mcp_mode = true;
+        } else if a == "--demo" {
             // scripted walkthrough, only used together with --screenshot
             demo = Some("draw".into());
         } else if let Some(name) = a.strip_prefix("--demo=") {
@@ -103,6 +111,22 @@ fn main() -> eframe::Result<()> {
         } else if !a.starts_with("--") {
             open_file = Some(a.into());
         }
+    }
+
+    if mcp_mode {
+        let proj = if let Some(path) = open_file {
+            std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<model::Project>(&s).ok())
+                .unwrap_or_else(model::Project::blank)
+        } else {
+            sample::sample_project()
+        };
+        let mut srv = mcp::McpServer::new(proj);
+        if let Err(e) = srv.run_stdio() {
+            eprintln!("MCP server error: {e}");
+        }
+        return Ok(());
     }
 
     let mut viewport = egui::ViewportBuilder::default()

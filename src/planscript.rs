@@ -1,0 +1,923 @@
+//! PlanScript deterministic CAD command DSL, dry-run preview engine,
+//! atomic single-Undo transaction runner, and bottom command-line console UI.
+//! Pure Rust: works identically on desktop and `wasm32`.
+
+use crate::app::App;
+use crate::i18n::t;
+use crate::model::*;
+use eframe::egui::{self, Color32, RichText, Stroke};
+use std::collections::{BTreeMap, BTreeSet};
+
+// ---------------------------------------------------------------------------
+// Echo log & Command Bar UI state
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EchoSource {
+    User,
+    Gui,
+    Ai,
+    System,
+}
+
+impl EchoSource {
+    pub fn prefix(self) -> &'static str {
+        match self {
+            EchoSource::User => ">",
+            EchoSource::Gui => "[GUI]",
+            EchoSource::Ai => "[AI]",
+            EchoSource::System => "[SYS]",
+        }
+    }
+    pub fn color(self) -> Color32 {
+        match self {
+            EchoSource::User => Color32::from_rgb(0xE8, 0xEC, 0xF2),
+            EchoSource::Gui => Color32::from_rgb(0x7A, 0xC7, 0xFF),
+            EchoSource::Ai => Color32::from_rgb(0x7D, 0xE6, 0xA8),
+            EchoSource::System => Color32::from_rgb(0xC8, 0xCE, 0xD8),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EchoEntry {
+    pub source: EchoSource,
+    pub text: String,
+    pub is_err: bool,
+}
+
+pub struct CmdBarUi {
+    pub open: bool,
+    pub input: String,
+    pub history: Vec<String>,
+    pub hist_idx: Option<usize>,
+    pub log: Vec<EchoEntry>,
+    pub focus_next: bool,
+}
+
+impl Default for CmdBarUi {
+    fn default() -> Self {
+        Self {
+            open: true,
+            input: String::new(),
+            history: Vec::new(),
+            hist_idx: None,
+            log: vec![EchoEntry {
+                source: EchoSource::System,
+                text: "PlanScript ready. Type HELP for commands.".into(),
+                is_err: false,
+            }],
+            focus_next: false,
+        }
+    }
+}
+
+impl CmdBarUi {
+    pub fn push_echo(&mut self, source: EchoSource, text: impl Into<String>, is_err: bool) {
+        self.log.push(EchoEntry {
+            source,
+            text: text.into(),
+            is_err,
+        });
+        if self.log.len() > 200 {
+            let drain = self.log.len() - 200;
+            self.log.drain(0..drain);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Diff & Execution results
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StepDelta {
+    pub added: Vec<u64>,
+    pub modified: Vec<u64>,
+    pub deleted: Vec<u64>,
+}
+
+impl StepDelta {
+    pub fn summary(&self) -> String {
+        format!("+{} / ~{} / -{}", self.added.len(), self.modified.len(), self.deleted.len())
+    }
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.modified.is_empty() && self.deleted.is_empty()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LineOutcome {
+    pub line_no: usize,
+    pub raw: String,
+    pub ok: bool,
+    pub message: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ScriptPreview {
+    pub proj: Project,
+    pub delta: StepDelta,
+    pub outcomes: Vec<LineOutcome>,
+    pub ok_count: usize,
+    pub err_count: usize,
+    pub active_level: usize,
+    pub req_undo: usize,
+    pub req_redo: usize,
+    pub req_help: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ScriptResult {
+    pub delta: StepDelta,
+    pub outcomes: Vec<LineOutcome>,
+    pub ok_count: usize,
+    pub err_count: usize,
+}
+
+pub fn help_text() -> &'static str {
+    "LEVEL \"2F\" elev=3600 [h=4000] | WALL p1=(0,0) p2=(12000,0) [h=3600] [t=200] [wt=ext|int|part|parapet] | \
+DOOR host=1 d=1500 [w=900] [h=2100] | WINDOW host=1 d=3000 [w=1800] [h=1500] [sill=900] | \
+COLUMN p=(0,0) [w=500] [d=500] [h=4000] | ROOM a=(0,0) b=(6000,4000) [name=\"Office\"] | \
+DUCT from=(0,0,2800) to=(6000,0,2800) [w=600] [h=400] [sys=sa|ra|ea] | \
+PIPE from=(0,0,2600) to=(6000,0,2600) [dn=50] [sys=hws|hwr|cw|hw|san|fire] | \
+TRAY from=(0,0,3400) to=(6000,0,3400) [w=300] [h=100] | \
+EQUIP type=ahu|fcu|fan|pump|chiller pos=(2000,1500) [tag=\"AHU-01\"] | \
+TERMINAL pos=(6000,3000,2700) [size=600] [flow=600] [sys=sa|ra|ea] | \
+SPRINKLER pos=(3000,3000,2700) | LIGHT pos=(3000,2000,2700) | PANEL pos=(500,500) [name=\"EP-1\"] | \
+DIM a=(0,0) b=(6000,0) [off=800] | TEXT p=(0,0) s=\"Note\" | \
+MOVE id=1 dx=500 dy=0 | RESIZE id=1 w=700 h=400 | SET id=1 mark=\"D-01\" note=\"...\" | \
+ARRAY id=1 count=4 dx=2500 dy=0 | DELETE id=1 | CLEAR [level|all] | UNDO | REDO | HELP"
+}
+
+// ---------------------------------------------------------------------------
+// Tokenizer & key=value parser
+// ---------------------------------------------------------------------------
+
+fn split_tokens(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote = false;
+    let mut paren = 0i32;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                in_quote = !in_quote;
+                cur.push(c);
+            }
+            '(' if !in_quote => {
+                paren += 1;
+                cur.push(c);
+            }
+            ')' if !in_quote => {
+                paren = (paren - 1).max(0);
+                cur.push(c);
+            }
+            ' ' | '\t' | '\r' if !in_quote && paren == 0 => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn unquote(s: &str) -> &str {
+    s.trim().trim_matches('"')
+}
+
+fn parse_args(tokens: &[String]) -> (Vec<String>, BTreeMap<String, String>) {
+    let mut pos = Vec::new();
+    let mut kv = BTreeMap::new();
+    for tok in tokens {
+        if let Some(eq) = tok.find('=') {
+            // Only treat as key=val if key is plain ASCII ident
+            let k = tok[..eq].trim().to_ascii_lowercase();
+            let v = unquote(&tok[eq + 1..]).to_string();
+            if !k.is_empty() && k.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+                kv.insert(k, v);
+                continue;
+            }
+        }
+        pos.push(unquote(tok).to_string());
+    }
+    (pos, kv)
+}
+
+fn parse_f32(s: &str) -> Option<f32> {
+    let v = s.trim().parse::<f32>().ok()?;
+    if v.is_finite() { Some(v) } else { None }
+}
+
+fn parse_u64(s: &str) -> Option<u64> {
+    s.trim().parse::<u64>().ok()
+}
+
+fn parse_pt(s: &str) -> Option<(P2, Option<f32>)> {
+    let inner = s.trim().trim_start_matches('(').trim_end_matches(')');
+    let parts: Vec<&str> = inner.split(',').collect();
+    if parts.len() < 2 || parts.len() > 3 {
+        return None;
+    }
+    let x = parse_f32(parts[0])?;
+    let y = parse_f32(parts[1])?;
+    let z = if parts.len() == 3 { Some(parse_f32(parts[2])?) } else { None };
+    Some((p2(x, y), z))
+}
+
+fn parse_duct_sys(s: &str) -> DuctSys {
+    match s.to_ascii_lowercase().as_str() {
+        "return" | "ra" | "ret" => DuctSys::Return,
+        "exhaust" | "ea" | "exh" => DuctSys::Exhaust,
+        _ => DuctSys::Supply,
+    }
+}
+
+fn parse_pipe_sys(s: &str) -> PipeSys {
+    match s.to_ascii_lowercase().as_str() {
+        "hwr" | "hwreturn" | "return" => PipeSys::HwReturn,
+        "cw" | "cold" | "coldwater" => PipeSys::ColdWater,
+        "hw" | "hot" | "hotwater" => PipeSys::HotWater,
+        "san" | "sanitary" | "drain" => PipeSys::Sanitary,
+        "fire" | "fp" => PipeSys::Fire,
+        _ => PipeSys::HwSupply,
+    }
+}
+
+fn parse_wall_type(s: &str) -> WallType {
+    match s.to_ascii_lowercase().as_str() {
+        "ext" | "ext300" | "exterior" => WallType::Ext300,
+        "part" | "part100" | "partition" => WallType::Part100,
+        "parapet" => WallType::Parapet,
+        _ => WallType::Int200,
+    }
+}
+
+fn parse_equip_type(s: &str) -> EquipType {
+    match s.to_ascii_lowercase().as_str() {
+        "ahu" => EquipType::Ahu,
+        "fan" | "ef" => EquipType::Fan,
+        "pump" | "p" => EquipType::Pump,
+        "chiller" | "ch" => EquipType::Chiller,
+        _ => EquipType::Fcu,
+    }
+}
+
+fn elem_fingerprint(e: &Element) -> String {
+    serde_json::to_string(e).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// Dry-run simulation (pure, never mutates caller's Project)
+// ---------------------------------------------------------------------------
+
+pub fn preview_script(orig: &Project, cur_level: usize, script: &str) -> ScriptPreview {
+    let mut proj = orig.clone();
+    if proj.levels.is_empty() {
+        proj.levels.push(Level {
+            name: "Level 1".into(),
+            elev: 0.0,
+            height: 4000.0,
+        });
+    }
+    let mut active_level = cur_level.min(proj.levels.len() - 1);
+    let mut outcomes = Vec::new();
+    let mut ok_count = 0usize;
+    let mut err_count = 0usize;
+    let mut req_undo = 0usize;
+    let mut req_redo = 0usize;
+    let mut req_help = false;
+
+    for (idx, raw_line) in script.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+            continue;
+        }
+        let tokens = split_tokens(trimmed);
+        if tokens.is_empty() {
+            continue;
+        }
+        let cmd = tokens[0].to_ascii_uppercase();
+        let (pos, kv) = parse_args(&tokens[1..]);
+
+        match cmd.as_str() {
+            "UNDO" => {
+                req_undo += 1;
+                ok_count += 1;
+                outcomes.push(LineOutcome {
+                    line_no,
+                    raw: trimmed.into(),
+                    ok: true,
+                    message: "UNDO".into(),
+                });
+                continue;
+            }
+            "REDO" => {
+                req_redo += 1;
+                ok_count += 1;
+                outcomes.push(LineOutcome {
+                    line_no,
+                    raw: trimmed.into(),
+                    ok: true,
+                    message: "REDO".into(),
+                });
+                continue;
+            }
+            "HELP" => {
+                req_help = true;
+                ok_count += 1;
+                outcomes.push(LineOutcome {
+                    line_no,
+                    raw: trimmed.into(),
+                    ok: true,
+                    message: help_text().into(),
+                });
+                continue;
+            }
+            _ => {}
+        }
+
+        match exec_one(&mut proj, &mut active_level, &cmd, &pos, &kv) {
+            Ok(msg) => {
+                ok_count += 1;
+                outcomes.push(LineOutcome {
+                    line_no,
+                    raw: trimmed.into(),
+                    ok: true,
+                    message: msg,
+                });
+            }
+            Err(err) => {
+                err_count += 1;
+                outcomes.push(LineOutcome {
+                    line_no,
+                    raw: trimmed.into(),
+                    ok: false,
+                    message: err,
+                });
+            }
+        }
+    }
+
+    let delta = compute_delta(orig, &proj);
+    ScriptPreview {
+        proj,
+        delta,
+        outcomes,
+        ok_count,
+        err_count,
+        active_level,
+        req_undo,
+        req_redo,
+        req_help,
+    }
+}
+
+fn compute_delta(before: &Project, after: &Project) -> StepDelta {
+    let mut b_map: BTreeMap<u64, String> = BTreeMap::new();
+    for e in &before.elements {
+        b_map.insert(e.id, elem_fingerprint(e));
+    }
+    let mut a_ids = BTreeSet::new();
+    let mut delta = StepDelta::default();
+    for e in &after.elements {
+        a_ids.insert(e.id);
+        match b_map.get(&e.id) {
+            None => delta.added.push(e.id),
+            Some(old_fp) => {
+                if old_fp != &elem_fingerprint(e) {
+                    delta.modified.push(e.id);
+                }
+            }
+        }
+    }
+    for id in b_map.keys() {
+        if !a_ids.contains(id) {
+            delta.deleted.push(*id);
+        }
+    }
+    delta
+}
+
+fn add_elem(proj: &mut Project, level: usize, kind: Kind, kv: &BTreeMap<String, String>) -> u64 {
+    let id = proj.new_id();
+    let mark = kv.get("mark").or_else(|| kv.get("tag")).cloned().unwrap_or_default();
+    let note = kv.get("note").cloned().unwrap_or_default();
+    proj.elements.push(Element { id, level, kind, mark, note });
+    id
+}
+
+fn exec_one(
+    proj: &mut Project,
+    level: &mut usize,
+    cmd: &str,
+    pos: &[String],
+    kv: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    match cmd {
+        "LEVEL" => {
+            let name = kv.get("name").or_else(|| pos.first()).ok_or("LEVEL requires a name")?;
+            if let Some(i) = proj.levels.iter().position(|l| l.name.eq_ignore_ascii_case(name)) {
+                *level = i;
+                if let Some(e) = kv.get("elev").and_then(|s| parse_f32(s)) {
+                    proj.levels[i].elev = e;
+                }
+                if let Some(h) = kv.get("h").or_else(|| kv.get("height")).and_then(|s| parse_f32(s)) {
+                    proj.levels[i].height = h.max(1000.0);
+                }
+                Ok(format!("level -> {name} (#{i})"))
+            } else {
+                let elev = kv.get("elev").and_then(|s| parse_f32(s)).unwrap_or_else(|| {
+                    proj.levels.last().map(|l| l.elev + l.height).unwrap_or(0.0)
+                });
+                let height = kv.get("h").or_else(|| kv.get("height")).and_then(|s| parse_f32(s)).unwrap_or(4000.0).max(1000.0);
+                proj.levels.push(Level { name: name.clone(), elev, height });
+                *level = proj.levels.len() - 1;
+                Ok(format!("created level {name} (#{level}) elev={elev}"))
+            }
+        }
+        "WALL" => {
+            let (a, _) = kv.get("p1").or_else(|| kv.get("from")).or_else(|| kv.get("a")).and_then(|s| parse_pt(s)).ok_or("WALL requires p1=(x,y)")?;
+            let (b, _) = kv.get("p2").or_else(|| kv.get("to")).or_else(|| kv.get("b")).and_then(|s| parse_pt(s)).ok_or("WALL requires p2=(x,y)")?;
+            let wt = kv.get("wt").map(|s| parse_wall_type(s)).unwrap_or(WallType::Int200);
+            let t = kv.get("t").and_then(|s| parse_f32(s)).unwrap_or_else(|| wt.thickness()).max(50.0);
+            let h = kv.get("h").and_then(|s| parse_f32(s)).unwrap_or(4000.0).max(100.0);
+            let id = add_elem(proj, *level, Kind::Wall { a, b, t, h, wt }, kv);
+            Ok(format!("WALL #{id}"))
+        }
+        "DOOR" => {
+            let host = kv.get("host").and_then(|s| parse_u64(s)).ok_or("DOOR requires host=<id>")?;
+            let d = kv.get("d").and_then(|s| parse_f32(s)).unwrap_or(1000.0);
+            let w = kv.get("w").and_then(|s| parse_f32(s)).unwrap_or(900.0).max(300.0);
+            let h = kv.get("h").and_then(|s| parse_f32(s)).unwrap_or(2100.0).max(500.0);
+            let flip = kv.get("flip").is_some_and(|s| s.eq_ignore_ascii_case("true") || s == "1");
+            let id = add_elem(proj, *level, Kind::Door { host, d, w, h, flip }, kv);
+            Ok(format!("DOOR #{id}"))
+        }
+        "WINDOW" | "WIN" => {
+            let host = kv.get("host").and_then(|s| parse_u64(s)).ok_or("WINDOW requires host=<id>")?;
+            let d = kv.get("d").and_then(|s| parse_f32(s)).unwrap_or(1000.0);
+            let w = kv.get("w").and_then(|s| parse_f32(s)).unwrap_or(1800.0).max(300.0);
+            let h = kv.get("h").and_then(|s| parse_f32(s)).unwrap_or(1500.0).max(300.0);
+            let sill = kv.get("sill").and_then(|s| parse_f32(s)).unwrap_or(900.0).max(0.0);
+            let id = add_elem(proj, *level, Kind::Window { host, d, w, h, sill }, kv);
+            Ok(format!("WINDOW #{id}"))
+        }
+        "COLUMN" | "COL" => {
+            let (p, _) = kv.get("p").or_else(|| kv.get("pos")).and_then(|s| parse_pt(s)).ok_or("COLUMN requires p=(x,y)")?;
+            let w = kv.get("w").and_then(|s| parse_f32(s)).unwrap_or(500.0).max(100.0);
+            let d = kv.get("d").and_then(|s| parse_f32(s)).unwrap_or(w).max(100.0);
+            let h = kv.get("h").and_then(|s| parse_f32(s)).unwrap_or(4000.0).max(500.0);
+            let id = add_elem(proj, *level, Kind::Column { p, w, d, h }, kv);
+            Ok(format!("COLUMN #{id}"))
+        }
+        "ROOM" => {
+            let (a, _) = kv.get("a").or_else(|| kv.get("p1")).and_then(|s| parse_pt(s)).ok_or("ROOM requires a=(x,y)")?;
+            let (b, _) = kv.get("b").or_else(|| kv.get("p2")).and_then(|s| parse_pt(s)).ok_or("ROOM requires b=(x,y)")?;
+            let name = kv.get("name").cloned().unwrap_or_else(|| "Room".into());
+            let num = kv.get("num").cloned().unwrap_or_default();
+            let id = add_elem(proj, *level, Kind::Room { a, b, name, num }, kv);
+            Ok(format!("ROOM #{id}"))
+        }
+        "GRID" => {
+            let (a, _) = kv.get("a").or_else(|| kv.get("p1")).and_then(|s| parse_pt(s)).ok_or("GRID requires a=(x,y)")?;
+            let (b, _) = kv.get("b").or_else(|| kv.get("p2")).and_then(|s| parse_pt(s)).ok_or("GRID requires b=(x,y)")?;
+            let label = kv.get("label").cloned().unwrap_or_else(|| "1".into());
+            let id = add_elem(proj, *level, Kind::Grid { a, b, label }, kv);
+            Ok(format!("GRID #{id}"))
+        }
+        "DUCT" => {
+            let (a, za) = kv.get("from").or_else(|| kv.get("a")).or_else(|| kv.get("p1")).and_then(|s| parse_pt(s)).ok_or("DUCT requires from=(x,y[,z])")?;
+            let (b, zb) = kv.get("to").or_else(|| kv.get("b")).or_else(|| kv.get("p2")).and_then(|s| parse_pt(s)).ok_or("DUCT requires to=(x,y[,z])")?;
+            let w = kv.get("w").and_then(|s| parse_f32(s)).unwrap_or(400.0).max(50.0);
+            let h = kv.get("h").and_then(|s| parse_f32(s)).unwrap_or(300.0).max(50.0);
+            let z = kv.get("z").and_then(|s| parse_f32(s)).or(za).or(zb).unwrap_or(2950.0);
+            let sys = kv.get("sys").map(|s| parse_duct_sys(s)).unwrap_or(DuctSys::Supply);
+            let id = add_elem(proj, *level, Kind::Duct { a, b, w, h, z, sys }, kv);
+            Ok(format!("DUCT #{id}"))
+        }
+        "PIPE" => {
+            let (a, za) = kv.get("from").or_else(|| kv.get("a")).or_else(|| kv.get("p1")).and_then(|s| parse_pt(s)).ok_or("PIPE requires from=(x,y[,z])")?;
+            let (b, zb) = kv.get("to").or_else(|| kv.get("b")).or_else(|| kv.get("p2")).and_then(|s| parse_pt(s)).ok_or("PIPE requires to=(x,y[,z])")?;
+            let dia = kv.get("dn").or_else(|| kv.get("dia")).and_then(|s| parse_f32(s)).unwrap_or(50.0).max(10.0);
+            let z = kv.get("z").and_then(|s| parse_f32(s)).or(za).or(zb).unwrap_or(3200.0);
+            let sys = kv.get("sys").map(|s| parse_pipe_sys(s)).unwrap_or(PipeSys::HwSupply);
+            let id = add_elem(proj, *level, Kind::Pipe { a, b, dia, z, sys }, kv);
+            Ok(format!("PIPE #{id}"))
+        }
+        "TRAY" => {
+            let (a, za) = kv.get("from").or_else(|| kv.get("a")).or_else(|| kv.get("p1")).and_then(|s| parse_pt(s)).ok_or("TRAY requires from=(x,y[,z])")?;
+            let (b, zb) = kv.get("to").or_else(|| kv.get("b")).or_else(|| kv.get("p2")).and_then(|s| parse_pt(s)).ok_or("TRAY requires to=(x,y[,z])")?;
+            let w = kv.get("w").and_then(|s| parse_f32(s)).unwrap_or(300.0).max(50.0);
+            let h = kv.get("h").and_then(|s| parse_f32(s)).unwrap_or(100.0).max(20.0);
+            let z = kv.get("z").and_then(|s| parse_f32(s)).or(za).or(zb).unwrap_or(3600.0);
+            let id = add_elem(proj, *level, Kind::Tray { a, b, w, h, z }, kv);
+            Ok(format!("TRAY #{id}"))
+        }
+        "EQUIP" => {
+            let (p, _) = kv.get("pos").or_else(|| kv.get("p")).and_then(|s| parse_pt(s)).ok_or("EQUIP requires pos=(x,y)")?;
+            let et = kv.get("type").map(|s| parse_equip_type(s)).unwrap_or(EquipType::Fcu);
+            let (dw, dd, dh) = et.size();
+            let w = kv.get("w").and_then(|s| parse_f32(s)).unwrap_or(dw).max(100.0);
+            let d = kv.get("d").and_then(|s| parse_f32(s)).unwrap_or(dd).max(100.0);
+            let h = kv.get("h").and_then(|s| parse_f32(s)).unwrap_or(dh).max(100.0);
+            let rot = kv.get("rot").and_then(|s| parse_f32(s)).unwrap_or(0.0).to_radians();
+            let name = kv.get("tag").or_else(|| kv.get("name")).cloned().unwrap_or_else(|| et.prefix().into());
+            let id = add_elem(proj, *level, Kind::Equip { p, w, d, h, rot, et, name }, kv);
+            Ok(format!("EQUIP #{id}"))
+        }
+        "TERMINAL" | "AT" => {
+            let (p, zp) = kv.get("pos").or_else(|| kv.get("p")).and_then(|s| parse_pt(s)).ok_or("TERMINAL requires pos=(x,y[,z])")?;
+            let size = kv.get("size").and_then(|s| parse_f32(s)).unwrap_or(600.0).max(100.0);
+            let flow = kv.get("flow").or_else(|| kv.get("flow_cmh")).and_then(|s| parse_f32(s)).unwrap_or(450.0).max(0.0);
+            let z = kv.get("z").and_then(|s| parse_f32(s)).or(zp).unwrap_or(2700.0);
+            let sys = kv.get("sys").map(|s| parse_duct_sys(s)).unwrap_or(DuctSys::Supply);
+            let id = add_elem(proj, *level, Kind::Terminal { p, size, flow, z, sys }, kv);
+            Ok(format!("TERMINAL #{id}"))
+        }
+        "SPRINKLER" | "SP" => {
+            let (p, zp) = kv.get("pos").or_else(|| kv.get("p")).and_then(|s| parse_pt(s)).ok_or("SPRINKLER requires pos=(x,y[,z])")?;
+            let z = kv.get("z").and_then(|s| parse_f32(s)).or(zp).unwrap_or(2700.0);
+            let id = add_elem(proj, *level, Kind::Sprinkler { p, z }, kv);
+            Ok(format!("SPRINKLER #{id}"))
+        }
+        "LIGHT" => {
+            let (p, zp) = kv.get("pos").or_else(|| kv.get("p")).and_then(|s| parse_pt(s)).ok_or("LIGHT requires pos=(x,y[,z])")?;
+            let w = kv.get("w").and_then(|s| parse_f32(s)).unwrap_or(1200.0).max(100.0);
+            let d = kv.get("d").and_then(|s| parse_f32(s)).unwrap_or(300.0).max(50.0);
+            let z = kv.get("z").and_then(|s| parse_f32(s)).or(zp).unwrap_or(2700.0);
+            let rot = kv.get("rot").and_then(|s| parse_f32(s)).unwrap_or(0.0).to_radians();
+            let id = add_elem(proj, *level, Kind::Light { p, w, d, z, rot }, kv);
+            Ok(format!("LIGHT #{id}"))
+        }
+        "PANEL" => {
+            let (p, _) = kv.get("pos").or_else(|| kv.get("p")).and_then(|s| parse_pt(s)).ok_or("PANEL requires pos=(x,y)")?;
+            let w = kv.get("w").and_then(|s| parse_f32(s)).unwrap_or(800.0).max(100.0);
+            let d = kv.get("d").and_then(|s| parse_f32(s)).unwrap_or(300.0).max(100.0);
+            let h = kv.get("h").and_then(|s| parse_f32(s)).unwrap_or(1800.0).max(200.0);
+            let rot = kv.get("rot").and_then(|s| parse_f32(s)).unwrap_or(0.0).to_radians();
+            let name = kv.get("name").or_else(|| kv.get("tag")).cloned().unwrap_or_else(|| "EP-1".into());
+            let id = add_elem(proj, *level, Kind::Panel { p, w, d, h, rot, name }, kv);
+            Ok(format!("PANEL #{id}"))
+        }
+        "DIM" => {
+            let (a, _) = kv.get("a").or_else(|| kv.get("p1")).and_then(|s| parse_pt(s)).ok_or("DIM requires a=(x,y)")?;
+            let (b, _) = kv.get("b").or_else(|| kv.get("p2")).and_then(|s| parse_pt(s)).ok_or("DIM requires b=(x,y)")?;
+            let off = kv.get("off").and_then(|s| parse_f32(s)).unwrap_or(800.0);
+            let id = add_elem(proj, *level, Kind::Dim { a, b, off }, kv);
+            Ok(format!("DIM #{id}"))
+        }
+        "TEXT" => {
+            let (p, _) = kv.get("p").or_else(|| kv.get("pos")).and_then(|s| parse_pt(s)).ok_or("TEXT requires p=(x,y)")?;
+            let s = kv.get("s").or_else(|| kv.get("text")).cloned().unwrap_or_default();
+            let size = kv.get("size").and_then(|v| parse_f32(v)).unwrap_or(3.0).max(1.0);
+            let id = add_elem(proj, *level, Kind::Text { p, s, size }, kv);
+            Ok(format!("TEXT #{id}"))
+        }
+        "MOVE" => {
+            let id = kv.get("id").and_then(|s| parse_u64(s)).ok_or("MOVE requires id=<id>")?;
+            let dx = kv.get("dx").and_then(|s| parse_f32(s)).unwrap_or(0.0);
+            let dy = kv.get("dy").and_then(|s| parse_f32(s)).unwrap_or(0.0);
+            let el = proj.elements.iter_mut().find(|e| e.id == id).ok_or_else(|| format!("element #{id} not found"))?;
+            el.translate(p2(dx, dy));
+            Ok(format!("MOVE #{id} ({dx}, {dy})"))
+        }
+        "RESIZE" | "SET" => {
+            let id = kv.get("id").and_then(|s| parse_u64(s)).ok_or("RESIZE/SET requires id=<id>")?;
+            let el = proj.elements.iter_mut().find(|e| e.id == id).ok_or_else(|| format!("element #{id} not found"))?;
+            if let Some(m) = kv.get("mark").or_else(|| kv.get("tag")) {
+                el.mark = m.clone();
+            }
+            if let Some(n) = kv.get("note") {
+                el.note = n.clone();
+            }
+            let w = kv.get("w").and_then(|s| parse_f32(s));
+            let h = kv.get("h").and_then(|s| parse_f32(s));
+            let d = kv.get("d").and_then(|s| parse_f32(s));
+            let t = kv.get("t").and_then(|s| parse_f32(s));
+            let z = kv.get("z").and_then(|s| parse_f32(s));
+            let dn = kv.get("dn").or_else(|| kv.get("dia")).and_then(|s| parse_f32(s));
+            let size = kv.get("size").and_then(|s| parse_f32(s));
+            let flow = kv.get("flow").or_else(|| kv.get("flow_cmh")).and_then(|s| parse_f32(s));
+            match &mut el.kind {
+                Kind::Wall { t: wt, h: wh, .. } => {
+                    if let Some(v) = t { *wt = v.max(50.0); }
+                    if let Some(v) = h { *wh = v.max(100.0); }
+                }
+                Kind::Duct { w: dw, h: dh, z: dz, .. } => {
+                    if let Some(v) = w { *dw = v.max(50.0); }
+                    if let Some(v) = h { *dh = v.max(50.0); }
+                    if let Some(v) = z { *dz = v; }
+                }
+                Kind::Pipe { dia, z: pz, .. } => {
+                    if let Some(v) = dn { *dia = v.max(10.0); }
+                    if let Some(v) = z { *pz = v; }
+                }
+                Kind::Tray { w: tw, h: th, z: tz, .. } => {
+                    if let Some(v) = w { *tw = v.max(50.0); }
+                    if let Some(v) = h { *th = v.max(20.0); }
+                    if let Some(v) = z { *tz = v; }
+                }
+                Kind::Column { w: cw, d: cd, h: ch, .. } => {
+                    if let Some(v) = w { *cw = v.max(100.0); }
+                    if let Some(v) = d { *cd = v.max(100.0); }
+                    if let Some(v) = h { *ch = v.max(500.0); }
+                }
+                Kind::Equip { w: ew, d: ed, h: eh, .. } => {
+                    if let Some(v) = w { *ew = v.max(100.0); }
+                    if let Some(v) = d { *ed = v.max(100.0); }
+                    if let Some(v) = h { *eh = v.max(100.0); }
+                }
+                Kind::Terminal { size: ts, flow: tf, z: tz, .. } => {
+                    if let Some(v) = size { *ts = v.max(100.0); }
+                    if let Some(v) = flow { *tf = v.max(0.0); }
+                    if let Some(v) = z { *tz = v; }
+                }
+                _ => {}
+            }
+            Ok(format!("{cmd} #{id}"))
+        }
+        "ARRAY" => {
+            let id = kv.get("id").and_then(|s| parse_u64(s)).ok_or("ARRAY requires id=<id>")?;
+            let count = kv.get("count").and_then(|s| parse_u64(s)).unwrap_or(2).clamp(1, 100) as usize;
+            let dx = kv.get("dx").and_then(|s| parse_f32(s)).unwrap_or(1000.0);
+            let dy = kv.get("dy").and_then(|s| parse_f32(s)).unwrap_or(0.0);
+            let src = proj.elements.iter().find(|e| e.id == id).cloned().ok_or_else(|| format!("element #{id} not found"))?;
+            for i in 1..count {
+                let mut copy = src.clone();
+                copy.id = proj.new_id();
+                copy.translate(p2(dx * i as f32, dy * i as f32));
+                proj.elements.push(copy);
+            }
+            Ok(format!("ARRAY #{id} x{count}"))
+        }
+        "DELETE" | "DEL" => {
+            let id = kv.get("id").and_then(|s| parse_u64(s)).ok_or("DELETE requires id=<id>")?;
+            let before = proj.elements.len();
+            proj.elements.retain(|e| e.id != id);
+            if proj.elements.len() == before {
+                Err(format!("element #{id} not found"))
+            } else {
+                Ok(format!("DELETE #{id}"))
+            }
+        }
+        "AUTOROUTE" => {
+            let z = kv.get("z").and_then(|s| parse_f32(s)).unwrap_or(2950.0);
+            let n = crate::autoroute::autoroute_level_ducts(proj, *level, z);
+            Ok(format!("AUTOROUTE created {n} ducts"))
+        }
+        "ROUTE" => {
+            let (a, za) = kv.get("from").or_else(|| kv.get("a")).and_then(|s| parse_pt(s)).ok_or("ROUTE requires from=(x,y[,z])")?;
+            let (b, zb) = kv.get("to").or_else(|| kv.get("b")).and_then(|s| parse_pt(s)).ok_or("ROUTE requires to=(x,y[,z])")?;
+            let z = kv.get("z").and_then(|s| parse_f32(s)).or(za).or(zb).unwrap_or(2950.0);
+            let segs = crate::autoroute::route_orthogonal(proj, *level, a, b);
+            let kind_str = pos.first().map(|s| s.to_ascii_uppercase()).unwrap_or_else(|| "DUCT".into());
+            for (p0, p1) in &segs {
+                if kind_str == "PIPE" {
+                    let dia = kv.get("dn").or_else(|| kv.get("dia")).and_then(|s| parse_f32(s)).unwrap_or(50.0).max(10.0);
+                    let sys = kv.get("sys").map(|s| parse_pipe_sys(s)).unwrap_or(PipeSys::HwSupply);
+                    add_elem(proj, *level, Kind::Pipe { a: *p0, b: *p1, dia, z, sys }, kv);
+                } else {
+                    let w = kv.get("w").and_then(|s| parse_f32(s)).unwrap_or(400.0).max(50.0);
+                    let h = kv.get("h").and_then(|s| parse_f32(s)).unwrap_or(300.0).max(50.0);
+                    let sys = kv.get("sys").map(|s| parse_duct_sys(s)).unwrap_or(DuctSys::Supply);
+                    add_elem(proj, *level, Kind::Duct { a: *p0, b: *p1, w, h, z, sys }, kv);
+                }
+            }
+            Ok(format!("ROUTE {kind_str} created {} segments", segs.len()))
+        }
+        "CLEAR" => {
+            let scope = pos.first().map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| "level".into());
+            if scope == "all" {
+                proj.elements.clear();
+                Ok("CLEAR all".into())
+            } else {
+                let lv = *level;
+                proj.elements.retain(|e| e.level != lv);
+                Ok(format!("CLEAR level {lv}"))
+            }
+        }
+        _ => Err(format!("unknown command: {cmd}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Atomic transaction execution on App
+// ---------------------------------------------------------------------------
+
+pub fn apply_script(app: &mut App, script: &str, source: EchoSource, label: &str) -> ScriptResult {
+    let cur_level = app.level();
+    let prev = preview_script(&app.proj, cur_level, script);
+
+    if prev.req_help {
+        app.cmdbar.push_echo(EchoSource::System, help_text(), false);
+    }
+    for _ in 0..prev.req_undo {
+        app.undo();
+        app.cmdbar.push_echo(EchoSource::System, "UNDO", false);
+    }
+    for _ in 0..prev.req_redo {
+        app.redo();
+        app.cmdbar.push_echo(EchoSource::System, "REDO", false);
+    }
+
+    let model_changed = !prev.delta.is_empty() || prev.proj.levels.len() != app.proj.levels.len();
+    if model_changed {
+        app.snapshot();
+        app.proj = prev.proj;
+        app.changed();
+        let msg = format!("{} ({})", label, prev.delta.summary());
+        app.status = msg.clone();
+        app.cmdbar.push_echo(source, msg, prev.err_count > 0);
+    } else if !prev.req_help && prev.req_undo == 0 && prev.req_redo == 0 {
+        for o in &prev.outcomes {
+            if !o.ok {
+                app.cmdbar.push_echo(source, format!("L{}: {}", o.line_no, o.message), true);
+            }
+        }
+    }
+
+    ScriptResult {
+        delta: prev.delta,
+        outcomes: prev.outcomes,
+        ok_count: prev.ok_count,
+        err_count: prev.err_count,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bottom command-line console UI
+// ---------------------------------------------------------------------------
+
+impl App {
+    pub fn echo(&mut self, source: EchoSource, text: impl Into<String>) {
+        self.cmdbar.push_echo(source, text, false);
+    }
+
+    pub fn command_bar(&mut self, ui: &mut egui::Ui) {
+        let mut run_cmd: Option<String> = None;
+        let mut open_copilot = false;
+
+        ui.vertical(|ui| {
+            // Compact echo log (last 2 lines when expanded)
+            if self.cmdbar.open {
+                let start = self.cmdbar.log.len().saturating_sub(2);
+                for entry in &self.cmdbar.log[start..] {
+                    let col = if entry.is_err {
+                        Color32::from_rgb(0xFF, 0x80, 0x80)
+                    } else {
+                        entry.source.color()
+                    };
+                    ui.label(
+                        RichText::new(format!("{} {}", entry.source.prefix(), entry.text))
+                            .size(11.0)
+                            .monospace()
+                            .color(col),
+                    );
+                }
+            }
+
+            // Input row
+            ui.horizontal(|ui| {
+                let toggle = if self.cmdbar.open { "⏷" } else { "⏶" };
+                if ui.small_button(toggle).clicked() {
+                    self.cmdbar.open = !self.cmdbar.open;
+                }
+                ui.label(
+                    RichText::new(">")
+                        .size(12.0)
+                        .monospace()
+                        .strong()
+                        .color(Color32::from_rgb(0x7D, 0xE6, 0xA8)),
+                );
+                let resp = ui.add_sized(
+                    [ui.available_width() - 110.0, 20.0],
+                    egui::TextEdit::singleline(&mut self.cmdbar.input)
+                        .font(egui::TextStyle::Monospace)
+                        .hint_text(t("PlanScript 명령 입력 (HELP 도움말)...", "Enter PlanScript command (HELP for help)..."))
+                        .text_color(Color32::from_rgb(0xEC, 0xF0, 0xF6)),
+                );
+                if self.cmdbar.focus_next {
+                    resp.request_focus();
+                    self.cmdbar.focus_next = false;
+                }
+                if resp.has_focus() {
+                    if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) && !self.cmdbar.history.is_empty() {
+                        let next = match self.cmdbar.hist_idx {
+                            None => self.cmdbar.history.len() - 1,
+                            Some(i) => i.saturating_sub(1),
+                        };
+                        self.cmdbar.hist_idx = Some(next);
+                        self.cmdbar.input = self.cmdbar.history[next].clone();
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                        if let Some(i) = self.cmdbar.hist_idx {
+                            if i + 1 < self.cmdbar.history.len() {
+                                self.cmdbar.hist_idx = Some(i + 1);
+                                self.cmdbar.input = self.cmdbar.history[i + 1].clone();
+                            } else {
+                                self.cmdbar.hist_idx = None;
+                                self.cmdbar.input.clear();
+                            }
+                        }
+                    }
+                }
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let line = self.cmdbar.input.trim().to_string();
+                    if !line.is_empty() {
+                        run_cmd = Some(line);
+                        self.cmdbar.input.clear();
+                    }
+                    resp.request_focus();
+                }
+
+                let btn = egui::Button::new(
+                    RichText::new(t("AI 코파일럿", "AI Copilot")).size(11.0).color(Color32::WHITE),
+                )
+                .fill(Color32::from_rgb(0x1E, 0x6E, 0x8C))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(0x3E, 0x9C, 0xBE)));
+                if ui.add(btn).clicked() {
+                    open_copilot = true;
+                }
+            });
+        });
+
+        if let Some(line) = run_cmd {
+            self.cmdbar.history.push(line.clone());
+            self.cmdbar.hist_idx = None;
+            self.cmdbar.push_echo(EchoSource::User, line.clone(), false);
+            apply_script(self, &line, EchoSource::User, "PlanScript");
+        }
+        if open_copilot {
+            self.copilot.open = true;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_core_arch_and_mep_commands() {
+        let proj = Project::blank();
+        let script = r#"
+# sample batch
+// comment line
+LEVEL "2F" elev=3600
+WALL p1=(0,0) p2=(12000,0) h=3600 t=200 wt=ext
+EQUIP type=ahu pos=(2000,1500) tag="AHU-2F-01"
+TERMINAL pos=(6000,3000,2700) size=600 flow=600 sys=sa
+DUCT from=(2000,1500,2800) to=(6000,1500,2800) w=600 h=400 sys=supply
+PIPE from=(1000,1000,2600) to=(8000,1000,2600) dn=50 sys=cw
+TRAY from=(0,2000,3400) to=(6000,2000,3400) w=300 h=100
+LIGHT pos=(3000,2000,2700)
+DIM a=(0,0) b=(12000,0) off=800
+"#;
+        let prev = preview_script(&proj, 0, script);
+        assert_eq!(prev.err_count, 0, "unexpected errors: {:?}", prev.outcomes);
+        assert_eq!(prev.delta.added.len(), 8);
+        assert!(prev.delta.modified.is_empty());
+        assert!(prev.delta.deleted.is_empty());
+        // Original project is untouched
+        assert!(proj.elements.is_empty());
+    }
+
+    #[test]
+    fn move_resize_array_delete_diff() {
+        let mut proj = Project::blank();
+        let setup = "WALL p1=(0,0) p2=(5000,0)\nTERMINAL pos=(1000,1000,2700) size=600 flow=400\nPIPE from=(0,0,2600) to=(3000,0,2600) dn=50";
+        let s1 = preview_script(&proj, 0, setup);
+        proj = s1.proj;
+        assert_eq!(proj.elements.len(), 3);
+
+        let patch = "MOVE id=1 dx=0 dy=500\nRESIZE id=2 size=800 flow=600\nARRAY id=2 count=3 dx=2000 dy=0\nDELETE id=3";
+        let p2 = preview_script(&proj, 0, patch);
+        assert_eq!(p2.err_count, 0, "{:?}", p2.outcomes);
+        assert_eq!(p2.delta.modified.len(), 2);
+        assert_eq!(p2.delta.added.len(), 2);
+        assert_eq!(p2.delta.deleted.len(), 1);
+        assert_eq!(p2.delta.summary(), "+2 / ~2 / -1");
+    }
+
+    #[test]
+    fn invalid_line_is_reported_without_mutating() {
+        let proj = Project::blank();
+        let script = "FOOBAR x=1\nWALL p1=(0,0)";
+        let prev = preview_script(&proj, 0, script);
+        assert_eq!(prev.err_count, 2);
+        assert_eq!(prev.ok_count, 0);
+        assert!(prev.delta.is_empty());
+    }
+}

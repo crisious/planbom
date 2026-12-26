@@ -482,8 +482,17 @@ pub fn rule_draft(tk: &Takeoff) -> BomDraft {
     let c_arch = t("건축 부속", "Architectural accessories");
     let c_gen = t("기타", "General");
 
-    // ducts: hangers, insulation, fire dampers
+    // ducts: hangers, insulation, sheet metal by gauge, flanges, fire dampers
+    let mut sheet_by_gauge: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+    let mut total_flanges: usize = 0;
     for d in &tk.ducts {
+        let sm = crate::autoroute::duct_sheet_metal_spec(d.w, d.h, (d.len_m * 1000.0) as f32);
+        let gauge_key = format!("{:.1}T", sm.thickness_mm);
+        let entry = sheet_by_gauge.entry(gauge_key).or_insert((0.0, 0.0));
+        entry.0 += sm.area_m2 as f64;
+        entry.1 += sm.weight_kg as f64;
+        total_flanges += sm.flanges;
+
         let big = d.w.max(d.h) > 750.0;
         let spec = if big { t("전산볼트 M12 + 앵글 L-50x50x4", "Threaded rod M12 + angle L50x50x4") } else { t("전산볼트 M10 + 앵글 L-40x40x3", "Threaded rod M10 + angle L40x40x3") };
         est.add(c_duct, t("덕트 행거", "Duct hanger"), spec.into(), t("조", "set"), d.hangers as f64, p(if big { 22_000.0 } else { 16_000.0 }), t("덕트 2.4 m마다 1조 (구간마다 최소 1조)", "1 set every 2.4 m of duct (at least 1 per run)").into());
@@ -502,6 +511,37 @@ pub fn rule_draft(tk: &Takeoff) -> BomDraft {
             );
             est.add(c_duct, t("덕트 점검구", "Duct access door"), "450x450".into(), "EA", d.penetrations as f64, p(65_000.0), t("방화댐퍼 1개당 1개 (점검·복구용)", "1 per fire damper (inspection and reset)").into());
         }
+    }
+    for (gauge, (area_m2, weight_kg)) in sheet_by_gauge {
+        let basis = format!(
+            "{} {:.2} m² × {} × {} ({:.0}% {})",
+            t("전개 면적", "developed area"),
+            area_m2,
+            gauge,
+            crate::autoroute::GI_STEEL_DENSITY,
+            (crate::autoroute::SEAM_LOSS_FACTOR - 1.0) * 100.0,
+            t("이음 여유율", "seam allowance")
+        );
+        est.add(
+            c_duct,
+            t("아연도금강판 (덕트 판금)", "Galvanized sheet steel (duct)"),
+            gauge,
+            "kg",
+            (weight_kg * 100.0).round() / 100.0,
+            p(2_400.0),
+            basis,
+        );
+    }
+    if total_flanges > 0 {
+        est.add(
+            c_duct,
+            t("덕트 연결 플랜지", "Duct connecting flange"),
+            t("아연도금 앵글/TDF", "GI angle / TDF").into(),
+            "EA",
+            total_flanges as f64,
+            p(8_500.0),
+            t("덕트 길이 1.2 m마다 1개소 (구간당 최소 1개)", "1 every 1.2 m of duct (min 1 per run)").into(),
+        );
     }
     // air terminals: flexible duct and volume damper
     for (sys, size, n) in &tk.terminals {
@@ -2052,4 +2092,38 @@ pub fn build_cli_bom_draft(replies: &[crate::aicli::CliReply], tk: &Takeoff) -> 
         participants.join(" · ")
     ));
     Ok(draft)
+}
+
+#[cfg(test)]
+mod sheet_metal_tests {
+    use super::*;
+
+    #[test]
+    fn rule_draft_includes_sheet_metal_and_flanges_for_ducts() {
+        let tk = Takeoff {
+            project: "Test".into(),
+            scope: "L1".into(),
+            prices: true,
+            ducts: vec![DuctRun {
+                sys: DuctSys::Supply,
+                w: 600.0,
+                h: 400.0,
+                len_m: 5.0,
+                area_m2: 10.0,
+                segments: 1,
+                hangers: 3,
+                penetrations: 0,
+            }],
+            ..Default::default()
+        };
+        let draft = rule_draft(&tk);
+        let sheet = draft.lines.iter().find(|l| l.spec == "0.6T" && l.unit == "kg");
+        assert!(sheet.is_some(), "expected 0.6T sheet metal line in draft");
+        let s = sheet.unwrap();
+        assert!(s.qty > 0.0);
+        assert!(s.basis.contains("11.20 m²") || s.basis.contains("12%"), "basis: {}", s.basis);
+        let flange = draft.lines.iter().find(|l| l.item.contains("플랜지") || l.item.to_lowercase().contains("flange"));
+        assert!(flange.is_some(), "expected duct flange line in draft");
+        assert!(flange.unwrap().qty >= 4.0);
+    }
 }

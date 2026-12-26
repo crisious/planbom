@@ -769,6 +769,7 @@ impl App {
             }
         });
 
+        self.paint_copilot_ghost_3d(&painter, rect);
         self.view_cube(ui, rect);
         // level label
         let lv = if self.all_levels_3d { t("모든 레벨", "All levels").to_string() } else { format!("{}: {}", t("단면 상자", "Section box"), self.proj.level_name(self.level())) };

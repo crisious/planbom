@@ -621,6 +621,17 @@ pub fn plan(proj: &Project, joins: &Joins, level: usize, title: &str, scale: f32
         if ts >= 40.0 {
             d.body.text(layer, v(a.lerp(*b, 0.5)), ts, upright(*b - *a), &label);
         }
+        if let Kind::Duct { .. } = &e.kind {
+            let sm = crate::autoroute::duct_sheet_metal_spec(*w, *h, a.dist(*b));
+            let s_label = format!("{:.1}T {:.1}m2 {:.1}kg", sm.thickness_mm, sm.area_m2, sm.weight_kg);
+            let s_ts = fit(&s_label, a.dist(*b), (*w as f64 * 0.35).max(40.0));
+            if s_ts >= 35.0 {
+                d.layer("M-DUCT-SHEET", 4, false);
+                let g = upright(*b - *a);
+                let down = [g.to_radians().sin(), -g.to_radians().cos()];
+                d.body.text("M-DUCT-SHEET", add(v(a.lerp(*b, 0.5)), down, *w as f64 * 0.55 + s_ts * 0.8), s_ts, g, &s_label);
+            }
+        }
     }
     for (layer, (_, rects, z)) in &runs {
         for (a, b) in outline(rects, &|i, j| (z[i].0 - z[j].0).abs() < (z[i].1 + z[j].1) * 0.5) {
@@ -964,5 +975,23 @@ mod tests {
         assert!(near(got.pipe_m, want.pipe_m, 0.005), "pipes {} {}", got.pipe_m, want.pipe_m);
         assert!(near(got.tray_m, want.tray_m, 0.01), "tray {} {}", got.tray_m, want.tray_m);
         assert!(near(got.duct_m2, want.duct_m2, 0.03), "duct {} {}", got.duct_m2, want.duct_m2);
+    }
+
+    #[test]
+    fn dxf_exports_duct_sheet_metal_layer() {
+        let mut proj = Project::blank();
+        let id = proj.new_id();
+        proj.elements.push(Element {
+            id,
+            level: 0,
+            kind: Kind::Duct { a: p2(0.0, 0.0), b: p2(5000.0, 0.0), w: 600.0, h: 400.0, z: 2800.0, sys: DuctSys::Supply },
+            mark: "D1".into(),
+            note: String::new(),
+        });
+        let joins = Joins::default();
+        let p = plan(&proj, &joins, 0, "Sheet Test", 100.0, &|_| true);
+        assert!(p.text.contains("M-DUCT-SHEET"), "expected M-DUCT-SHEET layer in DXF");
+        assert!(p.text.contains("0.6T"), "expected 0.6T gauge label in DXF");
+        assert!(p.text.contains("kg"), "expected kg weight label in DXF");
     }
 }

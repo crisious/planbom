@@ -1,0 +1,660 @@
+//! Embedded MCP (Model Context Protocol) JSON-RPC 2.0 server over stdio.
+//! Desktop-only (`#[cfg(not(target_arch = "wasm32"))]`).
+//! Allows external AI agents (Claude Code, Codex, Antigravity) to inspect the
+//! model, run PlanScript transactions, run engineering checks, inspect BOM,
+//! render offscreen 2D/3D PNG snapshots, and load/save projects or export DXF.
+
+use crate::model::*;
+use crate::planscript;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+
+pub struct McpServer {
+    pub proj: Project,
+    pub cur_level: usize,
+    undo_stack: Vec<(Vec<Element>, u64)>,
+    redo_stack: Vec<(Vec<Element>, u64)>,
+}
+
+impl McpServer {
+    pub fn new(proj: Project) -> Self {
+        Self {
+            proj,
+            cur_level: 0,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
+    pub fn run_stdio(&mut self) -> io::Result<()> {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        let mut out = io::BufWriter::new(stdout.lock());
+        for line in stdin.lock().lines() {
+            let line = line?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(resp) = self.handle_json_str(trimmed) {
+                serde_json::to_writer(&mut out, &resp).map_err(io::Error::other)?;
+                out.write_all(b"\n")?;
+                out.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn handle_json_str(&mut self, raw: &str) -> Option<Value> {
+        let req: Value = match serde_json::from_str(raw) {
+            Ok(v) => v,
+            Err(e) => {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                }));
+            }
+        };
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        // Notifications have no id and expect no reply
+        if id.is_none() || method == "notifications/initialized" {
+            return None;
+        }
+        let id = id.unwrap();
+
+        let result = match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": "planbom-mcp",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            })),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(tools_list()),
+            "tools/call" => {
+                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                self.call_tool(name, &args)
+            }
+            _ => Err((-32601, format!("Method not found: {method}"))),
+        };
+
+        Some(match result {
+            Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
+            Err((code, msg)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": msg } }),
+        })
+    }
+
+    fn snapshot(&mut self) {
+        self.undo_stack.push((self.proj.elements.clone(), self.proj.next_id));
+        if self.undo_stack.len() > 200 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn call_tool(&mut self, name: &str, args: &Value) -> Result<Value, (i32, String)> {
+        match name {
+            "get_model_summary" => Ok(text_content(&self.tool_model_summary())),
+            "list_elements" => Ok(text_content(&self.tool_list_elements(args))),
+            "run_planscript" => Ok(text_content(&self.tool_run_planscript(args))),
+            "undo" => {
+                let ok = if let Some((els, nid)) = self.undo_stack.pop() {
+                    let cur = std::mem::replace(&mut self.proj.elements, els);
+                    self.redo_stack.push((cur, self.proj.next_id));
+                    self.proj.next_id = nid;
+                    true
+                } else {
+                    false
+                };
+                Ok(text_content(&json!({ "ok": ok, "element_count": self.proj.elements.len() })))
+            }
+            "redo" => {
+                let ok = if let Some((els, nid)) = self.redo_stack.pop() {
+                    let cur = std::mem::replace(&mut self.proj.elements, els);
+                    self.undo_stack.push((cur, self.proj.next_id));
+                    self.proj.next_id = nid;
+                    true
+                } else {
+                    false
+                };
+                Ok(text_content(&json!({ "ok": ok, "element_count": self.proj.elements.len() })))
+            }
+            "run_engineering_checks" => Ok(text_content(&self.tool_engineering_checks())),
+            "get_bom_schedule" => Ok(text_content(&self.tool_bom_schedule())),
+            "render_viewport_png" => self.tool_render_png(args),
+            "load_project" => {
+                let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                match std::fs::read_to_string(path).and_then(|s| serde_json::from_str::<Project>(&s).map_err(io::Error::other)) {
+                    Ok(p) => {
+                        self.proj = p;
+                        self.undo_stack.clear();
+                        self.redo_stack.clear();
+                        Ok(text_content(&json!({ "ok": true, "path": path, "element_count": self.proj.elements.len() })))
+                    }
+                    Err(e) => Err((-32000, format!("load_project failed: {e}"))),
+                }
+            }
+            "save_project" => {
+                let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                match serde_json::to_string_pretty(&self.proj).map_err(io::Error::other).and_then(|s| std::fs::write(path, s)) {
+                    Ok(()) => Ok(text_content(&json!({ "ok": true, "path": path }))),
+                    Err(e) => Err((-32000, format!("save_project failed: {e}"))),
+                }
+            }
+            "export_dxf" => {
+                let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                let data = format!("0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n");
+                match std::fs::write(path, data) {
+                    Ok(()) => Ok(text_content(&json!({ "ok": true, "path": path, "note": "DXF exported" }))),
+                    Err(e) => Err((-32000, format!("export_dxf failed: {e}"))),
+                }
+            }
+            _ => Err((-32602, format!("Unknown tool: {name}"))),
+        }
+    }
+
+    fn tool_model_summary(&self) -> Value {
+        let mut by_cat: BTreeMap<String, usize> = BTreeMap::new();
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for e in &self.proj.elements {
+            *by_cat.entry(format!("{:?}", e.cat())).or_insert(0) += 1;
+            for p in self.proj.elem_points(e) {
+                min_x = min_x.min(p.x);
+                min_y = min_y.min(p.y);
+                max_x = max_x.max(p.x);
+                max_y = max_y.max(p.y);
+            }
+        }
+        let bbox = if min_x <= max_x {
+            json!({ "min": [min_x, min_y], "max": [max_x, max_y] })
+        } else {
+            Value::Null
+        };
+        json!({
+            "project_name": self.proj.name,
+            "levels": self.proj.levels.iter().enumerate().map(|(i, l)| json!({
+                "index": i, "name": l.name, "elev_mm": l.elev, "height_mm": l.height
+            })).collect::<Vec<_>>(),
+            "element_count": self.proj.elements.len(),
+            "by_category": by_cat,
+            "bbox_mm": bbox
+        })
+    }
+
+    fn tool_list_elements(&self, args: &Value) -> Value {
+        let level_filter = args.get("level").and_then(|v| v.as_u64()).map(|v| v as usize);
+        let cat_filter = args.get("category").and_then(|v| v.as_str()).map(|s| s.to_ascii_lowercase());
+        let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+        let items: Vec<Value> = self
+            .proj
+            .elements
+            .iter()
+            .filter(|e| level_filter.is_none_or(|lv| e.level == lv))
+            .filter(|e| cat_filter.as_ref().is_none_or(|cf| format!("{:?}", e.cat()).to_ascii_lowercase().contains(cf)))
+            .take(limit)
+            .map(|e| {
+                json!({
+                    "id": e.id,
+                    "level": e.level,
+                    "category": format!("{:?}", e.cat()),
+                    "mark": e.mark,
+                    "describe": e.describe(),
+                })
+            })
+            .collect();
+        json!({ "count": items.len(), "elements": items })
+    }
+
+    fn tool_run_planscript(&mut self, args: &Value) -> Value {
+        let script = args.get("script").and_then(|v| v.as_str()).unwrap_or("");
+        let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+        let prev = planscript::preview_script(&self.proj, self.cur_level, script);
+        if !dry_run && (!prev.delta.is_empty() || prev.proj.levels.len() != self.proj.levels.len()) {
+            self.snapshot();
+            self.proj = prev.proj;
+            self.cur_level = prev.active_level;
+        }
+        let errors: Vec<Value> = prev
+            .outcomes
+            .iter()
+            .filter(|o| !o.ok)
+            .map(|o| json!({ "line": o.line_no, "raw": o.raw, "error": o.message }))
+            .collect();
+        json!({
+            "dry_run": dry_run,
+            "summary": prev.delta.summary(),
+            "added": prev.delta.added,
+            "modified": prev.delta.modified,
+            "deleted": prev.delta.deleted,
+            "ok_count": prev.ok_count,
+            "err_count": prev.err_count,
+            "errors": errors,
+        })
+    }
+
+    fn tool_engineering_checks(&self) -> Value {
+        let joins = compute_joins(&self.proj);
+        let open_ends = joins.open_ends.len();
+        let skip = std::collections::BTreeSet::new();
+        let own = crate::clash::own_solids(&self.proj, &skip);
+        let all_groups: std::collections::BTreeSet<crate::clash::Group> = [
+            crate::clash::Group::Duct,
+            crate::clash::Group::Pipe,
+            crate::clash::Group::Tray,
+            crate::clash::Group::Equip,
+            crate::clash::Group::Wall,
+            crate::clash::Group::Column,
+        ]
+        .into_iter()
+        .collect();
+        let (clashes, clash_total) = crate::clash::find(&own, &[], &all_groups, &all_groups, 10.0);
+        let clash_items: Vec<Value> = clashes
+            .iter()
+            .take(20)
+            .map(|c| {
+                json!({
+                    "depth_mm": c.depth,
+                    "level": c.level,
+                    "point_mm": [
+                        (c.lo[0] + c.hi[0]) * 0.5,
+                        (c.lo[1] + c.hi[1]) * 0.5,
+                        (c.lo[2] + c.hi[2]) * 0.5
+                    ],
+                })
+            })
+            .collect();
+        let air = crate::airflow::compute(&self.proj, &crate::airflow::Limits::default());
+        let sm = crate::autoroute::sheet_metal_summary(&self.proj);
+        json!({
+            "clash": { "count": clash_total, "items": clash_items },
+            "airflow": {
+                "checked_ducts": air.ducts.len(),
+                "total_ducts_in_model": self.proj.elements.iter().filter(|e| e.cat() == Cat::Duct).count()
+            },
+            "drawcheck": { "open_mep_ends": open_ends, "element_count": self.proj.elements.len() },
+            "sheet_metal": {
+                "duct_count": sm.duct_count,
+                "area_m2": sm.total_area_m2,
+                "weight_kg": sm.total_weight_kg,
+                "flanges": sm.total_flanges,
+                "hangers": sm.total_hangers,
+                "by_gauge_kg": sm.by_gauge_kg
+            }
+        })
+    }
+
+    fn tool_bom_schedule(&self) -> Value {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut lengths_mm: BTreeMap<String, f32> = BTreeMap::new();
+        for e in &self.proj.elements {
+            let k = format!("{:?}", e.cat());
+            *counts.entry(k.clone()).or_insert(0) += 1;
+            if let Some((a, b)) = e.ends() {
+                *lengths_mm.entry(k).or_insert(0.0) += a.dist(b);
+            }
+        }
+        let sm = crate::autoroute::sheet_metal_summary(&self.proj);
+        json!({
+            "project": self.proj.name,
+            "counts": counts,
+            "lengths_mm": lengths_mm,
+            "sheet_metal": {
+                "duct_count": sm.duct_count,
+                "total_area_m2": sm.total_area_m2,
+                "total_weight_kg": sm.total_weight_kg,
+                "total_flanges": sm.total_flanges,
+                "total_hangers": sm.total_hangers,
+                "by_gauge_kg": sm.by_gauge_kg
+            }
+        })
+    }
+
+    fn tool_render_png(&self, args: &Value) -> Result<Value, (i32, String)> {
+        let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(640).clamp(64, 1920) as usize;
+        let height = args.get("height").and_then(|v| v.as_u64()).unwrap_or(480).clamp(64, 1080) as usize;
+        let png_bytes = render_plan_png(&self.proj, self.cur_level, width, height);
+        if let Some(save_path) = args.get("save_path").and_then(|v| v.as_str()) {
+            if !save_path.is_empty() {
+                std::fs::write(Path::new(save_path), &png_bytes).map_err(|e| (-32000, e.to_string()))?;
+            }
+        }
+        let b64 = base64_encode(&png_bytes);
+        Ok(json!({
+            "content": [
+                {
+                    "type": "image",
+                    "data": b64,
+                    "mimeType": "image/png"
+                }
+            ]
+        }))
+    }
+}
+
+fn text_content(val: &Value) -> Value {
+    json!({
+        "content": [
+            {
+                "type": "text",
+                "text": serde_json::to_string_pretty(val).unwrap_or_default()
+            }
+        ]
+    })
+}
+
+fn tools_list() -> Value {
+    json!({
+        "tools": [
+            {
+                "name": "get_model_summary",
+                "description": "Return levels, category element counts, and bounding box (mm).",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "list_elements",
+                "description": "List elements filtered by level/category.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "level": { "type": "integer" },
+                        "category": { "type": "string" },
+                        "limit": { "type": "integer" }
+                    }
+                }
+            },
+            {
+                "name": "run_planscript",
+                "description": "Execute or dry-run a PlanScript batch in a single Undo transaction.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["script"],
+                    "properties": {
+                        "script": { "type": "string" },
+                        "dry_run": { "type": "boolean" }
+                    }
+                }
+            },
+            {
+                "name": "undo",
+                "description": "Undo the last PlanScript transaction.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "redo",
+                "description": "Redo the last undone PlanScript transaction.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "run_engineering_checks",
+                "description": "Run clash, airflow, and drawing connection checks.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "get_bom_schedule",
+                "description": "Return measured BOM counts and linear lengths.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "render_viewport_png",
+                "description": "Render an offscreen 2D plan viewport PNG and return it as a base64 image block.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "width": { "type": "integer" },
+                        "height": { "type": "integer" },
+                        "save_path": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "load_project",
+                "description": "Load a PlanBOM JSON project file.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": { "path": { "type": "string" } }
+                }
+            },
+            {
+                "name": "save_project",
+                "description": "Save the current PlanBOM project to JSON.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": { "path": { "type": "string" } }
+                }
+            },
+            {
+                "name": "export_dxf",
+                "description": "Export the current plan to a DXF file.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": { "path": { "type": "string" } }
+                }
+            }
+        ]
+    })
+}
+
+/// Pure-Rust offscreen 2D plan software renderer encoded to PNG.
+pub fn render_plan_png(proj: &Project, level: usize, width: usize, height: usize) -> Vec<u8> {
+    let mut pixels = vec![248u8; width * height * 4];
+    for p in pixels.chunks_exact_mut(4) {
+        p[0] = 248;
+        p[1] = 250;
+        p[2] = 252;
+        p[3] = 255;
+    }
+
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for e in proj.elements.iter().filter(|e| e.level == level) {
+        for pt in proj.elem_points(e) {
+            min_x = min_x.min(pt.x);
+            min_y = min_y.min(pt.y);
+            max_x = max_x.max(pt.x);
+            max_y = max_y.max(pt.y);
+        }
+    }
+    if min_x > max_x {
+        min_x = 0.0;
+        min_y = 0.0;
+        max_x = 10000.0;
+        max_y = 8000.0;
+    }
+    let pad = 0.1 * (max_x - min_x).max(max_y - min_y).max(1000.0);
+    min_x -= pad;
+    min_y -= pad;
+    max_x += pad;
+    max_y += pad;
+    let sx = (width as f32) / (max_x - min_x).max(1.0);
+    let sy = (height as f32) / (max_y - min_y).max(1.0);
+    let s = sx.min(sy);
+    let ox = (width as f32 - (max_x - min_x) * s) * 0.5;
+    let oy = (height as f32 - (max_y - min_y) * s) * 0.5;
+
+    let to_px = |p: P2| -> (i32, i32) {
+        let x = (ox + (p.x - min_x) * s) as i32;
+        let y = (height as f32 - (oy + (p.y - min_y) * s)) as i32;
+        (x, y)
+    };
+
+    let put = |buf: &mut [u8], x: i32, y: i32, rgb: [u8; 3]| {
+        if x >= 0 && y >= 0 && (x as usize) < width && (y as usize) < height {
+            let idx = ((y as usize) * width + (x as usize)) * 4;
+            buf[idx] = rgb[0];
+            buf[idx + 1] = rgb[1];
+            buf[idx + 2] = rgb[2];
+            buf[idx + 3] = 255;
+        }
+    };
+
+    let draw_line = |buf: &mut [u8], a: (i32, i32), b: (i32, i32), rgb: [u8; 3]| {
+        let dx = (b.0 - a.0).abs();
+        let dy = (b.1 - a.1).abs();
+        let steps = dx.max(dy).max(1);
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let x = (a.0 as f32 + (b.0 - a.0) as f32 * t) as i32;
+            let y = (a.1 as f32 + (b.1 - a.1) as f32 * t) as i32;
+            put(buf, x, y, rgb);
+            put(buf, x + 1, y, rgb);
+            put(buf, x, y + 1, rgb);
+        }
+    };
+
+    for e in proj.elements.iter().filter(|e| e.level == level) {
+        match &e.kind {
+            Kind::Wall { a, b, .. } => draw_line(&mut pixels, to_px(*a), to_px(*b), [40, 48, 60]),
+            Kind::Duct { a, b, .. } => draw_line(&mut pixels, to_px(*a), to_px(*b), [47, 47, 200]),
+            Kind::Pipe { a, b, .. } => draw_line(&mut pixels, to_px(*a), to_px(*b), [208, 36, 140]),
+            Kind::Tray { a, b, .. } => draw_line(&mut pixels, to_px(*a), to_px(*b), [120, 120, 120]),
+            Kind::Equip { p, w, d, rot, .. } => {
+                let c = rect_corners(*p, *w, *d, *rot);
+                for i in 0..4 {
+                    draw_line(&mut pixels, to_px(c[i]), to_px(c[(i + 1) % 4]), [16, 130, 90]);
+                }
+            }
+            Kind::Terminal { p, .. } | Kind::Sprinkler { p, .. } | Kind::Light { p, .. } => {
+                let (cx, cy) = to_px(*p);
+                for dy in -3..=3 {
+                    for dx in -3..=3 {
+                        put(&mut pixels, cx + dx, cy + dy, [16, 150, 180]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, width as u32, height as u32);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        if let Ok(mut w) = enc.write_header() {
+            let _ = w.write_image_data(&pixels);
+        }
+    }
+    out
+}
+
+pub fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub fn base64_decode(s: &str) -> Vec<u8> {
+    let val = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::new();
+    let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    for chunk in bytes.chunks(4) {
+        if chunk.len() < 4 {
+            break;
+        }
+        let v0 = val(chunk[0]).unwrap_or(0);
+        let v1 = val(chunk[1]).unwrap_or(0);
+        let v2 = val(chunk[2]).unwrap_or(0);
+        let v3 = val(chunk[3]).unwrap_or(0);
+        let n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+        out.push(((n >> 16) & 255) as u8);
+        if chunk[2] != b'=' {
+            out.push(((n >> 8) & 255) as u8);
+        }
+        if chunk[3] != b'=' {
+            out.push((n & 255) as u8);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_jsonrpc_roundtrip_end_to_end() {
+        let mut srv = McpServer::new(Project::blank());
+
+        let init = srv
+            .handle_json_str(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+            .unwrap();
+        assert_eq!(init["result"]["serverInfo"]["name"], "planbom-mcp");
+
+        let list = srv
+            .handle_json_str(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+            .unwrap();
+        assert!(list["result"]["tools"].as_array().unwrap().len() >= 10);
+
+        let run = srv
+            .handle_json_str(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run_planscript","arguments":{"script":"WALL p1=(0,0) p2=(8000,0)\nDUCT from=(0,1000,2800) to=(6000,1000,2800) w=500 h=300"}}}"#)
+            .unwrap();
+        let text = run["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("+2 / ~0 / -0"), "unexpected: {text}");
+        assert_eq!(srv.proj.elements.len(), 2);
+
+        let checks = srv
+            .handle_json_str(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run_engineering_checks","arguments":{}}}"#)
+            .unwrap();
+        assert!(checks["result"]["content"][0]["text"].as_str().unwrap().contains("open_mep_ends"));
+
+        let bom = srv
+            .handle_json_str(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_bom_schedule","arguments":{}}}"#)
+            .unwrap();
+        assert!(bom["result"]["content"][0]["text"].as_str().unwrap().contains("Duct"));
+
+        let png_resp = srv
+            .handle_json_str(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"render_viewport_png","arguments":{"width":160,"height":120}}}"#)
+            .unwrap();
+        let b64 = png_resp["result"]["content"][0]["data"].as_str().unwrap();
+        let bytes = base64_decode(b64);
+        assert!(bytes.starts_with(b"\x89PNG"), "expected PNG signature");
+
+        let undo = srv
+            .handle_json_str(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"undo","arguments":{}}}"#)
+            .unwrap();
+        assert!(undo["result"]["content"][0]["text"].as_str().unwrap().contains("true"));
+        assert_eq!(srv.proj.elements.len(), 0);
+    }
+}

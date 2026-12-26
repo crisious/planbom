@@ -360,6 +360,10 @@ pub struct App {
     pub aicli: crate::aicli::CliState,
     /// Multi-AI CLI task automation window.
     pub aiauto: crate::aiauto::AiAutoUi,
+    /// PlanScript bottom command-line console state.
+    pub cmdbar: crate::planscript::CmdBarUi,
+    /// AI CAD / Text-to-MEP Copilot and ghost preview state.
+    pub copilot: crate::aicopilot::AiCopilotUi,
     /// Linked Navisworks models: the files as they were read, and what is shown of them
     pub nw: crate::nwlink::NwCache,
     pub nwv: crate::nwview::NwView,
@@ -461,6 +465,8 @@ impl App {
             options: Default::default(),
             aicli: Default::default(),
             aiauto: Default::default(),
+            cmdbar: Default::default(),
+            copilot: Default::default(),
             nw: Default::default(),
             nwv: Default::default(),
             nwui: Default::default(),
@@ -594,6 +600,9 @@ impl App {
         self.snapshot();
         let n = self.sel.len();
         let sel = std::mem::take(&mut self.sel);
+        for id in &sel {
+            self.echo(crate::planscript::EchoSource::Gui, format!("DELETE id={id}"));
+        }
         self.proj.remove(&sel);
         self.changed();
         self.status = format!("{} {}", n, t("개 요소를 삭제했습니다.", "elements deleted."));
@@ -1373,6 +1382,9 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("ribbon").exact_height(98.0).frame(Frame::new().fill(theme::RIBBON_BG)).show(ctx, |ui| self.ribbon(ui));
         egui::TopBottomPanel::top("options").exact_height(27.0).frame(Frame::new().fill(theme::OPTIONS_BG).inner_margin(Margin::symmetric(6, 2))).show(ctx, |ui| self.options_bar(ui));
         egui::TopBottomPanel::bottom("status").exact_height(25.0).frame(Frame::new().fill(theme::STATUS_BG).inner_margin(Margin::symmetric(6, 2))).show(ctx, |ui| self.status_bar(ui));
+        egui::TopBottomPanel::bottom("cmdbar")
+            .frame(Frame::new().fill(Color32::from_rgb(0x1E, 0x22, 0x2A)).inner_margin(Margin::symmetric(6, 3)))
+            .show(ctx, |ui| self.command_bar(ui));
         if self.show_props || self.show_browser {
             // a small window starts with a narrower panel (and keeps its own width)
             let small = ctx.screen_rect().width() < 1250.0;
@@ -1387,6 +1399,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(Frame::new().fill(theme::MDI_BG).inner_margin(Margin::same(5))).show(ctx, |ui| self.central(ui));
         crate::drawcheck::lap("views");
         self.windows(ctx);
+        self.copilot_window(ctx);
         crate::drawcheck::lap("windows");
 
         let pending = std::mem::take(&mut self.pending);

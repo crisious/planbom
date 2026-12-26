@@ -14,6 +14,7 @@ pub struct OptionsUi {
     pub open: bool,
     /// opened from the BOM draft window: show the AI part highlighted
     pub focus_ai: bool,
+    pub mcp_copied: bool,
 }
 
 const OK: Color32 = Color32::from_rgb(0x1E, 0x8E, 0x3E);
@@ -62,6 +63,8 @@ impl App {
         let focus_ai = self.options.focus_ai;
         let mut probe_target: Option<Option<crate::aicli::CliKind>> = None;
         let mut open_aiauto = false;
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+        let mut mcp_copied = self.options.mcp_copied;
         let scr = ctx.screen_rect();
         let (settings, ai, aicli) = (&mut self.settings, &mut self.aibom, &mut self.aicli);
         egui::Window::new(t("환경 설정", "Options"))
@@ -137,6 +140,22 @@ impl App {
                         }
                         if ui.button(t("AI 작업 자동화 열기", "Open AI Automation")).clicked() {
                             open_aiauto = true;
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            if ui.button(t("MCP 설정 JSON 복사", "Copy MCP Config JSON")).clicked() {
+                                let exe = std::env::current_exe()
+                                    .map(|p| p.to_string_lossy().replace('\\', "\\\\"))
+                                    .unwrap_or_else(|_| "planbom".to_string());
+                                let json = format!(
+                                    "{{\n  \"mcpServers\": {{\n    \"planbom\": {{\n      \"command\": \"{exe}\",\n      \"args\": [\"--mcp\"]\n    }}\n  }}\n}}"
+                                );
+                                ui.ctx().copy_text(json);
+                                mcp_copied = true;
+                            }
+                            if mcp_copied {
+                                ui.label(RichText::new(t("복사됨", "Copied")).color(OK).small());
+                            }
                         }
                     });
                 });
@@ -249,6 +268,7 @@ impl App {
         if open_aiauto {
             self.open_aiauto();
         }
+        self.options.mcp_copied = mcp_copied;
         if verify {
             self.ai_verify();
         }
