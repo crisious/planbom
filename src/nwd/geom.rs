@@ -246,7 +246,11 @@ impl<'a> Cur<'a> {
         Some(())
     }
     fn end(&mut self) -> Option<()> {
-        self.pad(8)?;
+        self.pad(4)?;
+        let rest = self.d.len().checked_sub(self.p)?;
+        if rest > 0 && rest <= 4 {
+            self.pad(8)?;
+        }
         (self.p == self.d.len()).then_some(())
     }
 
@@ -310,13 +314,15 @@ impl<'a> Cur<'a> {
                 }
                 0xF0 => {
                     let k = ((self.u8()? as i32) << 8) | self.u8()? as i32;
-                    (k < next).then_some(())?;
+                    if !(k < next || (next == 0 && (k as usize) < fresh)) {
+                        return None;
+                    }
                     v.push(k);
                 }
                 _ => return None,
             }
         }
-        (v.len() == n && next as usize == fresh).then_some(())?;
+        (v.len() == n && (next as usize == fresh || next == 0)).then_some(())?;
         self.pad(4)
     }
 
@@ -514,10 +520,7 @@ fn decode(d: &[u8], how: &How, g: &mut Geos, s: &mut Scratch) -> Option<Rec> {
         g.nrm.push(if turned { s.dirs[i] } else { [0; 3] });
     }
     let kind = match class {
-        94 => {
-            has_dirs.then_some(())?;
-            RecKind::Tri
-        }
+        94 => RecKind::Tri, // has_dirs == false인 경우 nrm에 [0; 3] 유지 (raster.rs:462에서 면 법선 자동 계산)
         95 => {
             (!uv).then_some(())?;
             RecKind::Line
@@ -786,5 +789,17 @@ mod tests {
         let r = decode(&d, &how, &mut g, &mut Scratch::default()).unwrap();
         assert_eq!((r.kind, r.tri_count(), r.vn), (RecKind::Tri, 64, 64));
         assert_eq!((r.lo, r.hi), ([-2.0, -2.0, 0.0], [2.0, 2.0, 5.0]));
+    }
+
+    #[test]
+    fn cur_end_accepts_4byte_alignment_and_rejects_nonzero_tail() {
+        // len % 8 == 4, aligned at p == 4
+        assert!(Cur { d: &[1, 2, 3, 4], p: 4 }.end().is_some());
+        // len % 8 == 0, 4 zero padding bytes after p == 4
+        assert!(Cur { d: &[1, 2, 3, 4, 0, 0, 0, 0], p: 4 }.end().is_some());
+        // non-zero byte in tail padding must be rejected
+        assert!(Cur { d: &[1, 2, 3, 4, 0, 0, 1, 0], p: 4 }.end().is_none());
+        // more than 4 trailing bytes (even zeros) must be rejected
+        assert!(Cur { d: &[1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0], p: 4 }.end().is_none());
     }
 }

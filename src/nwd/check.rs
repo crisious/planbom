@@ -72,18 +72,41 @@ fn dump(name: &str, m: &NwModel) -> String {
     s + &format!("notes {:?} source {:?} parts {:?}\n", m.warns, m.source, m.sources.iter().map(|s| (&s.loader, s.unit)).collect::<Vec<_>>())
 }
 
+fn read_nwd_list() -> Vec<(String, String)> {
+    let Ok(list) = std::env::var("NWD_FILES") else { return vec![] };
+    let text = std::fs::read_to_string(list).unwrap_or_default();
+    text.strip_prefix('\u{feff}')
+        .unwrap_or(&text)
+        .lines()
+        .filter_map(|line| line.split_once('|').map(|(a, b)| (a.to_string(), b.to_string())))
+        .collect()
+}
+
+#[test]
+fn read_nwd_list_strips_utf8_bom() {
+    let tmp = std::env::temp_dir().join("planbom_nwd_bom_test.txt");
+    std::fs::write(&tmp, "\u{feff}first.nwd|C:\\a\\first.nwd\nsecond.nwd|C:\\b\\second.nwd\n").unwrap();
+    let text = std::fs::read_to_string(&tmp).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    let parsed: Vec<(&str, &str)> = text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&text)
+        .lines()
+        .filter_map(|line| line.split_once('|'))
+        .collect();
+    assert_eq!(parsed, vec![("first.nwd", "C:\\a\\first.nwd"), ("second.nwd", "C:\\b\\second.nwd")]);
+}
+
 #[test]
 #[ignore = "needs NWD_FILES"]
 fn figures_of_real_files() {
-    let Ok(list) = std::env::var("NWD_FILES") else { return };
-    for line in std::fs::read_to_string(list).unwrap_or_default().lines() {
-        let Some((name, path)) = line.split_once('|') else { continue };
-        let Ok(d) = std::fs::read(path) else { continue };
+    for (name, path) in read_nwd_list() {
+        let Ok(d) = std::fs::read(&path) else { continue };
         let t = std::time::Instant::now();
         match load(&d) {
             Ok(m) => {
                 let ms = t.elapsed().as_millis();
-                print!("{}time {ms} ms, {} KB file\n---\n", dump(name, &m), d.len() / 1024);
+                print!("{}time {ms} ms, {} KB file\n---\n", dump(&name, &m), d.len() / 1024);
             }
             Err(e) => print!("FILE {name}\nerror {e:?}: {}\n---\n", e.text(true)),
         }
@@ -94,10 +117,8 @@ fn figures_of_real_files() {
 #[test]
 #[ignore = "needs NWD_FILES"]
 fn structure_of_real_files() {
-    let Ok(list) = std::env::var("NWD_FILES") else { return };
-    for line in std::fs::read_to_string(list).unwrap_or_default().lines() {
-        let Some((name, path)) = line.split_once('|') else { continue };
-        let Some(m) = std::fs::read(path).ok().and_then(|d| load(&d).ok()) else { continue };
+    for (name, path) in read_nwd_list() {
+        let Some(m) = std::fs::read(&path).ok().and_then(|d| load(&d).ok()) else { continue };
         println!("FILE {name}: {} loader {} source {}", m.nodes.len(), m.loader, m.source);
         let mut seen: std::collections::BTreeMap<String, (usize, String)> = Default::default();
         for f in &m.frags {
@@ -128,13 +149,11 @@ fn structure_of_real_files() {
 #[test]
 #[ignore = "needs NWD_FILES"]
 fn properties_of_real_files() {
-    let Ok(list) = std::env::var("NWD_FILES") else { return };
     // category, tab, key → (count, shown, kind, examples)
     let mut all: std::collections::BTreeMap<(String, String, String), (usize, String, String, Vec<String>)> = Default::default();
     let mut cats: std::collections::BTreeMap<String, usize> = Default::default();
-    for line in std::fs::read_to_string(list).unwrap_or_default().lines() {
-        let Some((_, path)) = line.split_once('|') else { continue };
-        let Some(m) = std::fs::read(path).ok().and_then(|d| load(&d).ok()) else { continue };
+    for (_, path) in read_nwd_list() {
+        let Some(m) = std::fs::read(&path).ok().and_then(|d| load(&d).ok()) else { continue };
         for (i, n) in m.nodes.iter().enumerate() {
             let tabs = m.node_tabs(i as u32);
             let is = |t: &u32| m.book.s(m.book.tabs[*t as usize].internal) == "LcRevitData_Element";
@@ -183,7 +202,6 @@ fn properties_of_real_files() {
 #[test]
 #[ignore = "needs NWD_FILES"]
 fn damaged_files_do_not_crash() {
-    let Ok(list) = std::env::var("NWD_FILES") else { return };
     let mut seed = 0x2545_F491_4F6C_DD1Du64;
     let mut rnd = move || {
         seed ^= seed << 13;
@@ -192,9 +210,8 @@ fn damaged_files_do_not_crash() {
         seed
     };
     let (mut ok, mut err) = (0, 0);
-    for line in std::fs::read_to_string(list).unwrap_or_default().lines() {
-        let Some((_, path)) = line.split_once('|') else { continue };
-        let Ok(d) = std::fs::read(path) else { continue };
+    for (_, path) in read_nwd_list() {
+        let Ok(d) = std::fs::read(&path) else { continue };
         if d.len() > 1_500_000 {
             continue;
         }
@@ -239,12 +256,11 @@ fn damaged_files_do_not_crash() {
 
 /// The files named in NWD_FILES that can be read, with their elements.
 fn loaded() -> Vec<(String, std::sync::Arc<crate::nwlink::Loaded>)> {
-    let list = std::env::var("NWD_FILES").ok().and_then(|l| std::fs::read_to_string(l).ok()).unwrap_or_default();
     let only = std::env::var("NWD_ONLY").unwrap_or_default();
-    list.lines()
-        .filter_map(|l| l.split_once('|'))
-        .filter(|(n, _)| only.is_empty() || only.split(',').any(|o| o == *n))
-        .filter_map(|(n, p)| Some((n.to_string(), std::sync::Arc::new(crate::nwlink::Loaded::read(&std::fs::read(p).ok()?).ok()?))))
+    read_nwd_list()
+        .into_iter()
+        .filter(|(n, _)| only.is_empty() || only.split(',').any(|o| o == n))
+        .filter_map(|(n, p)| Some((n, std::sync::Arc::new(crate::nwlink::Loaded::read(&std::fs::read(&p).ok()?).ok()?))))
         .collect()
 }
 
@@ -369,10 +385,8 @@ fn pictures_of_real_files() {
 #[ignore = "needs NWD_FILES"]
 fn tabs_of_real_files() {
     use std::collections::BTreeMap;
-    let Ok(list) = std::env::var("NWD_FILES") else { return };
-    for line in std::fs::read_to_string(list).unwrap_or_default().lines() {
-        let Some((name, path)) = line.split_once('|') else { continue };
-        let Some(m) = std::fs::read(path).ok().and_then(|d| load(&d).ok()) else { continue };
+    for (name, path) in read_nwd_list() {
+        let Some(m) = std::fs::read(&path).ok().and_then(|d| load(&d).ok()) else { continue };
         // tab → (nodes, depths, tags, examples, keys → (count, examples))
         type Keys = BTreeMap<String, (usize, Vec<String>)>;
         let mut tabs: BTreeMap<String, (usize, BTreeMap<u16, usize>, BTreeMap<String, usize>, Vec<String>, Keys)> = Default::default();
@@ -436,10 +450,8 @@ fn tabs_of_real_files() {
 #[ignore = "needs NWD_FILES"]
 fn types_of_real_files() {
     use std::collections::BTreeMap;
-    let Ok(list) = std::env::var("NWD_FILES") else { return };
-    for line in std::fs::read_to_string(list).unwrap_or_default().lines() {
-        let Some((name, path)) = line.split_once('|') else { continue };
-        let Some(m) = std::fs::read(path).ok().and_then(|d| load(&d).ok()) else { continue };
+    for (name, path) in read_nwd_list() {
+        let Some(m) = std::fs::read(&path).ok().and_then(|d| load(&d).ok()) else { continue };
         let mut ty = vec![NONE; m.nodes.len()];
         for i in 0..m.nodes.len() {
             for t in m.node_tabs(i as u32) {
@@ -636,11 +648,9 @@ fn costs_of_real_files() {
     use crate::nwlink::{NwLink, Scene};
     use crate::raster::{self, Batch, Eye, Frame, Shot, Slice, Style};
     use crate::view3d::{v3, Cam3d};
-    let Ok(list) = std::env::var("NWD_FILES") else { return };
-    for line in std::fs::read_to_string(list).unwrap_or_default().lines() {
-        let Some((name, path)) = line.split_once('|') else { continue };
+    for (name, path) in read_nwd_list() {
         let t = std::time::Instant::now();
-        let Ok(d) = std::fs::read(path) else { continue };
+        let Ok(d) = std::fs::read(&path) else { continue };
         let ms = |t: &std::time::Instant| t.elapsed().as_millis();
         println!("FILE {name}: read {} ms, memory {:?} MB", ms(&t), memory());
         let t = std::time::Instant::now();
@@ -671,7 +681,7 @@ fn costs_of_real_files() {
         let t = std::time::Instant::now();
         let n = f.measures().iter().filter(|m| m.len > 0.0 || m.area > 0.0 || m.vol > 0.0).count();
         println!("  measures {} ms: {n} measured, memory {:?} MB", ms(&t), memory());
-        let link = NwLink::new("", name, f.unit_mm());
+        let link = NwLink::new("", &name, f.unit_mm());
         let t = std::time::Instant::now();
         let s = Scene::build(&link, &f, Default::default(), None, 1);
         println!("  scene {} ms, {} parts, {} shown, memory {:?} MB", ms(&t), s.parts.len(), s.shown.len(), memory());
