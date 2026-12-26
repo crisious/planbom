@@ -1187,9 +1187,19 @@ impl App {
         }
     }
 
+    /// Whether local multi-CLI mode is enabled and at least one CLI is ready.
+    pub fn local_cli_ready(&self) -> bool {
+        self.settings.ai_enabled
+            && self.settings.ai_mode == crate::aicli::AiMode::LocalCli
+            && self.aicli.any_ready(&self.settings.cli)
+    }
+
     /// The AI draft is switched on in Options and its setup is finished
-    /// (this key and model passed the check).
+    /// (either local multi-CLI is ready, or the API key and model passed the check).
     pub fn ai_ready(&self) -> bool {
+        if self.local_cli_ready() {
+            return true;
+        }
         self.settings.ai_enabled && !self.aibom.key.trim().is_empty() && self.settings.ai_verified == fingerprint(&self.aibom.key, &self.aibom.model)
     }
 
@@ -1220,6 +1230,10 @@ impl App {
         let tk = self.aibom_takeoff();
         if tk.measured.is_empty() {
             self.aibom.error = Some(self.nothing_yet());
+            return;
+        }
+        if self.local_cli_ready() {
+            self.aibom_ai_local_cli(tk);
             return;
         }
         let d = rule_draft(&tk);
@@ -1280,6 +1294,10 @@ impl App {
             self.aibom.error = Some(self.nothing_yet());
             return;
         }
+        if self.local_cli_ready() {
+            self.aibom_ai_local_cli(tk);
+            return;
+        }
         let start = rule_draft(&tk);
         let model = self.aibom.model.clone();
         let body = request_body(&tk, &start, &model, &self.aibom.extra);
@@ -1289,6 +1307,53 @@ impl App {
         self.aibom.error = None;
         self.aibom.info.clear();
         self.status = format!("{} ({})", t("Claude가 BOM 초안을 쓰는 중입니다...", "Claude is writing the BOM draft..."), model_name(&model));
+    }
+
+    /// Generate a BOM draft using the active local CLIs with role-based cross-check.
+    /// Measured drawing quantities are always preserved verbatim via `draft_from_ai`.
+    fn aibom_ai_local_cli(&mut self, tk: Takeoff) {
+        let active = self.aicli.active_kinds(&self.settings.cli);
+        let targets: Vec<(crate::aicli::CliKind, std::path::PathBuf)> = active
+            .into_iter()
+            .filter_map(|k| self.aicli.status[k.index()].detected_path.clone().map(|p| (k, p)))
+            .collect();
+        if targets.is_empty() {
+            self.aibom.error = Some(t("감지된 로컬 CLI가 없습니다.", "No local CLI detected.").into());
+            return;
+        }
+        let base = rule_draft(&tk);
+        let prompt = cli_bom_prompt(&tk, &base, &self.aibom.extra);
+        #[cfg(not(target_arch = "wasm32"))]
+        let replies: Vec<crate::aicli::CliReply> = {
+            let mut handles = Vec::new();
+            for (kind, exe) in targets {
+                let p = prompt.clone();
+                handles.push(std::thread::spawn(move || {
+                    crate::aicli::run_cli_blocking(kind, &exe, &p, std::time::Duration::from_secs(90))
+                }));
+            }
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        };
+        #[cfg(target_arch = "wasm32")]
+        let replies: Vec<crate::aicli::CliReply> = {
+            let _ = (targets, prompt);
+            vec![]
+        };
+        match build_cli_bom_draft(&replies, &tk) {
+            Ok(d) => {
+                self.aibom.info = format!("{} · {} {}", d.by, d.lines.len(), t("줄", "lines"));
+                self.status = format!("{} ({} {})", t("멀티 CLI가 BOM 초안을 작성했습니다", "Multi-CLI wrote the BOM draft"), d.lines.len(), t("줄", "lines"));
+                self.proj.bom_draft = Some(d);
+                self.aibom.error = None;
+                self.aibom.stale = false;
+                self.aibom.synced = None;
+                self.dirty = true;
+            }
+            Err(e) => {
+                self.aibom.error = Some(e.clone());
+                self.status = e;
+            }
+        }
     }
 
     /// Finish the AI setup: Anthropic checks the key and the model (free;
@@ -1901,4 +1966,90 @@ mod tests {
         let req = mock::LAST.lock().unwrap().to_lowercase();
         assert!(req.starts_with("post /v1/messages") && req.contains("x-api-key: test-key") && req.contains("anthropic-version: 2023-06-01") && req.contains("{\"hello\":1}"));
     }
+
+    #[test]
+    fn cli_bom_draft_preserves_measured_qty() {
+        let (p, j) = sample();
+        let tk = takeoff(&p, &j, None, true, true);
+        assert!(!tk.measured.is_empty());
+        let first = &tk.measured[0];
+        let json_payload = format!(
+            "```json\n{{\"title\":\"CLI BOM\",\"summary\":\"ok\",\"lines\":[{{\"key\":\"{}\",\"category\":\"{}\",\"item\":\"{}\",\"spec\":\"{}\",\"unit\":\"{}\",\"qty\":99999,\"unit_price\":1234,\"estimated\":false,\"basis\":\"tampered\"}}],\"notes\":[]}}\n```",
+            first.key, first.category, first.item, first.spec, first.unit
+        );
+        let replies = vec![
+            crate::aicli::CliReply {
+                kind: crate::aicli::CliKind::Claude,
+                ok: true,
+                text: json_payload,
+                error: String::new(),
+                elapsed_ms: 500,
+            },
+            crate::aicli::CliReply {
+                kind: crate::aicli::CliKind::Codex,
+                ok: true,
+                text: "Verified specs.".into(),
+                error: String::new(),
+                elapsed_ms: 400,
+            },
+        ];
+        let draft = build_cli_bom_draft(&replies, &tk).expect("draft built");
+        let restored = draft.lines.iter().find(|l| l.key == first.key).expect("measured line kept");
+        assert!((restored.qty - first.qty).abs() < 1e-6, "measured qty must be preserved verbatim");
+        assert!(draft.notes.iter().any(|n| n.contains("Claude CLI") && n.contains("Codex CLI")));
+    }
+}
+
+/// Build a compact prompt asking a local CLI for a JSON BOM draft.
+pub fn cli_bom_prompt(tk: &Takeoff, base: &BomDraft, extra: &str) -> String {
+    let lines = tk
+        .measured
+        .iter()
+        .take(40)
+        .map(|l| format!("- key={} item={} spec={} qty={} unit={}", l.key, l.item, l.spec, l.qty, l.unit))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "You are assisting PlanBOM with a Korean MEP BOM draft. Return ONLY a JSON object inside ```json ... ``` with keys: title, summary, lines (array of {{key, category, item, spec, unit, qty, unit_price, estimated, basis}}), notes (array of strings). Include missing installation accessories (hangers, insulation, dampers, sleeves, testing). Extra user notes: {extra}\nBase draft lines: {}\nMeasured items:\n{lines}",
+        base.lines.len()
+    )
+}
+
+/// Parse the best JSON BOM draft returned by local CLIs, run `draft_from_ai`
+/// (preserving measured drawing quantities verbatim), and attach participant notes.
+pub fn build_cli_bom_draft(replies: &[crate::aicli::CliReply], tk: &Takeoff) -> Result<BomDraft, String> {
+    let participants: Vec<&'static str> = replies
+        .iter()
+        .filter(|r| r.ok)
+        .map(|r| r.kind.name())
+        .collect();
+    if participants.is_empty() {
+        return Err(t(
+            "활성화된 CLI에서 유효한 BOM 초안 응답을 받지 못했습니다.",
+            "No valid BOM draft response from active CLIs.",
+        )
+        .into());
+    }
+    let parsed = replies
+        .iter()
+        .filter(|r| r.ok)
+        .find_map(|r| {
+            crate::aicli::extract_json_block(&r.text)
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .map(|v| (r.kind, v))
+        });
+    let (author, input) = parsed.ok_or_else(|| {
+        t(
+            "CLI 응답에서 JSON BOM 초안을 찾지 못했습니다.",
+            "Could not find a JSON BOM draft in the CLI responses.",
+        )
+        .to_string()
+    })?;
+    let mut draft = draft_from_ai(&input, tk, &format!("{} (multi-CLI)", author.name()));
+    draft.notes.push(format!(
+        "{}: {}",
+        t("참여/교차 검증 CLI", "Participating / cross-check CLIs"),
+        participants.join(" · ")
+    ));
+    Ok(draft)
 }

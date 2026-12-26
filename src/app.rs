@@ -356,6 +356,10 @@ pub struct App {
     pub room_tags: crate::tags::RoomTags,
     /// Options window.
     pub options: crate::options::OptionsUi,
+    /// Multi-AI CLI state (Claude, Codex, Antigravity).
+    pub aicli: crate::aicli::CliState,
+    /// Multi-AI CLI task automation window.
+    pub aiauto: crate::aiauto::AiAutoUi,
     /// Linked Navisworks models: the files as they were read, and what is shown of them
     pub nw: crate::nwlink::NwCache,
     pub nwv: crate::nwview::NwView,
@@ -455,6 +459,8 @@ impl App {
             dxf: Default::default(),
             room_tags: Default::default(),
             options: Default::default(),
+            aicli: Default::default(),
+            aiauto: Default::default(),
             nw: Default::default(),
             nwv: Default::default(),
             nwui: Default::default(),

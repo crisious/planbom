@@ -4,6 +4,8 @@
 //! a live 3D view and quantity (bill of materials) schedules.
 
 mod aibom;
+mod aiauto;
+mod aicli;
 mod airflow;
 mod app;
 mod array;

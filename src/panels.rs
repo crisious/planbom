@@ -1231,6 +1231,7 @@ impl App {
         self.start_window(ctx);
         self.schedule_window(ctx);
         self.aibom_window(ctx);
+        self.aiauto_window(ctx);
         self.options_window(ctx);
         self.cad_windows(ctx);
         self.cad_qty_window(ctx);

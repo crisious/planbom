@@ -45,12 +45,25 @@ impl App {
         let mut english = is_english();
         let mut verify = false;
         let mut close = false;
-        let before = (self.settings.show_start, self.settings.bom_prices, self.settings.bom_arch, self.settings.ai_enabled, self.aibom.remember, self.aibom.model.clone());
+        let before = (
+            self.settings.show_start,
+            self.settings.bom_prices,
+            self.settings.bom_arch,
+            self.settings.ai_enabled,
+            self.settings.ai_mode,
+            self.settings.cli.clone(),
+            self.aibom.remember,
+            self.aibom.model.clone(),
+        );
+        self.aicli.ensure_detected(&self.settings.cli);
+        self.aicli.poll();
         let checked = !self.aibom.key.trim().is_empty() && self.settings.ai_verified == fingerprint(&self.aibom.key, &self.aibom.model);
         let verifying = self.aibom.verify.is_some();
         let focus_ai = self.options.focus_ai;
+        let mut probe_target: Option<Option<crate::aicli::CliKind>> = None;
+        let mut open_aiauto = false;
         let scr = ctx.screen_rect();
-        let (settings, ai) = (&mut self.settings, &mut self.aibom);
+        let (settings, ai, aicli) = (&mut self.settings, &mut self.aibom, &mut self.aicli);
         egui::Window::new(t("환경 설정", "Options"))
             .id(egui::Id::new("options_win"))
             .open(&mut open)
@@ -80,6 +93,51 @@ impl App {
                         let r = ui.checkbox(&mut settings.bom_prices, t("빈 단가는 예시 단가로 채우기", "Fill empty prices with example prices"));
                         marks.push(("opt_bom_prices", r.rect));
                         ui.checkbox(&mut settings.bom_arch, t("건축 품목(벽·문·창·기둥) 포함", "Include architectural items (walls, doors, windows, columns)"));
+                    });
+                });
+                section(ui, t("멀티 AI CLI 연동 (Claude · Codex · Antigravity)", "Multi-AI CLI (Claude · Codex · Antigravity)"), focus_ai, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(t("AI 연결 방식", "AI connection mode"));
+                        ui.radio_value(&mut settings.ai_mode, crate::aicli::AiMode::LocalCli, t("로컬 CLI 멀티 에이전트", "Local CLI multi-agent"));
+                        ui.radio_value(&mut settings.ai_mode, crate::aicli::AiMode::ApiKey, t("Claude API 키", "Claude API key"));
+                    });
+                    ui.add_space(2.0);
+                    egui::Grid::new("opt_cli_grid").num_columns(4).spacing([8.0, 5.0]).show(ui, |ui| {
+                        for kind in crate::aicli::CliKind::ALL {
+                            let i = kind.index();
+                            let st = &aicli.status[i];
+                            ui.checkbox(&mut settings.cli[i].enabled, kind.name());
+                            ui.add(egui::TextEdit::singleline(&mut settings.cli[i].path).hint_text(t("자동 탐색", "auto-detect")).desired_width(210.0));
+                            let status_txt = if aicli.probing[i] {
+                                t("확인 중...", "Checking...").to_string()
+                            } else if let Some(true) = st.ok {
+                                format!("✔ {}", st.version.as_deref().unwrap_or(t("연결됨", "OK")))
+                            } else if st.detected_path.is_some() {
+                                t("감지됨", "Found").to_string()
+                            } else {
+                                t("미감지", "Missing").to_string()
+                            };
+                            let status_col = match st.ok {
+                                Some(true) => OK,
+                                Some(false) => BAD,
+                                None if st.detected_path.is_some() => theme::TEXT,
+                                None => theme::TEXT_DIM,
+                            };
+                            ui.label(RichText::new(status_txt).color(status_col).small());
+                            if ui.add_enabled(!aicli.probing[i], egui::Button::new(t("확인", "Test"))).clicked() {
+                                probe_target = Some(Some(kind));
+                            }
+                            ui.end_row();
+                        }
+                    });
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!aicli.any_probing(), egui::Button::new(t("3종 일괄 확인", "Test all 3"))).clicked() {
+                            probe_target = Some(None);
+                        }
+                        if ui.button(t("AI 작업 자동화 열기", "Open AI Automation")).clicked() {
+                            open_aiauto = true;
+                        }
                     });
                 });
                 section(ui, t("AI BOM 초안 (선택 사항)", "AI BOM draft (optional)"), focus_ai, |ui| {
@@ -159,7 +217,16 @@ impl App {
         if english != is_english() {
             self.toggle_language();
         }
-        let after = (self.settings.show_start, self.settings.bom_prices, self.settings.bom_arch, self.settings.ai_enabled, self.aibom.remember, self.aibom.model.clone());
+        let after = (
+            self.settings.show_start,
+            self.settings.bom_prices,
+            self.settings.bom_arch,
+            self.settings.ai_enabled,
+            self.settings.ai_mode,
+            self.settings.cli.clone(),
+            self.aibom.remember,
+            self.aibom.model.clone(),
+        );
         if after != before {
             // new defaults for the next BOM draft
             if (after.1, after.2) != (before.1, before.2) {
@@ -175,6 +242,12 @@ impl App {
                 self.settings.ai_key = self.aibom.key.trim().to_string();
             }
             self.save_settings();
+        }
+        if let Some(target) = probe_target {
+            self.aicli.start_probe(&self.settings.cli, target, ctx);
+        }
+        if open_aiauto {
+            self.open_aiauto();
         }
         if verify {
             self.ai_verify();

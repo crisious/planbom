@@ -138,6 +138,10 @@ pub struct Settings {
     pub ai_key: String,
     pub ai_remember: bool,
     pub ai_verified: String,
+    /// AI connection mode: local multi-CLI (Claude/Codex/Antigravity) or API key
+    pub ai_mode: crate::aicli::AiMode,
+    /// Per-CLI configuration (Claude, Codex, Antigravity)
+    pub cli: [crate::aicli::CliConfig; 3],
 }
 
 impl Default for Settings {
@@ -158,6 +162,8 @@ impl Default for Settings {
             // the key is only written to disk when the person asks for it
             ai_remember: false,
             ai_verified: String::new(),
+            ai_mode: crate::aicli::AiMode::LocalCli,
+            cli: Default::default(),
         }
     }
 }
