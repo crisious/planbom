@@ -62,3 +62,10 @@ cargo build --release
 - **7 大 BIM 质量门禁**：从空间完整性、MEP 连通性、3D 碰撞、风管流速、水力计算、桥架/BWO 与 IFC4 往返一致性/预算进行 0–100 评分
 - **PlanScript 高级宏**：`ZONE_FLOOR`、`AUTO_TERMINALS`、`AUTO_MEP_SYSTEM`、`AUTO_SLEEVES`
 - **沙盒 MCP 与批处理 CLI**：`--mcp-sandbox <dir>` 隔离桥接与 `--auto-bim <brief.json> --out <dir>` 无头 9 项交付包生成
+
+## Wave 5 Grade-A 自主 BIM 与交付包功能
+
+- **矢量 PDF 施工图与系统图（`src/pdfplot.rs`）**：纯 Rust PDF 1.4 矢量引擎生成多页图纸（平面图、系统图、明细表、图例）
+- **预制管段/消防/抗震算量与 C3R（`src/fabspool.rs`, `src/kestimate.rs`）**：定尺分段、管件、`spool-schedule.csv`、防火阀（FD）与抗震支架单价联动
+- **NWD/IFC Tie-In 与链接碰撞验证**：既有设备避障 Tie-In 自动布线及 Gate 3 链接模型 `0` 碰撞校验
+- **Grade-A 多层自主 BIM（`--auto-bim`）**：`AUTOSIZE DUCT`/桥架压降自动修正、`agent-trace.jsonl` 审计轨迹与单一 `delivery-package.zip` 打包

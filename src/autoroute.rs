@@ -289,6 +289,285 @@ pub fn autoroute_level_trays(proj: &mut Project, level: usize, z: f32) -> usize 
 }
 
 // ---------------------------------------------------------------------------
+// Phase 4: Brownfield NWD/IFC Tie-In auto-routing
+// ---------------------------------------------------------------------------
+
+/// MEP service kind for brownfield Tie-In routing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TieInKind {
+    Duct,
+    Pipe,
+    Tray,
+}
+
+/// Target connection point on an existing/linked NWD or IFC service.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TieInPoint {
+    pub name: String,
+    pub kind: TieInKind,
+    pub level: usize,
+    pub x_mm: f32,
+    pub y_mm: f32,
+    pub elev_mm: f32,
+    pub size_mm: f32,
+}
+
+fn seg_hits_aabb_2d(a: P2, b: P2, min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> bool {
+    let steps = 32;
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let p = a.lerp(b, t);
+        if p.x >= min_x && p.x <= max_x && p.y >= min_y && p.y <= max_y {
+            return true;
+        }
+    }
+    false
+}
+
+/// Find the closest compatible MEP trunk/terminal/equipment on `target.level`
+/// and route an orthogonal path to `target`, detouring around project columns/walls
+/// and inflated `external_obstacles` (`[min, max]` 3D AABBs in mm).
+/// Returns the number of generated segments.
+pub fn route_tie_in(
+    proj: &mut Project,
+    target: &TieInPoint,
+    external_obstacles: &[([f32; 3], [f32; 3])],
+    clearance_mm: f32,
+) -> Result<usize, String> {
+    let dst = p2(target.x_mm, target.y_mm);
+    let clearance = clearance_mm.max(0.0);
+    let half_size = (target.size_mm * 0.5).max(25.0);
+    let z_lo = target.elev_mm - half_size - clearance;
+    let z_hi = target.elev_mm + half_size + clearance;
+
+    // 1. Find nearest compatible anchor on target.level
+    let mut best: Option<(f32, P2)> = None;
+    for e in &proj.elements {
+        if e.level != target.level {
+            continue;
+        }
+        let candidate = match (target.kind, &e.kind) {
+            (TieInKind::Duct, Kind::Duct { a, b, .. }) => Some(seg_closest(dst, *a, *b).0),
+            (TieInKind::Duct, Kind::Terminal { p, .. }) => Some(*p),
+            (TieInKind::Duct, Kind::Equip { p, .. }) => Some(*p),
+            (TieInKind::Pipe, Kind::Pipe { a, b, .. }) => Some(seg_closest(dst, *a, *b).0),
+            (TieInKind::Pipe, Kind::Sprinkler { p, .. }) => Some(*p),
+            (TieInKind::Pipe, Kind::Terminal { p, .. }) => Some(*p),
+            (TieInKind::Pipe, Kind::Equip { p, .. }) => Some(*p),
+            (TieInKind::Tray, Kind::Tray { a, b, .. }) => Some(seg_closest(dst, *a, *b).0),
+            (TieInKind::Tray, Kind::Light { p, .. }) => Some(*p),
+            (TieInKind::Tray, Kind::Panel { p, .. }) => Some(*p),
+            (TieInKind::Tray, Kind::Equip { p, .. }) => Some(*p),
+            _ => None,
+        };
+        if let Some(p) = candidate {
+            let d = p.dist(dst);
+            if best.map_or(true, |(bd, _)| d < bd) {
+                best = Some((d, p));
+            }
+        }
+    }
+
+    let Some((_, src)) = best else {
+        return Err(format!(
+            "No compatible {:?} anchor found on level {} for Tie-In '{}'",
+            target.kind, target.level, target.name
+        ));
+    };
+
+    // 2. Collect inflated 2D obstacles (project columns/walls + Z-overlapping external AABBs)
+    let mut boxes: Vec<(f32, f32, f32, f32)> = Vec::new();
+    let pad = half_size + clearance;
+    for e in &proj.elements {
+        if e.level != target.level {
+            continue;
+        }
+        match &e.kind {
+            Kind::Column { p, w, d, .. } => {
+                boxes.push((
+                    p.x - w * 0.5 - pad,
+                    p.y - d * 0.5 - pad,
+                    p.x + w * 0.5 + pad,
+                    p.y + d * 0.5 + pad,
+                ));
+            }
+            Kind::Wall { a, b, t, .. } => {
+                let min_x = a.x.min(b.x) - t * 0.5 - pad;
+                let max_x = a.x.max(b.x) + t * 0.5 + pad;
+                let min_y = a.y.min(b.y) - t * 0.5 - pad;
+                let max_y = a.y.max(b.y) + t * 0.5 + pad;
+                boxes.push((min_x, min_y, max_x, max_y));
+            }
+            _ => {}
+        }
+    }
+    for (mn, mx) in external_obstacles {
+        let min_z = mn[2].min(mx[2]);
+        let max_z = mn[2].max(mx[2]);
+        if max_z < z_lo || min_z > z_hi {
+            continue;
+        }
+        let min_x = mn[0].min(mx[0]) - pad;
+        let max_x = mn[0].max(mx[0]) + pad;
+        let min_y = mn[1].min(mx[1]) - pad;
+        let max_y = mn[1].max(mx[1]) + pad;
+        boxes.push((min_x, min_y, max_x, max_y));
+    }
+
+    let blocked = |a: P2, b: P2| -> bool {
+        boxes
+            .iter()
+            .any(|&(lx, ly, hx, hy)| seg_hits_aabb_2d(a, b, lx, ly, hx, hy))
+    };
+
+    // 3. Build orthogonal path avoiding all obstacles
+    let mut path: Option<Vec<(P2, P2)>> = None;
+
+    // Try direct segment if already axis-aligned
+    if (src.x - dst.x).abs() < 1.0 || (src.y - dst.y).abs() < 1.0 {
+        if !blocked(src, dst) {
+            path = Some(vec![(src, dst)]);
+        }
+    }
+
+    // Try L-shapes
+    if path.is_none() {
+        for mid in [p2(dst.x, src.y), p2(src.x, dst.y)] {
+            if !blocked(src, mid) && !blocked(mid, dst) {
+                let mut segs = Vec::new();
+                if src.dist(mid) > 1.0 {
+                    segs.push((src, mid));
+                }
+                if mid.dist(dst) > 1.0 {
+                    segs.push((mid, dst));
+                }
+                if !segs.is_empty() {
+                    path = Some(segs);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Try Z-detours with expanding offsets along Y and X
+    if path.is_none() {
+        let mut offsets: Vec<f32> = Vec::new();
+        for step in [600.0, 1200.0, 2000.0, 3000.0, 4500.0, 6000.0] {
+            offsets.push(step);
+            offsets.push(-step);
+        }
+        for &(_, ly, _, hy) in &boxes {
+            offsets.push(hy + 150.0 - src.y);
+            offsets.push(ly - 150.0 - src.y);
+        }
+        for off in offsets {
+            let y_det = src.y + off;
+            let p1 = p2(src.x, y_det);
+            let p2_pt = p2(dst.x, y_det);
+            if !blocked(src, p1) && !blocked(p1, p2_pt) && !blocked(p2_pt, dst) {
+                let mut segs = Vec::new();
+                if src.dist(p1) > 1.0 {
+                    segs.push((src, p1));
+                }
+                if p1.dist(p2_pt) > 1.0 {
+                    segs.push((p1, p2_pt));
+                }
+                if p2_pt.dist(dst) > 1.0 {
+                    segs.push((p2_pt, dst));
+                }
+                if !segs.is_empty() {
+                    path = Some(segs);
+                    break;
+                }
+            }
+        }
+    }
+
+    if path.is_none() {
+        let mut offsets: Vec<f32> = Vec::new();
+        for step in [600.0, 1200.0, 2000.0, 3000.0, 4500.0, 6000.0] {
+            offsets.push(step);
+            offsets.push(-step);
+        }
+        for &(lx, _, hx, _) in &boxes {
+            offsets.push(hx + 150.0 - src.x);
+            offsets.push(lx - 150.0 - src.x);
+        }
+        for off in offsets {
+            let x_det = src.x + off;
+            let p1 = p2(x_det, src.y);
+            let p2_pt = p2(x_det, dst.y);
+            if !blocked(src, p1) && !blocked(p1, p2_pt) && !blocked(p2_pt, dst) {
+                let mut segs = Vec::new();
+                if src.dist(p1) > 1.0 {
+                    segs.push((src, p1));
+                }
+                if p1.dist(p2_pt) > 1.0 {
+                    segs.push((p1, p2_pt));
+                }
+                if p2_pt.dist(dst) > 1.0 {
+                    segs.push((p2_pt, dst));
+                }
+                if !segs.is_empty() {
+                    path = Some(segs);
+                    break;
+                }
+            }
+        }
+    }
+
+    let segs = path.ok_or_else(|| {
+        format!(
+            "Failed to find collision-free Tie-In path to '{}' ({:.0},{:.0},{:.0})",
+            target.name, target.x_mm, target.y_mm, target.elev_mm
+        )
+    })?;
+
+    // 4. Emit elements into project
+    let note = format!("TIE_IN:{}", target.name);
+    let mut created = 0usize;
+    for (a, b) in segs {
+        if a.dist(b) <= 1.0 {
+            continue;
+        }
+        let id = proj.new_id();
+        let kind = match target.kind {
+            TieInKind::Duct => Kind::Duct {
+                a,
+                b,
+                w: target.size_mm.max(150.0),
+                h: (target.size_mm * 0.6).max(150.0),
+                z: target.elev_mm,
+                sys: DuctSys::Supply,
+            },
+            TieInKind::Pipe => Kind::Pipe {
+                a,
+                b,
+                dia: target.size_mm.max(25.0),
+                z: target.elev_mm,
+                sys: PipeSys::ColdWater,
+            },
+            TieInKind::Tray => Kind::Tray {
+                a,
+                b,
+                w: target.size_mm.max(150.0),
+                h: 100.0,
+                z: target.elev_mm,
+            },
+        };
+        proj.elements.push(Element {
+            id,
+            level: target.level,
+            kind,
+            mark: target.name.clone(),
+            note: note.clone(),
+        });
+        created += 1;
+    }
+    Ok(created)
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
@@ -361,5 +640,51 @@ mod tests {
         let sm = sheet_metal_summary(&proj);
         assert_eq!(sm.duct_count, n);
         assert!(sm.total_weight_kg > 0.0);
+    }
+
+    #[test]
+    fn route_tie_in_detours_around_external_obstacle_with_zero_intersections() {
+        let mut proj = Project::blank();
+        let eq_id = proj.new_id();
+        proj.elements.push(Element {
+            id: eq_id,
+            level: 0,
+            kind: Kind::Equip {
+                p: p2(0.0, 0.0),
+                w: 800.0,
+                d: 600.0,
+                h: 1000.0,
+                rot: 0.0,
+                et: EquipType::Pump,
+                name: "P-1".into(),
+            },
+            mark: "P-1".into(),
+            note: String::new(),
+        });
+
+        let target = TieInPoint {
+            name: "EX-TIE-1".into(),
+            kind: TieInKind::Pipe,
+            level: 0,
+            x_mm: 5000.0,
+            y_mm: 0.0,
+            elev_mm: 2800.0,
+            size_mm: 100.0,
+        };
+        let obstacles = [([2000.0, -500.0, 2400.0], [3000.0, 500.0, 3200.0])];
+        let count = route_tie_in(&mut proj, &target, &obstacles, 100.0)
+            .expect("should route detour around obstacle");
+        assert!(count >= 3, "expected Z-detour with >= 3 segments, got {count}");
+
+        for e in &proj.elements {
+            if let Kind::Pipe { a, b, .. } = &e.kind {
+                for (mn, mx) in &obstacles {
+                    assert!(
+                        !seg_hits_aabb_2d(*a, *b, mn[0], mn[1], mx[0], mx[1]),
+                        "generated tie-in segment ({a:?} -> {b:?}) intersects obstacle"
+                    );
+                }
+            }
+        }
     }
 }

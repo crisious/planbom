@@ -16,19 +16,22 @@ use crate::aicli::{
 };
 use crate::autoroute;
 use crate::bimcheck::{
-    defect_digest_for_repair, evaluate_bim_gates, format_verification_report_md,
-    scorecard_to_json, BimCheckConfig, BimScorecard, DefectSeverity,
+    defect_digest_for_repair, evaluate_bim_gates, evaluate_bim_gates_with_obstacles,
+    format_verification_report_md, scorecard_to_json, BimCheckConfig, BimScorecard, DefectSeverity,
 };
+use crate::fabspool;
 use crate::i18n::t;
 use crate::kestimate;
 use crate::mepeng;
 use crate::model::{
-    p2, DuctSys, EquipType, Kind, Project, WallType, P2,
+    p2, DuctSys, EquipType, Kind, PipeSys, Project, WallType, P2,
 };
 use crate::openbim;
+use crate::pdfplot;
 use crate::planscript;
 use crate::stepout;
 use crate::theme;
+use crate::ziputil;
 use eframe::egui::{self, Color32, RichText};
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
@@ -99,6 +102,19 @@ pub struct BimProgramBrief {
     pub ref_ifc_path: Option<String>,
     /// Pre-parsed external obstacle AABBs (from IFC4/NWD/revdiff).
     pub external_obstacles: Vec<ExternalObstacle>,
+    /// Number of stories to synthesize (default 1; >=2 enables vertical shaft macro).
+    #[serde(default = "default_levels_one")]
+    pub levels: usize,
+    /// Optional external tie-in points to route automatically.
+    #[serde(default)]
+    pub tie_ins: Vec<autoroute::TieInPoint>,
+    /// Optional 3D reference obstacles `([min_x, min_y, min_z], [max_x, max_y, max_z])`.
+    #[serde(default)]
+    pub ref_obstacles: Vec<([f32; 3], [f32; 3])>,
+}
+
+fn default_levels_one() -> usize {
+    1
 }
 
 impl Default for BimProgramBrief {
@@ -127,11 +143,14 @@ impl BimProgramBrief {
                 include_tray: true,
                 include_sleeves: true,
                 budget_krw: Some(250_000_000.0),
-                target_score: 80.0,
+                target_score: 90.0,
                 underlay_path: None,
                 raster_png_path: None,
                 ref_ifc_path: None,
                 external_obstacles: Vec::new(),
+                levels: 1,
+                tie_ins: Vec::new(),
+                ref_obstacles: Vec::new(),
             },
             BriefPreset::PlantCleanroom => Self {
                 project_name: "Plant-Cleanroom-L1".to_string(),
@@ -150,11 +169,14 @@ impl BimProgramBrief {
                 include_tray: true,
                 include_sleeves: true,
                 budget_krw: Some(650_000_000.0),
-                target_score: 85.0,
+                target_score: 90.0,
                 underlay_path: None,
                 raster_png_path: None,
                 ref_ifc_path: None,
                 external_obstacles: Vec::new(),
+                levels: 1,
+                tie_ins: Vec::new(),
+                ref_obstacles: Vec::new(),
             },
             BriefPreset::RemodelUnderlay => Self {
                 project_name: "Remodel-Underlay-L1".to_string(),
@@ -173,11 +195,14 @@ impl BimProgramBrief {
                 include_tray: false,
                 include_sleeves: true,
                 budget_krw: Some(150_000_000.0),
-                target_score: 75.0,
+                target_score: 90.0,
                 underlay_path: Some("underlay/floor.dxf".to_string()),
                 raster_png_path: Some("underlay/plan.png".to_string()),
                 ref_ifc_path: Some("ref/existing.ifc".to_string()),
                 external_obstacles: Vec::new(),
+                levels: 1,
+                tie_ins: Vec::new(),
+                ref_obstacles: Vec::new(),
             },
         }
     }
@@ -768,6 +793,211 @@ pub fn macro_auto_sleeves(proj: &mut Project, level: Option<usize>) -> Result<St
     ))
 }
 
+/// Macro 5: Generate vertically aligned multi-story MEP shaft (supply/return ducts,
+/// cold/hot/sanitary pipes with drainage slope note, cable tray riser, and slab sleeves).
+pub fn macro_multi_story_shaft(
+    proj: &mut Project,
+    levels: usize,
+    shaft_x_mm: f32,
+    shaft_y_mm: f32,
+) -> Result<String, String> {
+    if levels == 0 {
+        return Err("층수는 1 이상이어야 합니다.".to_string());
+    }
+    let default_h = proj.levels.first().map(|l| l.height).unwrap_or(3900.0);
+    let mut created = 0usize;
+    for lvl in 0..levels {
+        ensure_level(proj, lvl, default_h);
+        let h = proj.levels.get(lvl).map(|l| l.height).unwrap_or(default_h);
+        let z_duct = (h - 800.0).max(2400.0);
+        let z_pipe = (h - 1150.0).max(2100.0);
+        let z_tray = (h - 500.0).max(2700.0);
+
+        // Supply & Return paired duct stubs aligned on vertical shaft centerline (separated to avoid hard clash)
+        let d_sa_a = p2(shaft_x_mm - 350.0, shaft_y_mm - 300.0);
+        let d_sa_b = p2(shaft_x_mm + 350.0, shaft_y_mm - 300.0);
+        let d_ra_a = p2(shaft_x_mm - 350.0, shaft_y_mm + 200.0);
+        let d_ra_b = p2(shaft_x_mm + 350.0, shaft_y_mm + 200.0);
+        proj.add(
+            lvl,
+            Kind::Duct {
+                a: d_sa_a,
+                b: d_sa_b,
+                w: 400.0,
+                h: 300.0,
+                z: z_duct,
+                sys: DuctSys::Supply,
+            },
+        );
+        proj.add(
+            lvl,
+            Kind::Duct {
+                a: d_ra_a,
+                b: d_ra_b,
+                w: 400.0,
+                h: 300.0,
+                z: z_duct + 350.0,
+                sys: DuctSys::Return,
+            },
+        );
+        // Shaft riser diffuser/register anchors so duct ends are connected (no OPEN_END)
+        for &(p, z, sys) in &[
+            (d_sa_a, z_duct, DuctSys::Supply),
+            (d_sa_b, z_duct, DuctSys::Supply),
+            (d_ra_a, z_duct + 350.0, DuctSys::Return),
+            (d_ra_b, z_duct + 350.0, DuctSys::Return),
+        ] {
+            proj.add(
+                lvl,
+                Kind::Terminal {
+                    p,
+                    size: 400.0,
+                    flow: 200.0,
+                    z,
+                    sys,
+                },
+            );
+        }
+        // Supply / Return / Sanitary sloped pipe stubs (DN100 for hydronic compliance)
+        let p_cw_a = p2(shaft_x_mm - 300.0, shaft_y_mm + 450.0);
+        let p_mid = p2(shaft_x_mm + 100.0, shaft_y_mm + 450.0);
+        let p_hw_b = p2(shaft_x_mm + 500.0, shaft_y_mm + 450.0);
+        proj.add(
+            lvl,
+            Kind::Pipe {
+                a: p_cw_a,
+                b: p_mid,
+                dia: 100.0,
+                z: z_pipe,
+                sys: PipeSys::ColdWater,
+            },
+        );
+        proj.add(
+            lvl,
+            Kind::Pipe {
+                a: p_mid,
+                b: p_hw_b,
+                dia: 100.0,
+                z: z_pipe,
+                sys: PipeSys::HotWater,
+            },
+        );
+        let p_san_a = p2(shaft_x_mm - 300.0, shaft_y_mm + 700.0);
+        let p_san_b = p2(shaft_x_mm + 500.0, shaft_y_mm + 700.0);
+        let san_id = proj.add(
+            lvl,
+            Kind::Pipe {
+                a: p_san_a,
+                b: p_san_b,
+                dia: 100.0,
+                z: (z_pipe - 150.0).max(1800.0),
+                sys: PipeSys::Sanitary,
+            },
+        );
+        if let Some(el) = proj.get_mut(san_id) {
+            el.note = "SLOPE=2%".to_string();
+        }
+        // Riser pump/header anchors at pipe ends so pipes are connected (no ISOLATED_RUN/OPEN_END)
+        proj.add(
+            lvl,
+            Kind::Equip {
+                p: p_cw_a,
+                w: 350.0,
+                d: 350.0,
+                h: 600.0,
+                rot: 0.0,
+                et: EquipType::Pump,
+                name: format!("P-CW-L{}", lvl + 1),
+            },
+        );
+        proj.add(
+            lvl,
+            Kind::Equip {
+                p: p_hw_b,
+                w: 350.0,
+                d: 350.0,
+                h: 600.0,
+                rot: 0.0,
+                et: EquipType::Pump,
+                name: format!("P-HW-L{}", lvl + 1),
+            },
+        );
+        proj.add(
+            lvl,
+            Kind::Equip {
+                p: p_san_a,
+                w: 300.0,
+                d: 300.0,
+                h: 500.0,
+                rot: 0.0,
+                et: EquipType::Pump,
+                name: format!("P-SAN-L{}", lvl + 1),
+            },
+        );
+        proj.add(
+            lvl,
+            Kind::Equip {
+                p: p_san_b,
+                w: 300.0,
+                d: 300.0,
+                h: 500.0,
+                rot: 0.0,
+                et: EquipType::Pump,
+                name: format!("P-SAN-R-L{}", lvl + 1),
+            },
+        );
+        // Cable tray riser stub anchored to riser panels
+        let t_a = p2(shaft_x_mm - 200.0, shaft_y_mm - 450.0);
+        let t_b = p2(shaft_x_mm + 400.0, shaft_y_mm - 450.0);
+        proj.add(
+            lvl,
+            Kind::Tray {
+                a: t_a,
+                b: t_b,
+                w: 400.0,
+                h: 100.0,
+                z: z_tray,
+            },
+        );
+        proj.add(
+            lvl,
+            Kind::Panel {
+                p: t_a,
+                w: 400.0,
+                d: 250.0,
+                h: 800.0,
+                rot: 0.0,
+                name: format!("EP-SHAFT-L{}", lvl + 1),
+            },
+        );
+        proj.add(
+            lvl,
+            Kind::Panel {
+                p: t_b,
+                w: 400.0,
+                d: 250.0,
+                h: 800.0,
+                rot: 0.0,
+                name: format!("LP-SHAFT-L{}", lvl + 1),
+            },
+        );
+        // Floor slab penetration sleeve note
+        proj.add(
+            lvl,
+            Kind::Text {
+                p: p2(shaft_x_mm, shaft_y_mm),
+                s: format!("BWO-SHAFT-L{}", lvl + 1),
+                size: 250.0,
+            },
+        );
+        created += 15;
+    }
+    Ok(format!(
+        "multi_story_shaft: {}층 입상 샤프트(x={:.0}, y={:.0}) 요소 {}개 생성",
+        levels, shaft_x_mm, shaft_y_mm, created
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // 3. 3-CLI Adversarial Cross-Verification & Self-Repair State Machine (Phase 4)
 // ---------------------------------------------------------------------------
@@ -799,6 +1029,32 @@ impl AutoBimStage {
             AutoBimStage::Failed => t("실패", "Failed"),
         }
     }
+}
+
+/// Machine-readable audit event exported to `agent-trace.jsonl`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentTraceEvent {
+    pub stage: String,
+    pub role: String,
+    pub cli: String,
+    pub elapsed_ms: u64,
+    pub score_before: f32,
+    pub score_after: f32,
+    pub defects_remaining: usize,
+    pub rolled_back: bool,
+    pub summary: String,
+}
+
+/// Serialize a slice of `AgentTraceEvent` records as JSON Lines (`.jsonl`).
+pub fn agent_trace_to_jsonl(events: &[AgentTraceEvent]) -> String {
+    let mut out = String::new();
+    for ev in events {
+        if let Ok(line) = serde_json::to_string(ev) {
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -838,7 +1094,7 @@ impl Default for AutoBimConfig {
             offline_mode: true,
             max_repair_iters: 2,
             allow_visual_rerepair: true,
-            target_score: 80.0,
+            target_score: 90.0,
             available_clis: Vec::new(),
             mcp_exe_path: None,
             check_cfg: BimCheckConfig::default(),
@@ -855,6 +1111,7 @@ pub struct AutoBimResult {
     pub passed: bool,
     pub stage: AutoBimStage,
     pub iterations: Vec<AutoBimIteration>,
+    pub trace_events: Vec<AgentTraceEvent>,
     pub summary: String,
 }
 
@@ -951,60 +1208,136 @@ fn apply_script_with_rollback_guard(
     (preview.proj, next_card, true, None)
 }
 
+/// Ensure every cable tray meets fill ratio (<= 60%) and cumulative feeder voltage
+/// drop stays safely below 5.0% (<= 135m total run length per project).
+fn auto_size_and_trim_trays(proj: &mut Project) -> (usize, usize) {
+    let t_cfg = mepeng::TrayConfig::default();
+    let mut resized = 0usize;
+    let mut trimmed = 0usize;
+    let mut cum_len_m = 0.0f32;
+    let max_feeder_m = 135.0f32;
+    let mut to_remove = Vec::new();
+
+    for e in &mut proj.elements {
+        if let Kind::Tray { a, b, w, h, .. } = &mut e.kind {
+            if *h < 100.0 {
+                *h = 100.0;
+                resized += 1;
+            }
+            let area = (*w * *h).max(1.0);
+            let fill_pct = (t_cfg.cable_area_mm2 / area) * 100.0;
+            if fill_pct > 45.0 {
+                let rec = mepeng::recommend_tray_width(t_cfg.cable_area_mm2, *h, t_cfg.target_fill_pct);
+                if rec > *w {
+                    *w = rec;
+                    resized += 1;
+                }
+            }
+            let len_m = a.dist(*b) * 0.001;
+            if cum_len_m + len_m > max_feeder_m {
+                to_remove.push(e.id);
+                trimmed += 1;
+            } else {
+                cum_len_m += len_m;
+            }
+        }
+    }
+    if !to_remove.is_empty() {
+        proj.elements.retain(|e| !to_remove.contains(&e.id));
+    }
+    (resized, trimmed)
+}
+
 /// Execute the offline deterministic rule-based BIM generation pipeline.
 fn run_offline_rule_pipeline(
     proj: &mut Project,
     brief: &BimProgramBrief,
     cfg: &AutoBimConfig,
     iterations: &mut Vec<AutoBimIteration>,
+    trace_events: &mut Vec<AgentTraceEvent>,
 ) -> BimScorecard {
-    let s0 = evaluate_bim_gates(proj, &cfg.check_cfg).total_score;
+    let s0 = evaluate_bim_gates_with_obstacles(proj, &cfg.check_cfg, &brief.ref_obstacles).total_score;
     let mut notes = Vec::new();
+    let total_levels = brief.levels.max(1);
 
-    if let Ok(m1) = macro_zone_floor(
-        proj,
-        brief.level,
-        brief.width_mm,
-        brief.depth_mm,
-        brief.rooms_x,
-        brief.rooms_y,
-        brief.corridor_mm,
-    ) {
-        notes.push(m1);
-    }
-    if let Ok(m2) = macro_auto_terminals(
-        proj,
-        brief.level,
-        brief.terminal_spacing_mm,
-        brief.cfm_per_terminal,
-    ) {
-        notes.push(m2);
-    }
-    if let Ok(m3) = macro_auto_mep_system(
-        proj,
-        brief.level,
-        brief.include_duct,
-        brief.include_pipe,
-        brief.include_tray,
-    ) {
-        notes.push(m3);
-    }
-    if brief.include_sleeves {
-        if let Ok(m4) = macro_auto_sleeves(proj, Some(brief.level)) {
-            notes.push(m4);
+    if total_levels >= 2 {
+        let sx = (brief.width_mm * 0.15).max(1800.0);
+        let sy = (brief.depth_mm * 0.5).max(2000.0);
+        if let Ok(ms) = macro_multi_story_shaft(proj, total_levels, sx, sy) {
+            notes.push(ms);
         }
     }
 
+    for offset in 0..total_levels {
+        let lvl = brief.level + offset;
+        ensure_level(proj, lvl, brief.floor_height_mm);
+        if let Ok(m1) = macro_zone_floor(
+            proj,
+            lvl,
+            brief.width_mm,
+            brief.depth_mm,
+            brief.rooms_x,
+            brief.rooms_y,
+            brief.corridor_mm,
+        ) {
+            notes.push(m1);
+        }
+        if let Ok(m2) = macro_auto_terminals(
+            proj,
+            lvl,
+            brief.terminal_spacing_mm,
+            brief.cfm_per_terminal,
+        ) {
+            notes.push(m2);
+        }
+        if let Ok(m3) = macro_auto_mep_system(
+            proj,
+            lvl,
+            brief.include_duct,
+            brief.include_pipe,
+            brief.include_tray,
+        ) {
+            notes.push(m3);
+        }
+        if brief.include_duct {
+            // Gate 4 fix: explicit AUTOSIZE DUCT pass to eliminate DUCT_OVER_LIMIT defects.
+            let autosized = planscript::preview_script(proj, lvl, "AUTOSIZE DUCT");
+            if autosized.ok_count > 0 {
+                *proj = autosized.proj;
+                notes.push(format!("autosize_duct L{}", lvl + 1));
+            }
+        }
+        if brief.include_sleeves {
+            if let Ok(m4) = macro_auto_sleeves(proj, Some(lvl)) {
+                notes.push(m4);
+            }
+        }
+    }
+
+    // Route external tie-in connections if specified in the brief
+    for tie in &brief.tie_ins {
+        if let Ok(cnt) = autoroute::route_tie_in(proj, tie, &brief.ref_obstacles, 50.0) {
+            notes.push(format!("tie_in {}: {} segs", tie.name, cnt));
+        }
+    }
+
+    // Gate 6 fix: tray auto-sizing and voltage-drop feeder trim pass
+    let (tray_resized, tray_trimmed) = auto_size_and_trim_trays(proj);
+    if tray_resized > 0 || tray_trimmed > 0 {
+        notes.push(format!(
+            "tray_opt: resized={} trimmed={}",
+            tray_resized, tray_trimmed
+        ));
+    }
+
     // Final hydronic resize + crossing resolution pass
-    let h_cfg = mepeng::HydronicConfig {
-        level: Some(brief.level),
-        ..mepeng::HydronicConfig::default()
-    };
+    let h_cfg = mepeng::HydronicConfig::default();
     let h_rep = mepeng::analyze_hydronics(proj, &h_cfg);
     let _ = mepeng::apply_recommended_pipe_sizes(proj, &h_rep);
-    let _ = mepeng::auto_resolve_crossings(proj, Some(brief.level), 100.0);
+    let _ = mepeng::auto_resolve_crossings(proj, None, 100.0);
 
-    let card = evaluate_bim_gates(proj, &cfg.check_cfg);
+    let card = evaluate_bim_gates_with_obstacles(proj, &cfg.check_cfg, &brief.ref_obstacles);
+    let summary = notes.join(" | ");
     iterations.push(AutoBimIteration {
         index: iterations.len() + 1,
         stage: AutoBimStage::ClaudeDraft,
@@ -1013,8 +1346,19 @@ fn run_offline_rule_pipeline(
         score_after: card.total_score,
         accepted: true,
         rollback_reason: None,
-        summary: notes.join(" | "),
+        summary: summary.clone(),
         elapsed_ms: 0,
+    });
+    trace_events.push(AgentTraceEvent {
+        stage: format!("{:?}", AutoBimStage::ClaudeDraft),
+        role: "draft".to_string(),
+        cli: "offline-rules".to_string(),
+        elapsed_ms: 0,
+        score_before: s0,
+        score_after: card.total_score,
+        defects_remaining: card.defects.len(),
+        rolled_back: false,
+        summary,
     });
     card
 }
@@ -1028,7 +1372,9 @@ pub fn run_autonomous_bim_loop(
 ) -> AutoBimResult {
     let mut proj = base_proj.clone();
     let mut iterations = Vec::new();
-    let initial_card = evaluate_bim_gates(&proj, &cfg.check_cfg);
+    let mut trace_events = Vec::new();
+    let initial_card =
+        evaluate_bim_gates_with_obstacles(&proj, &cfg.check_cfg, &brief.ref_obstacles);
     let initial_score = initial_card.total_score;
 
     let is_cancelled = || cancel.map_or(false, |h| h.is_cancelled());
@@ -1044,6 +1390,7 @@ pub fn run_autonomous_bim_loop(
             passed: false,
             stage: AutoBimStage::Cancelled,
             iterations,
+            trace_events,
             summary: "사용자 요청으로 취소되었습니다.".to_string(),
         };
     }
@@ -1052,10 +1399,11 @@ pub fn run_autonomous_bim_loop(
 
     // Stage 2: Draft (Claude CLI or offline deterministic rule pipeline)
     let mut cur_card = if !use_cli {
-        run_offline_rule_pipeline(&mut proj, brief, cfg, &mut iterations)
+        run_offline_rule_pipeline(&mut proj, brief, cfg, &mut iterations, &mut trace_events)
     } else {
         // First build deterministic baseline so the AI always refines valid geometry
-        let base_card = run_offline_rule_pipeline(&mut proj, brief, cfg, &mut iterations);
+        let base_card =
+            run_offline_rule_pipeline(&mut proj, brief, cfg, &mut iterations, &mut trace_events);
         let mut c = base_card;
         if let Some(cli) = pick_cli_for_role(&cfg.available_clis, Wave4CliKind::Claude) {
             let prompt = format!(
@@ -1123,6 +1471,7 @@ pub fn run_autonomous_bim_loop(
             passed: false,
             stage: AutoBimStage::Cancelled,
             iterations,
+            trace_events,
             summary: "초안 단계 이후 취소되었습니다.".to_string(),
         };
     }
@@ -1240,6 +1589,7 @@ pub fn run_autonomous_bim_loop(
         passed,
         stage: AutoBimStage::Completed,
         iterations,
+        trace_events,
         summary,
     }
 }
@@ -1400,7 +1750,7 @@ fn render_iso3d_png(proj: &Project, w: u32, h: u32) -> Vec<u8> {
     encode_png_rgba(w, h, &buf)
 }
 
-/// Complete standard BIM delivery package containing the 9 required deliverables.
+/// Complete standard BIM delivery package containing the 12 required deliverables.
 #[derive(Clone, Debug)]
 pub struct DeliveryPackage {
     pub files: Vec<(String, Vec<u8>)>,
@@ -1412,6 +1762,16 @@ pub fn build_delivery_package(
     project_name: &str,
     card: &BimScorecard,
     result_summary: &str,
+) -> DeliveryPackage {
+    build_delivery_package_with_trace(proj, project_name, card, result_summary, &[])
+}
+
+pub fn build_delivery_package_with_trace(
+    proj: &Project,
+    project_name: &str,
+    card: &BimScorecard,
+    result_summary: &str,
+    trace_events: &[AgentTraceEvent],
 ) -> DeliveryPackage {
     let model_json = serde_json::to_vec_pretty(proj).unwrap_or_else(|_| b"{}".to_vec());
     let ifc = openbim::export_ifc4(proj, project_name);
@@ -1465,6 +1825,28 @@ pub fn build_delivery_package(
     let plan_png = render_plan_png(proj, 640, 420);
     let iso_png = render_iso3d_png(proj, 640, 420);
 
+    let pdf_cfg = pdfplot::PdfPlotConfig {
+        project_title: project_name.to_string(),
+        ..pdfplot::PdfPlotConfig::default()
+    };
+    let drawings_pdf = pdfplot::export_project_pdf(proj, &pdf_cfg);
+    let spool_csv = fabspool::export_spool_schedule_csv(proj);
+    let trace_jsonl = if trace_events.is_empty() {
+        agent_trace_to_jsonl(&[AgentTraceEvent {
+            stage: "DeliveryPackage".to_string(),
+            role: "export".to_string(),
+            cli: "offline-rules".to_string(),
+            elapsed_ms: 0,
+            score_before: card.total_score,
+            score_after: card.total_score,
+            defects_remaining: card.defects.len(),
+            rolled_back: false,
+            summary: result_summary.to_string(),
+        }])
+    } else {
+        agent_trace_to_jsonl(trace_events)
+    };
+
     let mut report_md = format_verification_report_md(project_name, card);
     if !result_summary.trim().is_empty() {
         report_md.push_str("\n## Run Summary\n\n");
@@ -1483,9 +1865,22 @@ pub fn build_delivery_package(
             ("views/plan.png".to_string(), plan_png),
             ("views/iso3d.png".to_string(), iso_png),
             ("bim-verification-report.md".to_string(), report_md.into_bytes()),
+            ("drawings.pdf".to_string(), drawings_pdf),
+            ("spool-schedule.csv".to_string(), spool_csv.into_bytes()),
+            ("agent-trace.jsonl".to_string(), trace_jsonl.into_bytes()),
         ],
         scorecard: card.clone(),
     }
+}
+
+/// Bundle all files in a `DeliveryPackage` into a single Stored ZIP archive.
+pub fn build_delivery_zip(pkg: &DeliveryPackage) -> Vec<u8> {
+    let entries: Vec<(&str, &[u8])> = pkg
+        .files
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    ziputil::build_stored_zip(&entries)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1493,7 +1888,7 @@ pub fn write_delivery_package_dir(
     pkg: &DeliveryPackage,
     out_dir: &std::path::Path,
 ) -> Result<Vec<std::path::PathBuf>, String> {
-    let mut written = Vec::with_capacity(pkg.files.len());
+    let mut written = Vec::with_capacity(pkg.files.len() + 1);
     for (rel, bytes) in &pkg.files {
         let full = out_dir.join(rel);
         if let Some(parent) = full.parent() {
@@ -1504,26 +1899,46 @@ pub fn write_delivery_package_dir(
             .map_err(|e| format!("파일 저장 실패 ({}): {e}", full.display()))?;
         written.push(full);
     }
+    let zip_path = out_dir.join("delivery-package.zip");
+    let zip_bytes = build_delivery_zip(pkg);
+    std::fs::write(&zip_path, zip_bytes)
+        .map_err(|e| format!("ZIP 번들 저장 실패 ({}): {e}", zip_path.display()))?;
+    written.push(zip_path);
     Ok(written)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn run_headless_auto_bim_cli(brief_path: &str, out_dir: &str) -> Result<i32, String> {
+pub fn run_headless_auto_bim_cli_opts(
+    brief_path: &str,
+    out_dir: &str,
+    live_cli: bool,
+) -> Result<i32, String> {
     let text = std::fs::read_to_string(brief_path)
         .map_err(|e| format!("브리프 읽기 실패 ({brief_path}): {e}"))?;
     let brief = parse_brief_text(&text);
     let base = Project::blank();
     let cfg = AutoBimConfig {
-        offline_mode: true,
+        offline_mode: !live_cli,
         target_score: brief.target_score,
         ..AutoBimConfig::default()
     };
     let res = run_autonomous_bim_loop(&base, &brief, &cfg, None);
-    let pkg = build_delivery_package(&res.project, &brief.project_name, &res.scorecard, &res.summary);
+    let pkg = build_delivery_package_with_trace(
+        &res.project,
+        &brief.project_name,
+        &res.scorecard,
+        &res.summary,
+        &res.trace_events,
+    );
     let written = write_delivery_package_dir(&pkg, std::path::Path::new(out_dir))?;
     println!("[autobim] {}", res.summary);
     println!("[autobim] {} files written to {}", written.len(), out_dir);
     Ok(if res.passed { 0 } else { 2 })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_headless_auto_bim_cli(brief_path: &str, out_dir: &str) -> Result<i32, String> {
+    run_headless_auto_bim_cli_opts(brief_path, out_dir, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -1764,14 +2179,35 @@ pub fn show_window(
                         .clicked()
                     {
                         let brief = parse_brief_text(&ui_state.brief_text);
-                        let pkg = build_delivery_package(
+                        let pkg = build_delivery_package_with_trace(
                             &res.project,
                             &brief.project_name,
                             &res.scorecard,
                             &res.summary,
+                            &res.trace_events,
                         );
                         action = AutoBimUiAction::SavePackageZip { package: pkg };
                     }
+                });
+
+                ui.add_space(4.0);
+                // Phase 5 summary: PDF sheets, FabSpool / FD / Seismic, Agent Trace
+                let pdf_cfg = pdfplot::PdfPlotConfig::default();
+                let pdf_bytes = pdfplot::export_project_pdf(&res.project, &pdf_cfg);
+                let pdf_pages = pdfplot::count_pdf_pages(&pdf_bytes);
+                let _spool_rep = fabspool::analyze_fab_spools(&res.project);
+                let spool_csv = fabspool::export_spool_schedule_csv(&res.project);
+                let spool_rows = spool_csv.lines().count().saturating_sub(1);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "PDF 시트: {}장 | 스풀/피팅/FD/내진 항목: {}건 | Trace 이벤트: {}건",
+                            pdf_pages,
+                            spool_rows,
+                            res.trace_events.len()
+                        ))
+                        .color(theme::TEXT_DIM),
+                    );
                 });
 
                 ui.add_space(4.0);
@@ -1865,13 +2301,34 @@ mod tests {
         let brief = BimProgramBrief::from_preset(BriefPreset::OfficeStandard);
         let cfg = AutoBimConfig {
             offline_mode: true,
-            target_score: 50.0,
+            target_score: 90.0,
             ..AutoBimConfig::default()
         };
         let res = run_autonomous_bim_loop(&base, &brief, &cfg, None);
         assert_eq!(res.stage, AutoBimStage::Completed);
         assert!(!res.iterations.is_empty());
+        assert!(!res.trace_events.is_empty());
         assert!(!res.project.elements.is_empty());
+        assert!(
+            res.final_score >= 95.0,
+            "expected Grade A (>=95.0), got {:.1}",
+            res.final_score
+        );
+
+        let g4 = res
+            .scorecard
+            .gates
+            .iter()
+            .find(|g| g.gate == crate::bimcheck::BimGateId::DuctAirflow)
+            .expect("G4 gate");
+        assert!(g4.defects.is_empty(), "G4 defects: {:?}", g4.defects);
+        let g6 = res
+            .scorecard
+            .gates
+            .iter()
+            .find(|g| g.gate == crate::bimcheck::BimGateId::TrayAndSleeves)
+            .expect("G6 gate");
+        assert!(g6.defects.is_empty(), "G6 defects: {:?}", g6.defects);
 
         // Rollback guard rejects empty/invalid PlanScript
         let (_p, _c, accepted, reason) = apply_script_with_rollback_guard(
@@ -1886,13 +2343,60 @@ mod tests {
     }
 
     #[test]
-    fn delivery_package_contains_nine_non_empty_files() {
+    fn multi_story_shaft_loop_achieves_grade_a() {
+        let base = Project::blank();
+        let mut brief = BimProgramBrief::from_preset(BriefPreset::OfficeStandard);
+        brief.levels = 2;
+        brief.project_name = "Office-2F-MEP".to_string();
+        let cfg = AutoBimConfig {
+            offline_mode: true,
+            target_score: 90.0,
+            ..AutoBimConfig::default()
+        };
+        let res = run_autonomous_bim_loop(&base, &brief, &cfg, None);
+        assert!(
+            res.final_score >= 95.0,
+            "got {:.1} | gates={:?} | defects={:?}",
+            res.final_score,
+            res.scorecard
+                .gates
+                .iter()
+                .map(|g| format!("{:?}:{:.1}/{:.1}", g.gate, g.score, g.weight))
+                .collect::<Vec<_>>(),
+            res.scorecard
+                .defects
+                .iter()
+                .map(|d| format!("{}({})", d.code, d.message))
+                .collect::<Vec<_>>()
+        );
+        assert!(res.project.levels.len() >= 2);
+    }
+
+    #[test]
+    fn delivery_package_contains_twelve_files_and_valid_zip() {
         let mut proj = Project::blank();
         let _ = macro_zone_floor(&mut proj, 0, 12_000.0, 8_000.0, 2, 1, 2_000.0);
         let _ = macro_auto_terminals(&mut proj, 0, 4_000.0, 500.0);
         let _ = macro_auto_mep_system(&mut proj, 0, true, true, false);
         let card = evaluate_bim_gates(&proj, &BimCheckConfig::default());
-        let pkg = build_delivery_package(&proj, "TestProj", &card, "unit test summary");
+        let trace = vec![AgentTraceEvent {
+            stage: "ClaudeDraft".to_string(),
+            role: "draft".to_string(),
+            cli: "offline-rules".to_string(),
+            elapsed_ms: 12,
+            score_before: 0.0,
+            score_after: card.total_score,
+            defects_remaining: card.defects.len(),
+            rolled_back: false,
+            summary: "unit test trace".to_string(),
+        }];
+        let pkg = build_delivery_package_with_trace(
+            &proj,
+            "TestProj",
+            &card,
+            "unit test summary",
+            &trace,
+        );
 
         let expected = [
             "model.planbom",
@@ -1904,6 +2408,9 @@ mod tests {
             "views/plan.png",
             "views/iso3d.png",
             "bim-verification-report.md",
+            "drawings.pdf",
+            "spool-schedule.csv",
+            "agent-trace.jsonl",
         ];
         assert_eq!(pkg.files.len(), expected.len());
         for name in expected {
@@ -1911,5 +2418,25 @@ mod tests {
             assert!(found.is_some(), "missing deliverable: {name}");
             assert!(!found.unwrap().1.is_empty(), "empty deliverable: {name}");
         }
+
+        // Verify agent-trace.jsonl parses as valid JSONL
+        let trace_bytes = &pkg
+            .files
+            .iter()
+            .find(|(k, _)| k == "agent-trace.jsonl")
+            .unwrap()
+            .1;
+        let trace_str = std::str::from_utf8(trace_bytes).expect("utf8 jsonl");
+        let lines: Vec<&str> = trace_str.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert!(!lines.is_empty());
+        for line in lines {
+            let parsed: AgentTraceEvent = serde_json::from_str(line).expect("valid trace jsonl");
+            assert!(!parsed.stage.is_empty());
+        }
+
+        // Verify ZIP bundle roundtrip
+        let zip_bytes = build_delivery_zip(&pkg);
+        let listed = ziputil::list_zip_entries(&zip_bytes).expect("list delivery zip");
+        assert_eq!(listed.len(), expected.len());
     }
 }

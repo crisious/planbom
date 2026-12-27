@@ -24,6 +24,7 @@ mod demo_nwd;
 mod drawcheck;
 mod dxfout;
 mod examples;
+mod fabspool;
 mod i18n;
 mod icons;
 mod kestimate;
@@ -41,6 +42,7 @@ mod nwsample;
 mod nwui;
 mod nwview;
 mod openbim;
+mod pdfplot;
 mod planscript;
 mod stepout;
 mod raster;
@@ -58,6 +60,7 @@ mod tags;
 mod theme;
 mod underlay;
 mod view3d;
+mod ziputil;
 
 #[cfg(not(target_arch = "wasm32"))]
 use eframe::egui;
@@ -105,6 +108,7 @@ fn main() -> eframe::Result<()> {
     let mut mcp_allow_write = false;
     let mut out_path: Option<std::path::PathBuf> = None;
     let mut auto_bim_brief: Option<std::path::PathBuf> = None;
+    let mut live_cli = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         if a == "--mcp" {
@@ -131,6 +135,8 @@ fn main() -> eframe::Result<()> {
             }
         } else if let Some(p) = a.strip_prefix("--auto-bim=") {
             auto_bim_brief = Some(p.into());
+        } else if a == "--live-cli" {
+            live_cli = true;
         } else if a == "--demo" {
             // scripted walkthrough, only used together with --screenshot
             demo = Some("draw".into());
@@ -149,9 +155,10 @@ fn main() -> eframe::Result<()> {
 
     if let Some(brief_path) = auto_bim_brief {
         let dir = out_path.unwrap_or_else(|| std::path::PathBuf::from("autobim-out"));
-        let code = match autobim::run_headless_auto_bim_cli(
+        let code = match autobim::run_headless_auto_bim_cli_opts(
             &brief_path.to_string_lossy(),
             &dir.to_string_lossy(),
+            live_cli,
         ) {
             Ok(c) => c,
             Err(e) => {

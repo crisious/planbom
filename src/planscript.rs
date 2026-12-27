@@ -147,7 +147,9 @@ TERMINAL pos=(6000,3000,2700) [size=600] [flow=600] [sys=sa|ra|ea] | \
 SPRINKLER pos=(3000,3000,2700) | LIGHT pos=(3000,2000,2700) | PANEL pos=(500,500) [name=\"EP-1\"] | \
 DIM a=(0,0) b=(6000,0) [off=800] | TEXT p=(0,0) s=\"Note\" | \
 MOVE id=1 dx=500 dy=0 | RESIZE id=1 w=700 h=400 | SET id=1 mark=\"D-01\" note=\"...\" | \
-ARRAY id=1 count=4 dx=2500 dy=0 | DELETE id=1 | AUTOROUTE [DUCT|PIPE|TRAY] | AUTOSIZE | EXPORT | CLEAR [level|all] | UNDO | REDO | HELP"
+ARRAY id=1 count=4 dx=2500 dy=0 | DELETE id=1 | AUTOROUTE [DUCT|PIPE|TRAY] | AUTOSIZE | \
+SHAFT pos=(1000,1000) [levels=3] | TIE_IN [duct|pipe|tray] pos=(4000,2000,2800) [size=200] [clear=100] | \
+SPOOL | PDFPLOT [title=\"Drawing\"] | EXPORT | CLEAR [level|all] | UNDO | REDO | HELP"
 }
 
 // ---------------------------------------------------------------------------
@@ -706,6 +708,72 @@ fn exec_one(
             }
             Ok(format!("AUTOSIZE resized {resized} ducts"))
         }
+        "SHAFT" | "MULTI_STORY_SHAFT" => {
+            let (p, _) = kv
+                .get("pos")
+                .or_else(|| kv.get("p"))
+                .and_then(|s| parse_pt(s))
+                .unwrap_or((p2(1000.0, 1000.0), None));
+            let levels = kv
+                .get("levels")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or_else(|| proj.levels.len().max(1));
+            let msg = crate::autobim::macro_multi_story_shaft(proj, levels, p.x, p.y)?;
+            Ok(msg)
+        }
+        "TIE_IN" => {
+            let kind_str = pos
+                .first()
+                .map(|s| s.to_ascii_lowercase())
+                .or_else(|| kv.get("kind").map(|s| s.to_ascii_lowercase()))
+                .unwrap_or_else(|| "pipe".into());
+            let kind = match kind_str.as_str() {
+                "duct" | "hvac" => crate::autoroute::TieInKind::Duct,
+                "tray" | "elec" => crate::autoroute::TieInKind::Tray,
+                _ => crate::autoroute::TieInKind::Pipe,
+            };
+            let (p, pz) = kv
+                .get("pos")
+                .or_else(|| kv.get("p"))
+                .and_then(|s| parse_pt(s))
+                .ok_or("TIE_IN requires pos=(x,y[,z])")?;
+            let elev_mm = kv.get("z").or_else(|| kv.get("elev")).and_then(|s| parse_f32(s)).or(pz).unwrap_or(2800.0);
+            let size_mm = kv.get("size").or_else(|| kv.get("dn")).and_then(|s| parse_f32(s)).unwrap_or(150.0);
+            let clearance_mm = kv.get("clear").or_else(|| kv.get("clearance")).and_then(|s| parse_f32(s)).unwrap_or(100.0);
+            let name = kv.get("name").cloned().unwrap_or_else(|| "TIE-IN-1".into());
+            let target = crate::autoroute::TieInPoint {
+                name,
+                kind,
+                level: *level,
+                x_mm: p.x,
+                y_mm: p.y,
+                elev_mm,
+                size_mm,
+            };
+            let n = crate::autoroute::route_tie_in(proj, &target, &[], clearance_mm)?;
+            Ok(format!("TIE_IN routed {n} segments to ({:.0},{:.0},{:.0})", p.x, p.y, elev_mm))
+        }
+        "SPOOL" => {
+            let report = crate::fabspool::analyze_fab_spools(proj);
+            Ok(format!(
+                "SPOOL duct={} pipe={} fittings={} fd={} seismic={}t/{}l",
+                report.duct_spools,
+                report.pipe_spools,
+                report.fittings_count,
+                report.fire_dampers_fd,
+                report.seismic_braces_transverse,
+                report.seismic_braces_longitudinal
+            ))
+        }
+        "PDFPLOT" => {
+            let mut cfg = crate::pdfplot::PdfPlotConfig::default();
+            if let Some(title) = kv.get("title") {
+                cfg.project_title = title.clone();
+            }
+            let bytes = crate::pdfplot::export_project_pdf(proj, &cfg);
+            let pages = crate::pdfplot::count_pdf_pages(&bytes);
+            Ok(format!("PDFPLOT generated {pages} pages ({} bytes)", bytes.len()))
+        }
         "EXPORT" => {
             let scope_lv = if pos.first().is_some_and(|s| s.eq_ignore_ascii_case("all")) {
                 None
@@ -1194,5 +1262,20 @@ TERMINAL pos=(6000,2000,2700) size=600 flow=500 sys=sa
         proj = s.proj;
         let res = preview_script(&proj, 0, "AUTOSIZE");
         assert_eq!(res.err_count, 0, "{:?}", res.outcomes);
+    }
+
+    #[test]
+    fn wave5_commands_run_cleanly() {
+        let proj = Project::blank();
+        let script = r#"
+SHAFT pos=(1000,1000) levels=2
+PIPE from=(0,2000,2800) to=(6000,2000,2800) dn=80 sys=hws
+TIE_IN pipe pos=(6000,4000,2800) size=80 clear=100
+SPOOL
+PDFPLOT title="Wave5 Test"
+"#;
+        let res = preview_script(&proj, 0, script);
+        assert_eq!(res.err_count, 0, "{:?}", res.outcomes);
+        assert!(res.ok_count >= 5);
     }
 }

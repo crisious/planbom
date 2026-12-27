@@ -607,6 +607,69 @@ pub fn compute_korean_estimate(proj: &Project, cfg: &EstimateConfig) -> KoreanEs
         }
     }
 
+    // 7. Fabrication spool fittings, NFPC fire dampers (FD), and KDS 41 17 00 seismic braces
+    let fab = crate::fabspool::analyze_fab_spools(proj);
+    if fab.fittings_count > 0 {
+        lines.push(EstimateLine::new(
+            "M-FB-FIT",
+            "제작공사",
+            "패브리케이션 피팅(엘보/티/레듀서)",
+            "토폴로지 자동인식",
+            "EA",
+            fab.fittings_count as f64,
+            18500.0,
+            22000.0,
+            1800.0,
+            1.0,
+            "스풀 연결 토폴로지 분석",
+        ));
+    }
+    if fab.fire_dampers_fd > 0 {
+        lines.push(EstimateLine::new(
+            "F-FD-001",
+            "소방공사",
+            "방화댐퍼(FD) 설치",
+            "NFPC 벽체관통",
+            "EA",
+            fab.fire_dampers_fd as f64,
+            95000.0,
+            48000.0,
+            4500.0,
+            1.0,
+            "방화구획/벽체-덕트 교차 실측",
+        ));
+    }
+    if fab.seismic_braces_transverse > 0 {
+        lines.push(EstimateLine::new(
+            "M-SB-T01",
+            "내진공사",
+            "횡방향 내진 버팀대",
+            "KDS 41 17 00 (12m)",
+            "EA",
+            fab.seismic_braces_transverse as f64,
+            42000.0,
+            38000.0,
+            3200.0,
+            1.0,
+            "KDS 12,000mm 간격 자동 산출",
+        ));
+    }
+    if fab.seismic_braces_longitudinal > 0 {
+        lines.push(EstimateLine::new(
+            "M-SB-L01",
+            "내진공사",
+            "종방향 내진 버팀대",
+            "KDS 41 17 00 (24m)",
+            "EA",
+            fab.seismic_braces_longitudinal as f64,
+            48000.0,
+            41000.0,
+            3500.0,
+            1.0,
+            "KDS 24,000mm 간격 자동 산출",
+        ));
+    }
+
     let direct_mat: f64 = lines.iter().map(|l| l.mat_amt).sum();
     let direct_lab: f64 = lines.iter().map(|l| l.lab_amt).sum();
     let direct_exp: f64 = lines.iter().map(|l| l.exp_amt).sum();
@@ -1025,5 +1088,37 @@ mod tests {
         assert!(csv.contains("[갑지 원가계산서]"));
         assert!(csv.contains("[을지 세부내역서]"));
         assert!(csv.contains("총공사비"));
+    }
+
+    #[test]
+    fn includes_fabspool_fittings_fd_and_seismic_in_estimate_and_c3r() {
+        let mut proj = sample_project();
+        let id4 = proj.new_id();
+        proj.elements.push(Element {
+            id: id4,
+            level: 0,
+            kind: Kind::Duct {
+                a: p2(9000.0, 3000.0),
+                b: p2(9000.0, 6000.0),
+                w: 600.0,
+                h: 400.0,
+                z: 4000.0,
+                sys: DuctSys::Supply,
+            },
+            mark: String::new(),
+            note: String::new(),
+        });
+
+        let est = compute_korean_estimate(&proj, &EstimateConfig::default());
+        assert!(est.lines.iter().any(|l| l.code == "M-FB-FIT"));
+        assert!(est.lines.iter().any(|l| l.code == "F-FD-001"));
+        assert!(est.lines.iter().any(|l| l.code == "M-SB-T01"));
+        assert!(est.lines.iter().any(|l| l.code == "M-SB-L01"));
+
+        let xml = export_c3r_xml(&est, "스풀연동 테스트");
+        assert!(xml.contains("M-FB-FIT"));
+        assert!(xml.contains("F-FD-001"));
+        assert!(xml.contains("M-SB-T01"));
+        assert!(xml.contains("M-SB-L01"));
     }
 }

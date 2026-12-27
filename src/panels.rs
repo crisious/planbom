@@ -1266,23 +1266,21 @@ impl App {
                 self.status = summary;
             }
             crate::autobim::AutoBimUiAction::SavePackageZip { package } => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                        match crate::autobim::write_delivery_package_dir(&package, &dir) {
-                            Ok(files) => {
-                                self.status = format!("납품 패키지 {}개 파일 저장: {}", files.len(), dir.display());
-                            }
-                            Err(e) => {
-                                self.status = format!("납품 패키지 저장 실패: {e}");
-                            }
-                        }
+                let zip_bytes = crate::autobim::build_delivery_zip(&package);
+                let filename = format!("{}_delivery.zip", self.proj.name.replace(' ', "_"));
+                match crate::platform::save(
+                    "납품 패키지 ZIP 저장",
+                    &filename,
+                    ("ZIP", &["zip"]),
+                    None,
+                    &zip_bytes,
+                ) {
+                    Ok(Some(msg)) => {
+                        self.status = format!("납품 패키지 ZIP 저장 ({} bytes): {msg}", zip_bytes.len());
                     }
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    if let Some((_, bytes)) = package.files.iter().find(|(n, _)| n == "model.ifc") {
-                        let _ = crate::platform::save("IFC4", "model.ifc", ("IFC4", &["ifc"]), None, bytes);
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.status = format!("납품 패키지 ZIP 저장 실패: {e}");
                     }
                 }
             }

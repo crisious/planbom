@@ -167,11 +167,11 @@ pub struct BimScorecard {
 }
 
 fn grade_for(score: f32) -> String {
-    if score >= 90.0 {
+    if score >= 95.0 {
         "A".to_string()
-    } else if score >= 80.0 {
+    } else if score >= 85.0 {
         "B".to_string()
-    } else if score >= 70.0 {
+    } else if score >= 75.0 {
         "C".to_string()
     } else if score >= 60.0 {
         "D".to_string()
@@ -198,10 +198,20 @@ fn make_gate(gate: BimGateId, defects: Vec<BimDefect>, penalty: f32, summary: St
 
 /// Evaluate all 7 deterministic BIM quality gates against `proj`.
 pub fn evaluate_bim_gates(proj: &Project, cfg: &BimCheckConfig) -> BimScorecard {
+    evaluate_bim_gates_with_obstacles(proj, cfg, &[])
+}
+
+/// Evaluate all 7 deterministic BIM quality gates against `proj` and optional
+/// external reference obstacles (e.g. linked NWD/IFC AABBs `[min, max]` in mm).
+pub fn evaluate_bim_gates_with_obstacles(
+    proj: &Project,
+    cfg: &BimCheckConfig,
+    ref_obstacles: &[([f32; 3], [f32; 3])],
+) -> BimScorecard {
     let gates = vec![
         eval_gate1_arch(proj),
         eval_gate2_connectivity(proj),
-        eval_gate3_clash(proj, cfg),
+        eval_gate3_clash_with_obstacles(proj, cfg, ref_obstacles),
         eval_gate4_duct(proj, cfg),
         eval_gate5_hydronics(proj, cfg),
         eval_gate6_tray_bwo(proj, cfg),
@@ -466,7 +476,11 @@ fn eval_gate2_connectivity(proj: &Project) -> GateScore {
 // Gate 3: 3D Clash & Clearance
 // ---------------------------------------------------------------------------
 
-fn eval_gate3_clash(proj: &Project, cfg: &BimCheckConfig) -> GateScore {
+fn eval_gate3_clash_with_obstacles(
+    proj: &Project,
+    cfg: &BimCheckConfig,
+    ref_obstacles: &[([f32; 3], [f32; 3])],
+) -> GateScore {
     let mut defects = Vec::new();
     let mut penalty = 0.0f32;
     let skip = BTreeSet::new();
@@ -526,10 +540,71 @@ fn eval_gate3_clash(proj: &Project, cfg: &BimCheckConfig) -> GateScore {
         });
     }
 
-    let summary = if total == 0 {
-        "3D 간섭 0건 (통과)".to_string()
+    // Check against external linked NWD/IFC reference obstacles (AABB [min, max] in mm)
+    let mut linked_clashes = 0usize;
+    let tol = cfg.clash_tolerance_mm.max(0.0);
+    if !ref_obstacles.is_empty() {
+        for e in &proj.elements {
+            let Some((a, b, hw, hz, z_mid, label)) = (match &e.kind {
+                Kind::Duct { a, b, w, h, z, .. } => Some((*a, *b, w * 0.5, h * 0.5, *z, "덕트")),
+                Kind::Pipe { a, b, dia, z, .. } => Some((*a, *b, dia * 0.5, dia * 0.5, *z, "배관")),
+                Kind::Tray { a, b, w, h, z } => Some((*a, *b, w * 0.5, h * 0.5, *z, "트레이")),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let mn_x = a.x.min(b.x) - hw;
+            let mx_x = a.x.max(b.x) + hw;
+            let mn_y = a.y.min(b.y) - hw;
+            let mx_y = a.y.max(b.y) + hw;
+            let mn_z = z_mid - hz;
+            let mx_z = z_mid + hz;
+            for (ob_idx, (omin, omax)) in ref_obstacles.iter().enumerate() {
+                let ox0 = omin[0].min(omax[0]) + tol;
+                let ox1 = omin[0].max(omax[0]) - tol;
+                let oy0 = omin[1].min(omax[1]) + tol;
+                let oy1 = omin[1].max(omax[1]) - tol;
+                let oz0 = omin[2].min(omax[2]) + tol;
+                let oz1 = omin[2].max(omax[2]) - tol;
+                if mx_x >= ox0 && mn_x <= ox1 && mx_y >= oy0 && mn_y <= oy1 && mx_z >= oz0 && mn_z <= oz1 {
+                    linked_clashes += 1;
+                    if linked_clashes <= 20 {
+                        penalty += 5.0;
+                        let mid_x = (a.x + b.x) * 0.5;
+                        let mid_y = (a.y + b.y) * 0.5;
+                        defects.push(BimDefect {
+                            gate: BimGateId::ClashClearance,
+                            code: "REF_CLASH".into(),
+                            severity: DefectSeverity::Critical,
+                            element_ids: vec![e.id],
+                            level: e.level,
+                            position_mm: Some([mid_x, mid_y]),
+                            measured: format!("ref_obstacle#{}", ob_idx),
+                            threshold: "0 linked clashes".into(),
+                            message: format!(
+                                "링크 NWD/IFC 장애물 #{}와 {} #{} 간섭 발생",
+                                ob_idx, label, e.id
+                            ),
+                            suggested_planscript: Some(format!(
+                                "TIE_IN / CROSSING / MOVE id={} dx=0 dy=300",
+                                e.id
+                            )),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let summary = if total == 0 && linked_clashes == 0 {
+        "3D 간섭 0건 (내부 0 / 링크 0, 통과)".to_string()
     } else {
-        format!("3D 간섭 {}건 발견 (상위 {}건 기록)", total, defects.len())
+        format!(
+            "3D 간섭 내부 {}건 / 링크 {}건 발견 (상위 {}건 기록)",
+            total,
+            linked_clashes,
+            defects.len()
+        )
     };
     make_gate(BimGateId::ClashClearance, defects, penalty, summary)
 }
@@ -607,6 +682,26 @@ fn eval_gate5_hydronics(proj: &Project, cfg: &BimCheckConfig) -> GateScore {
                 ),
                 suggested_planscript: Some("HYDRONICS".to_string()),
             });
+        }
+    }
+
+    // Drain/sanitary slope check (do not penalize pressurized piping)
+    for e in &proj.elements {
+        if let Kind::Pipe { a, b, sys: crate::model::PipeSys::Sanitary, .. } = &e.kind {
+            if a.dist(*b) >= 500.0 && !e.note.to_ascii_uppercase().contains("SLOPE") {
+                defects.push(BimDefect {
+                    gate: BimGateId::HydronicPiping,
+                    code: "PIPE_DRAIN_SLOPE_UNSPEC".into(),
+                    severity: DefectSeverity::Info,
+                    element_ids: vec![e.id],
+                    level: e.level,
+                    position_mm: Some([(a.x + b.x) * 0.5, (a.y + b.y) * 0.5]),
+                    measured: "unspecified".into(),
+                    threshold: "1/100 - 1/50".into(),
+                    message: format!("오수/배수 배관 #{} 구배(1/100~1/50) 표기가 없습니다.", e.id),
+                    suggested_planscript: None,
+                });
+            }
         }
     }
 
@@ -995,5 +1090,69 @@ mod tests {
         let md = format_verification_report_md("TestProject", &card);
         assert!(md.contains("TestProject"));
         assert!(md.contains("7대 게이트 점수표"));
+    }
+
+    #[test]
+    fn ref_obstacles_trigger_ref_clash_and_penalty() {
+        let mut proj = Project::blank();
+        proj.add(
+            0,
+            Kind::Duct {
+                a: p2(0.0, 0.0),
+                b: p2(4000.0, 0.0),
+                w: 400.0,
+                h: 300.0,
+                z: 2800.0,
+                sys: DuctSys::Supply,
+            },
+        );
+        let ref_obs = [([1500.0, -300.0, 2600.0], [2500.0, 300.0, 3000.0])];
+        let card = evaluate_bim_gates_with_obstacles(&proj, &BimCheckConfig::default(), &ref_obs);
+        assert!(card.defects.iter().any(|d| d.code == "REF_CLASH"));
+        assert!(!card.all_passed);
+        assert!(card.total_score < 100.0);
+    }
+
+    #[test]
+    fn clean_sized_model_achieves_grade_a() {
+        let mut proj = Project::blank();
+        let eq = proj.add(
+            0,
+            Kind::Equip {
+                p: p2(0.0, 0.0),
+                w: 800.0,
+                d: 600.0,
+                h: 1000.0,
+                rot: 0.0,
+                et: crate::model::EquipType::Ahu,
+                name: "AHU-1".into(),
+            },
+        );
+        let _ = eq;
+        proj.add(
+            0,
+            Kind::Terminal {
+                p: p2(3000.0, 0.0),
+                size: 600.0,
+                flow: 400.0,
+                z: 2800.0,
+                sys: DuctSys::Supply,
+            },
+        );
+        proj.add(
+            0,
+            Kind::Duct {
+                a: p2(0.0, 0.0),
+                b: p2(3000.0, 0.0),
+                w: 600.0,
+                h: 400.0,
+                z: 2800.0,
+                sys: DuctSys::Supply,
+            },
+        );
+        let card = evaluate_bim_gates(&proj, &BimCheckConfig::default());
+        assert!(card.total_score >= 95.0, "expected >= 95.0, got {}", card.total_score);
+        assert_eq!(card.grade, "A");
+        assert!(card.all_passed);
     }
 }

@@ -62,3 +62,10 @@ WebAssembly 기반 단일 웹 파일(`web/PlanBOM.html`)을 다시 패키징하�
 - **7대 BIM 품질 게이트**: 공간 정합성·MEP 연결성·3D 간섭·덕트 유속·수배관 수리·케이블 트레이/BWO·IFC4 왕복 무결성/예산을 0~100점으로 채점
 - **PlanScript 고수준 매크로**: `ZONE_FLOOR`, `AUTO_TERMINALS`, `AUTO_MEP_SYSTEM`, `AUTO_SLEEVES`
 - **샌드박스 MCP 및 배치 CLI**: `--mcp-sandbox <dir>` 격리 브리지와 `--auto-bim <brief.json> --out <dir>` 헤드리스 납품 패키지 9종 생성
+
+## Wave 5 Grade-A 자율 BIM·납품 패키지 기능
+
+- **벡터 PDF 실시설계 도면·계통도(`src/pdfplot.rs`)**: 순수 Rust PDF 1.4 벡터 엔진으로 다중 페이지 시트(평면·계통도·일람표·범례) 출력
+- **스풀/소방/내진 적산 및 C3R(`src/fabspool.rs`, `src/kestimate.rs`)**: 정척 분할·피팅·스풀 번호(`spool-schedule.csv`), 방화댐퍼(FD)·내진 버팀대 일위대가 연동
+- **NWD/IFC Tie-In 및 링크 간섭 검증**: 기존 설비 장애물 회피·Tie-In 자동 라우팅 및 Gate 3 링크 모델 간섭 `0건` 검증
+- **Grade-A 다층 자율 BIM(`--auto-bim`)**: `AUTOSIZE DUCT`/트레이 전압강하 자동 보정, `agent-trace.jsonl` 감사 트레이스 및 단일 `delivery-package.zip` 번들링

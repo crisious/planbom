@@ -62,3 +62,10 @@ WebAssembly ベースの単一ウェブファイル（`web/PlanBOM.html`）を�
 - **7 大 BIM 品質ゲート**：空間整合性・MEP 接続性・3D 干渉・ダクト風速・配管水理・ケーブルトレイ/BWO・IFC4 往復整合性/予算を 0〜100 点で採点
 - **PlanScript 高水準マクロ**：`ZONE_FLOOR`、`AUTO_TERMINALS`、`AUTO_MEP_SYSTEM`、`AUTO_SLEEVES`
 - **サンドボックス MCP・バッチ CLI**：`--mcp-sandbox <dir>` 隔離ブリッジおよび `--auto-bim <brief.json> --out <dir>` ヘッドレス納品パッケージ 9 種生成
+
+## Wave 5 Grade-A 自律 BIM・納品バンドル機能
+
+- **ベクター PDF 実施設計図面・系統図（`src/pdfplot.rs`）**：純粋 Rust PDF 1.4 ベクターエンジンによる複数ページシート（平面・系統図・一覧表・凡例）出力
+- **スプール／消防／耐震積算および C3R（`src/fabspool.rs`, `src/kestimate.rs`）**：定尺分割・継手・スプール番号（`spool-schedule.csv`）、防火ダンパー（FD）・耐震ブレース単価連動
+- **NWD/IFC Tie-In・リンク干渉検証**：既存設備障害物回避・Tie-In 自動ルーティングおよび Gate 3 リンクモデル干渉 `0件` 検証
+- **Grade-A 多層自律 BIM（`--auto-bim`）**：`AUTOSIZE DUCT`/トレイ電圧降下自動補正、`agent-trace.jsonl` 監査トレース、単一 `delivery-package.zip` バンドル生成

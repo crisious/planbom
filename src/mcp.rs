@@ -33,6 +33,9 @@ const SANDBOX_READ_ONLY_TOOLS: &[&str] = &[
     "get_bom",
     "render_png",
     "evaluate_bim_gates",
+    "export_pdf_drawings",
+    "get_fab_spool_schedule",
+    "export_delivery_zip_info",
 ];
 
 const SANDBOX_WRITE_TOOLS: &[&str] = &[
@@ -40,6 +43,7 @@ const SANDBOX_WRITE_TOOLS: &[&str] = &[
     "run_planscript",
     "run_auto_bim_macro",
     "run_autonomous_bim",
+    "route_tie_in",
     "undo",
     "redo",
 ];
@@ -299,6 +303,61 @@ impl McpServer {
             "compare_revisions" => {
                 let rep = crate::revdiff::compare_projects(&self.proj, &self.proj);
                 Ok(json!({ "added": rep.added, "removed": rep.removed, "modified": rep.modified }))
+            }
+            "export_pdf_drawings" => {
+                let mut cfg = crate::pdfplot::PdfPlotConfig::default();
+                if let Some(title) = args.get("project_title").and_then(|v| v.as_str()) {
+                    cfg.project_title = title.to_string();
+                }
+                if let Some(scale) = args.get("scale_denom").and_then(|v| v.as_u64()) {
+                    cfg.scale_denom = scale as u32;
+                }
+                let bytes = crate::pdfplot::export_project_pdf(&self.proj, &cfg);
+                let pages = crate::pdfplot::count_pdf_pages(&bytes);
+                Ok(json!({ "pages": pages, "bytes": bytes.len(), "paper": cfg.paper.code() }))
+            }
+            "get_fab_spool_schedule" => {
+                let report = crate::fabspool::analyze_fab_spools(&self.proj);
+                let csv = crate::fabspool::export_spool_schedule_csv(&self.proj);
+                Ok(json!({
+                    "duct_spools": report.duct_spools,
+                    "pipe_spools": report.pipe_spools,
+                    "fittings_count": report.fittings_count,
+                    "fire_dampers_fd": report.fire_dampers_fd,
+                    "sprinkler_heads_needed": report.sprinkler_heads_needed,
+                    "sprinkler_coverage_ok": report.sprinkler_coverage_ok,
+                    "seismic_braces_transverse": report.seismic_braces_transverse,
+                    "seismic_braces_longitudinal": report.seismic_braces_longitudinal,
+                    "csv_bytes": csv.len()
+                }))
+            }
+            "route_tie_in" => {
+                let kind_str = args.get("kind").and_then(|v| v.as_str()).unwrap_or("pipe");
+                let kind = match kind_str.to_ascii_lowercase().as_str() {
+                    "duct" | "hvac" => crate::autoroute::TieInKind::Duct,
+                    "tray" | "elec" => crate::autoroute::TieInKind::Tray,
+                    _ => crate::autoroute::TieInKind::Pipe,
+                };
+                let level = args.get("level").and_then(|v| v.as_u64()).unwrap_or(self.cur_level as u64) as usize;
+                let x_mm = args.get("x_mm").and_then(|v| v.as_f64()).ok_or((-32602, "Missing 'x_mm'".into()))? as f32;
+                let y_mm = args.get("y_mm").and_then(|v| v.as_f64()).ok_or((-32602, "Missing 'y_mm'".into()))? as f32;
+                let elev_mm = args.get("elev_mm").and_then(|v| v.as_f64()).unwrap_or(2800.0) as f32;
+                let size_mm = args.get("size_mm").and_then(|v| v.as_f64()).unwrap_or(150.0) as f32;
+                let clearance_mm = args.get("clearance_mm").and_then(|v| v.as_f64()).unwrap_or(100.0) as f32;
+                let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("TIE-IN-1").to_string();
+                let target = crate::autoroute::TieInPoint { name, kind, level, x_mm, y_mm, elev_mm, size_mm };
+                let created = crate::autoroute::route_tie_in(&mut self.proj, &target, &[], clearance_mm)
+                    .map_err(|e| (-32000, e))?;
+                Ok(json!({ "created_segments": created }))
+            }
+            "export_delivery_zip_info" => {
+                let name = args.get("project_name").and_then(|v| v.as_str()).unwrap_or(&self.proj.name);
+                let cfg = crate::bimcheck::BimCheckConfig::default();
+                let card = crate::bimcheck::evaluate_bim_gates(&self.proj, &cfg);
+                let pkg = crate::autobim::build_delivery_package(&self.proj, name, &card, "MCP delivery info");
+                let zip_bytes = crate::autobim::build_delivery_zip(&pkg);
+                let files: Vec<&str> = pkg.files.iter().map(|(n, _)| n.as_str()).collect();
+                Ok(json!({ "file_count": pkg.files.len(), "zip_bytes": zip_bytes.len(), "files": files }))
             }
             _ => Err((-32602, format!("Unknown tool: {name}"))),
         }
@@ -1198,5 +1257,21 @@ mod tests {
             .unwrap();
         assert!(undo["result"]["content"][0]["text"].as_str().unwrap().contains("true"));
         assert_eq!(srv.proj.elements.len(), 0);
+    }
+
+    #[test]
+    fn wave5_mcp_tools_and_sandbox_isolation() {
+        let mut srv = McpServer::new_sandbox(crate::sample::sample_project(), false);
+        assert!(srv.is_tool_allowed("export_pdf_drawings"));
+        assert!(srv.is_tool_allowed("get_fab_spool_schedule"));
+        assert!(srv.is_tool_allowed("export_delivery_zip_info"));
+        assert!(!srv.is_tool_allowed("route_tie_in"));
+
+        let pdf = srv.call_tool("export_pdf_drawings", &json!({})).unwrap();
+        assert!(pdf["pages"].as_u64().unwrap() >= 1);
+        let spool = srv.call_tool("get_fab_spool_schedule", &json!({})).unwrap();
+        assert!(spool["csv_bytes"].as_u64().unwrap() > 0);
+        let zip_info = srv.call_tool("export_delivery_zip_info", &json!({})).unwrap();
+        assert!(zip_info["zip_bytes"].as_u64().unwrap() > 0);
     }
 }

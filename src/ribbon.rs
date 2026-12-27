@@ -53,6 +53,10 @@ pub enum Cmd {
     CadScale,
     /// the current plan as a DXF drawing
     ExportDxf,
+    /// multi-page vector PDF shop drawings
+    ExportPdf,
+    /// fabrication spool / seismic brace schedule CSV
+    ExportSpoolCsv,
     /// example drawings and projects
     Examples,
     /// examples measured against hand calculations
@@ -235,6 +239,47 @@ impl App {
             Cmd::CadCount => self.open_cad_qty(1),
             Cmd::CadScale => self.open_cad_scale(),
             Cmd::ExportDxf => self.export_dxf(),
+            Cmd::ExportPdf => {
+                let mut cfg = crate::pdfplot::PdfPlotConfig::default();
+                cfg.project_title = self.proj.name.clone();
+                let bytes = crate::pdfplot::export_project_pdf(&self.proj, &cfg);
+                let pages = crate::pdfplot::count_pdf_pages(&bytes);
+                let fname = format!("{}_drawings.pdf", self.proj.name.replace(' ', "_"));
+                match crate::platform::save(
+                    t("PDF 도면 내보내기", "Export PDF Drawings"),
+                    &fname,
+                    ("PDF", &["pdf"]),
+                    None,
+                    &bytes,
+                ) {
+                    Ok(Some(msg)) => {
+                        self.status = format!("PDF 도면 저장 ({pages}페이지, {} bytes): {msg}", bytes.len());
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.status = format!("PDF 도면 저장 실패: {e}");
+                    }
+                }
+            }
+            Cmd::ExportSpoolCsv => {
+                let csv = crate::fabspool::export_spool_schedule_csv(&self.proj);
+                let fname = format!("{}_spool_seismic.csv", self.proj.name.replace(' ', "_"));
+                match crate::platform::save(
+                    t("스풀/내진 CSV 내보내기", "Export Spool/Seismic CSV"),
+                    &fname,
+                    ("CSV", &["csv"]),
+                    None,
+                    csv.as_bytes(),
+                ) {
+                    Ok(Some(msg)) => {
+                        self.status = format!("스풀/내진 CSV 저장 ({} bytes): {msg}", csv.len());
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.status = format!("스풀/내진 CSV 저장 실패: {e}");
+                    }
+                }
+            }
             Cmd::Examples => self.open_examples(0),
             Cmd::Verify => self.open_examples(1),
             Cmd::LinkNwd => self.link_nwd(),
@@ -538,7 +583,9 @@ impl App {
                     title: t("내보내기", "Export"),
                     items: vec![
                         Big(self.btn(t("평면\nDXF", "Plan\nDXF"), Icon::ExportDxf, A::Cmd(Cmd::ExportDxf), t("지금 보는 층의 평면을 CAD 도면(DXF)으로 내보내기", "Export the plan of this level as a CAD drawing (DXF)"))),
+                        Big(self.btn(t("PDF\n도면", "PDF\nDrawings"), Icon::ExportDxf, A::Cmd(Cmd::ExportPdf), t("다중 페이지 벡터 PDF 실시설계 도면·계통도·일람표 내보내기", "Export multi-page vector PDF shop drawings, riser diagram and schedules"))),
                         Big(self.btn(t("BOM\nCSV", "BOM\nCSV"), Icon::Export, A::Cmd(Cmd::ExportBom), t("물량표를 CSV로 내보내기", "Export the BOM as CSV"))),
+                        Big(self.btn(t("스풀/내진\nCSV", "Spool\nCSV"), Icon::Export, A::Cmd(Cmd::ExportSpoolCsv), t("제작 스풀·피팅·소방 FD·내진 버팀대 일람표 CSV 내보내기", "Export fabrication spool, fitting, FD and seismic brace schedule CSV"))),
                     ],
                 },
             ],

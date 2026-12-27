@@ -62,3 +62,10 @@ Steps for repackaging the single-file WebAssembly web edition (`web/PlanBOM.html
 - **7 BIM Quality Gates**: 0–100 scorecard covering spatial integrity, MEP connectivity, 3D clashes, duct airflow, hydronics, cable tray/BWO, and IFC4 round-trip/budget
 - **High-level PlanScript Macros**: `ZONE_FLOOR`, `AUTO_TERMINALS`, `AUTO_MEP_SYSTEM`, `AUTO_SLEEVES`
 - **Sandbox MCP & Batch CLI**: `--mcp-sandbox <dir>` isolated bridge and `--auto-bim <brief.json> --out <dir>` headless 9-file deliverable generator
+
+## Wave 5 Grade-A Autonomous BIM & Delivery Bundle
+
+- **Vector PDF Construction Drawings & Schematics (`src/pdfplot.rs`)**: Pure-Rust PDF 1.4 vector engine generating multi-page sheets (plans, schematics, schedules, legends)
+- **Spool / Fire / Seismic Takeoff & C3R (`src/fabspool.rs`, `src/kestimate.rs`)**: Standard-length cut splitting, fittings, `spool-schedule.csv`, fire dampers (FD), and seismic bracing unit prices
+- **NWD/IFC Tie-In & Link Clash Verification**: Obstacle-avoiding Tie-In auto-routing against reference models and Gate 3 zero-link-clash validation
+- **Grade-A Multi-Level Autonomous BIM (`--auto-bim`)**: Automated `AUTOSIZE DUCT`/tray voltage-drop remediation, `agent-trace.jsonl` audit trace, and single `delivery-package.zip` bundling
