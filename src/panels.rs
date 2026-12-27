@@ -1243,6 +1243,21 @@ impl App {
         self.clash_window(ctx);
         self.airflow_window(ctx);
         self.array_window(ctx);
+        if let Some(act) = crate::kestimate::show_window(ctx, &self.proj, &mut self.kestimate) {
+            match act {
+                crate::kestimate::KEstimateAction::ExportCsv(csv) => {
+                    let _ = crate::platform::save(t("CSV 내보내기", "Export CSV"), "korean_estimate.csv", ("CSV", &["csv"]), None, csv.as_bytes());
+                    self.kestimate.last_status = t("CSV 저장 완료", "Saved CSV").into();
+                }
+                crate::kestimate::KEstimateAction::ExportC3rXml(xml) => {
+                    let _ = crate::platform::save(t("C3R XML 내보내기", "Export C3R XML"), "korean_estimate_c3r.xml", ("C3R XML", &["xml"]), None, xml.as_bytes());
+                    self.kestimate.last_status = t("C3R XML 저장 완료", "Saved C3R XML").into();
+                }
+            }
+        }
+        self.openbim.show(ctx, &self.proj);
+        crate::mepeng::show_window(ctx, &mut self.mepeng, &mut self.proj);
+        self.revdiff_window(ctx);
         if self.vv_open {
             let vi = self.cur_view;
             let mut open = true;
@@ -1466,5 +1481,68 @@ impl App {
             }
             self.check_open = open;
         }
+    }
+
+    pub fn revdiff_window(&mut self, ctx: &egui::Context) {
+        if !self.revdiff.open {
+            return;
+        }
+        let mut open = self.revdiff.open;
+        egui::Window::new(t("도면 인식 & 리비전 비교 (VE)", "Raster Underlay & Revision Diff (VE)"))
+            .id(egui::Id::new("revdiff_win"))
+            .open(&mut open)
+            .default_size([520.0, 380.0])
+            .show(ctx, |ui| {
+                ui.checkbox(&mut self.revdiff.show_overlay, t("리비전 비교 오버레이 표시", "Show revision diff overlay"));
+                ui.checkbox(&mut self.revdiff.show_removed, t("삭제된 요소 표시", "Show removed elements"));
+                ui.horizontal(|ui| {
+                    ui.label(t("실측 거리 (mm):", "Real distance (mm):"));
+                    ui.add(egui::DragValue::new(&mut self.revdiff.real_mm_input).speed(100.0).range(100.0..=500000.0));
+                });
+                ui.horizontal(|ui| {
+                    ui.label(t("일치 임계값:", "Match score:"));
+                    ui.add(egui::Slider::new(&mut self.revdiff.min_score, 0.5..=0.98));
+                });
+                ui.horizontal(|ui| {
+                    if ui.button(t("매칭 결과 배치", "Place matched symbols")).clicked() {
+                        if !self.revdiff.matches.is_empty() && self.revdiff.sheet.is_some() {
+                            self.snapshot();
+                            let sheet = self.revdiff.sheet.as_ref().unwrap();
+                            let placed = crate::revdiff::place_matched_symbols(
+                                &mut self.proj,
+                                self.cur_view,
+                                sheet,
+                                &self.revdiff.matches,
+                                self.revdiff.placement_kind,
+                            );
+                            self.dirty = true;
+                            self.rev += 1;
+                            self.revdiff.status = format!("{}{}", placed.len(), t("개 배치 완료", " placed"));
+                        }
+                    }
+                    if ui.button(t("비교 CSV 저장", "Export Diff CSV")).clicked() {
+                        if let Some(rep) = &self.revdiff.report {
+                            let csv = crate::revdiff::export_revision_diff_csv(rep);
+                            let _ = crate::platform::save(t("비교 CSV 저장", "Export Diff CSV"), "revision_diff.csv", ("CSV", &["csv"]), None, csv.as_bytes());
+                            self.revdiff.status = t("비교 CSV 저장 완료", "Diff CSV saved").into();
+                        }
+                    }
+                });
+                if let Some(rep) = &self.revdiff.report {
+                    ui.separator();
+                    ui.label(format!(
+                        "{}: +{} / -{} / ~{}",
+                        t("변경 요약", "Summary"),
+                        rep.added,
+                        rep.removed,
+                        rep.modified
+                    ));
+                }
+                if !self.revdiff.status.is_empty() {
+                    ui.separator();
+                    ui.label(&self.revdiff.status);
+                }
+            });
+        self.revdiff.open = open;
     }
 }

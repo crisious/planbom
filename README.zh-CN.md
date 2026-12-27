@@ -32,6 +32,13 @@
 - **内置 MCP 服务（`--mcp`）**：通过本地回环桥接运行中的桌面 GUI（`--mcp-standalone` 可切换无头模式），提供 `get_selection`、`select_elements`、`export_planscript` 与 `export_step` 工具。
 - **钣金展开 BOM、自动布线与 STEP 导出**：桌面端与网页端均支持风管板厚展开 BOM、避障正交自动布线（`ROUTE` / `AUTOROUTE` / `AUTOSIZE`）以及纯 Rust ISO 10303-21 `STEP`（`.step`）3D CAD 导出。
 
+### Wave 3 扩展功能（预算造价、OpenBIM、机电工程与图纸对比）
+
+- **韩式三分法单价与 C3R 预算导出（`kestimate`）**：支持材料/人工/费用三分法综合单价、高空附加、保温/涂装/套管同步算量、造价汇总表及 C3R XML/CSV 导出。
+- **OpenBIM `IFC4` 读写与 `BCF 2.1` 碰撞报告（`openbim`）**：纯 Rust 实现含 `Qto_*` 工程量的 `IFC4`（`.ifc`）导出/导入往返，以及内嵌离屏 PNG 快照的 `BCF 2.1`（`.bcfzip`）问题包导出。
+- **水力/桥架计算与自动绕行/立管/穿墙套管（`mepeng`）**：Hazen-Williams 水管水力计算与管径自动回写、电缆桥架 60% 填充率预警与压降校核、碰撞绕行（`AUTOCROSS`）、跨层立管（`RISER`）与穿墙开洞（`BWO`）自动识别。
+- **PNG 光栅底图、符号识别与版本对比（`revdiff`）**：支持 PNG 底图解码与两点比例校准、NCC/NMS 模板符号批量布置，以及新旧版本项目 VE 增减对比。
+
 ## 从源码构建
 
 在已安装 [Rust](https://rustup.rs) 工具链（Edition 2021）的环境中，于仓库根目录执行编译：

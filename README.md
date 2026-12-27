@@ -32,6 +32,13 @@
 - **내장 MCP 서버 (`--mcp`)**: 실행 중인 GUI에 루프백 브리지로 연결하거나(`--mcp-standalone` 시 헤드리스), `get_selection` · `select_elements` · `export_planscript` · `export_step` 도구를 제공합니다.
 - **판금 전개 BOM · 자동 라우팅 · STEP 내보내기**: 덕트 판금 두께별 전개 BOM, 장애물 회피 직교 자동 라우팅(`ROUTE` / `AUTOROUTE` / `AUTOSIZE`), 순수 Rust ISO 10303-21 `STEP`(`.step`) 3D CAD 내보내기를 데스크톱과 웹에서 동일하게 지원합니다.
 
+### Wave 3 확장 기능 (적산 · OpenBIM · MEP 엔지니어링 · 도면 인식)
+
+- **한국형 3분할 일위대가 & C3R 적산 (`kestimate`)**: 재료비/노무비/경비 3분할 일위대가, 고소 할증, 보온·도장·관통 슬리브 동시 산출, 원가계산서 갑지 및 조달청 C3R XML/CSV 내보내기를 지원합니다.
+- **OpenBIM `IFC4` 입출력 & `BCF 2.1` 간섭 리포트 (`openbim`)**: 순수 Rust 기반 `IFC4`(`.ifc`) 내보내기/가져오기(`Qto_*` 포함) 및 오프스크린 PNG 스냅샷이 내장된 `BCF 2.1`(`.bcfzip`) 간섭 이슈 패키징을 제공합니다.
+- **수배관·전장 계산 & 자동 우회/입상/관통 BWO (`mepeng`)**: Hazen-Williams 수배관 마찰손실 계산·관경 자동 반영, 케이블 트레이 60% 채움률 경고·전압강하 검토, 간섭 우회(`AUTOCROSS`), 층간 입상(`RISER`), 벽 관통 개구부(`BWO`) 자동 검출을 지원합니다.
+- **PNG 도면 밑그림 · 심볼 인식 · 리비전 비교 (`revdiff`)**: PNG 래스터 밑그림 디코딩·2점 스케일 보정, 템플릿 NCC/NMS 심볼 일괄 배치, 구/신버전 프로젝트 VE 리비전 증감 비교를 제공합니다.
+
 ## 직접 빌드
 
 [Rust](https://rustup.rs) 툴체인(Edition 2021)이 설치된 환경에서 저장소 루트 기준으로 빌드합니다.

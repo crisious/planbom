@@ -747,6 +747,51 @@ fn exec_one(
                 Ok(format!("CLEAR level {lv}"))
             }
         }
+        "CROSSING" => {
+            let scope_lv = if pos.first().is_some_and(|s| s.eq_ignore_ascii_case("all")) {
+                None
+            } else {
+                Some(*level)
+            };
+            let clearance = kv.get("clearance").and_then(|s| parse_f32(s)).unwrap_or(150.0);
+            let res = crate::mepeng::auto_resolve_crossings(proj, scope_lv, clearance);
+            Ok(format!("CROSSING resolved={} created={}", res.resolved_count, res.created_ids.len()))
+        }
+        "RISER" => {
+            let (pt, _) = kv.get("at").or_else(|| pos.first().map(|s| s)).and_then(|s| parse_pt(s)).ok_or("RISER requires at=(x,y)")?;
+            let to_lv = kv.get("to").and_then(|s| s.parse::<usize>().ok()).unwrap_or(*level + 1);
+            let kind_str = kv.get("kind").map(|s| s.to_ascii_uppercase()).unwrap_or_else(|| "PIPE".into());
+            let rkind = match kind_str.as_str() {
+                "DUCT" => crate::mepeng::RiserKind::DuctSupply,
+                "TRAY" => crate::mepeng::RiserKind::Tray,
+                _ => crate::mepeng::RiserKind::Pipe(PipeSys::HwSupply),
+            };
+            let created = crate::mepeng::create_vertical_riser(proj, rkind, pt.x, pt.y, *level, to_lv);
+            Ok(format!("RISER created={}", created.len()))
+        }
+        "BWO" => {
+            let margin = kv.get("margin").and_then(|s| parse_f32(s)).unwrap_or(50.0);
+            let ops = crate::mepeng::detect_bwo_openings(proj, margin);
+            Ok(format!("BWO openings={}", ops.len()))
+        }
+        "HYDRONICS" => {
+            let cfg = crate::mepeng::HydronicConfig::default();
+            let rep = crate::mepeng::analyze_hydronics(proj, &cfg);
+            let apply = pos.first().is_some_and(|s| s.eq_ignore_ascii_case("apply"))
+                || pos.iter().any(|s| s.eq_ignore_ascii_case("pipe"));
+            let changed = if apply {
+                crate::mepeng::apply_recommended_pipe_sizes(proj, &rep)
+            } else {
+                0
+            };
+            Ok(format!("HYDRONICS pipes={} resized={}", rep.rows.len(), changed))
+        }
+        "TRAYCHECK" => {
+            let cfg = crate::mepeng::TrayConfig::default();
+            let rep = crate::mepeng::analyze_cable_trays(proj, &cfg);
+            let fails = rep.rows.iter().filter(|r| matches!(r.fill_status, crate::mepeng::CheckStatus::Over)).count();
+            Ok(format!("TRAYCHECK trays={} fail={}", rep.rows.len(), fails))
+        }
         _ => Err(format!("unknown command: {cmd}")),
     }
 }

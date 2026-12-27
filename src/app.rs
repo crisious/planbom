@@ -291,6 +291,14 @@ pub struct App {
     pub air: crate::airflow::AirUi,
     /// Array copy of the selection
     pub array: crate::array::ArrayUi,
+    /// Korean 3-part unit-rate estimate and C3R XML export
+    pub kestimate: crate::kestimate::KEstimateUi,
+    /// OpenBIM IFC4 / BCF 2.1 state
+    pub openbim: crate::openbim::OpenBimUi,
+    /// MEP engineering (hydronics, cable tray, auto-crossing, riser, BWO)
+    pub mepeng: crate::mepeng::MepEngUi,
+    /// Raster underlay and VE revision diff
+    pub revdiff: crate::revdiff::RevDiffUi,
     pub defaults: Defaults,
     pub status: String,
     pub measure: Option<(P2, P2)>,
@@ -460,6 +468,10 @@ impl App {
             clash: Default::default(),
             air: Default::default(),
             array: Default::default(),
+            kestimate: Default::default(),
+            openbim: Default::default(),
+            mepeng: Default::default(),
+            revdiff: Default::default(),
             defaults: Defaults::default(),
             status: String::new(),
             measure: None,

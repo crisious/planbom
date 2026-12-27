@@ -32,6 +32,13 @@
 - **内蔵 MCP サーバー（`--mcp`）**：起動中のデスクトップ GUI へループバックブリッジ接続（`--mcp-standalone` でヘッドレス動作）し、`get_selection`・`select_elements`・`export_planscript`・`export_step` を提供します。
 - **板金展開 BOM・自動ルーティング・STEP エクスポート**：ダクト板厚別の展開 BOM、障害物回避の直交自動ルーティング（`ROUTE` / `AUTOROUTE` / `AUTOSIZE`）、純 Rust 実装の ISO 10303-21 `STEP`（`.step`）3D CAD エクスポートにデスクトップ・ウェブ両対応しています。
 
+### Wave 3 拡張機能（積算・OpenBIM・MEP エンジニアリング・図面差分）
+
+- **韓国式 3 分割単価・C3R 積算（`kestimate`）**：材料費／労務費／経費の 3 分割単価、高所割増、保温・塗装・貫通スリーブ同時算出、原価計算書および C3R XML/CSV 出力に対応。
+- **OpenBIM `IFC4` 入出力＆`BCF 2.1` 干渉レポート（`openbim`）**：純 Rust による `Qto_*` 数量付き `IFC4`（`.ifc`）往復変換と、オフスクリーン PNG スナップショット内蔵の `BCF 2.1`（`.bcfzip`）出力に対応。
+- **水配管・トレイ計算と自動迂回／立管／貫通 BWO（`mepeng`）**：Hazen-Williams 配管計算・管径自動反映、ケーブルトレイ 60% 充填率警告・電圧降下確認、干渉迂回（`AUTOCROSS`）、層間立管（`RISER`）、壁貫通開口（`BWO`）自動検出に対応。
+- **PNG 下絵・シンボル認識・リビジョン比較（`revdiff`）**：PNG ラスター下絵のデコードと 2 点縮尺補正、NCC/NMS テンプレートによるシンボル一括配置、新旧プロジェクトの VE 増減比較に対応。
+
 ## ソースからのビルド
 
 [Rust](https://rustup.rs) ツールチェーン（Edition 2021）が導入された環境で、リポジトリルートからビルドします。

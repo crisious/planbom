@@ -32,6 +32,13 @@ Enable AI drafting in Settings and verify your Anthropic Claude API key to recei
 - **Built-in MCP Server (`--mcp`)**: Auto-bridges to a running desktop GUI over loopback (or runs headless with `--mcp-standalone`), exposing `get_selection`, `select_elements`, `export_planscript`, and `export_step`.
 - **Sheet-Metal BOM, Auto-Routing & STEP Export**: Includes duct sheet-metal gauge BOM takeoff, obstacle-avoiding orthogonal auto-routing (`ROUTE` / `AUTOROUTE` / `AUTOSIZE`), and pure Rust ISO 10303-21 `STEP` (`.step`) 3D CAD export on both desktop and WebAssembly.
 
+### Wave 3 Features (Korean Cost Estimation, OpenBIM, MEP Engineering & Raster Diff)
+
+- **Korean 3-Way Unit Price & C3R Estimation (`kestimate`)**: Computes material/labor/expense unit prices, high-elevation surcharges, simultaneous insulation/painting/sleeve takeoffs, summary cost sheets, and C3R XML/CSV exports.
+- **OpenBIM `IFC4` I/O & `BCF 2.1` Clash Reporting (`openbim`)**: Pure Rust `IFC4` (`.ifc`) export/import round-trip with `Qto_*` quantities, plus `BCF 2.1` (`.bcfzip`) issue packages with embedded offscreen PNG snapshots.
+- **Hydronics, Cable Tray & Auto-Crossing/Riser/BWO (`mepeng`)**: Hazen-Williams pipe friction/sizing with auto-apply, cable tray 60% fill warning and voltage-drop checks, clash detour (`AUTOCROSS`), vertical risers (`RISER`), and wall penetration openings (`BWO`).
+- **PNG Underlay, Symbol Recognition & Revision Diff (`revdiff`)**: PNG raster underlay decoding with 2-point scale calibration, NCC/NMS template symbol auto-placement, and old/new project VE revision comparison.
+
 ## Building from Source
 
 Build from the repository root with the [Rust](https://rustup.rs) toolchain (Edition 2021):

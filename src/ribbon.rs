@@ -85,6 +85,14 @@ pub enum Cmd {
     Airflow,
     /// copies of the selection in rows and columns
     Array,
+    /// Korean 3-part unit-rate estimate and C3R XML export
+    KEstimate,
+    /// OpenBIM IFC4 / BCF 2.1 exchange
+    OpenBim,
+    /// MEP engineering (hydronics, cable tray, auto-crossing, riser, BWO)
+    MepEng,
+    /// Raster underlay and VE revision diff
+    RevDiff,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -270,6 +278,10 @@ impl App {
             Cmd::Clash => self.open_clash(),
             Cmd::Airflow => self.open_airflow(),
             Cmd::Array => self.open_array(),
+            Cmd::KEstimate => self.kestimate.open = !self.kestimate.open,
+            Cmd::OpenBim => self.openbim.open = !self.openbim.open,
+            Cmd::MepEng => self.mepeng.open = !self.mepeng.open,
+            Cmd::RevDiff => self.revdiff.open = !self.revdiff.open,
             Cmd::ToggleTags => self.tags_on = !self.tags_on,
             Cmd::AllLevels3d => {
                 self.all_levels_3d = !self.all_levels_3d;
@@ -313,6 +325,10 @@ impl App {
             Action::Cmd(Cmd::Clash) => self.clash.open,
             Action::Cmd(Cmd::Airflow) => self.air.open,
             Action::Cmd(Cmd::Array) => self.array.open,
+            Action::Cmd(Cmd::KEstimate) => self.kestimate.open,
+            Action::Cmd(Cmd::OpenBim) => self.openbim.open,
+            Action::Cmd(Cmd::MepEng) => self.mepeng.open,
+            Action::Cmd(Cmd::RevDiff) => self.revdiff.open,
             Action::Cmd(Cmd::CadModel) => self.cadqty.open && self.cadqty.tab == 0,
             Action::Cmd(Cmd::CadCount) => self.cadqty.open && self.cadqty.tab == 1,
             Action::Cmd(Cmd::CadScale) => self.cad_scale.open,
@@ -941,7 +957,7 @@ impl App {
         }
         egui::popup_below_widget(ui, popup_id, &fresp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
             ui.set_min_width(220.0);
-            let items: [(Icon, &str, Cmd); 18] = [
+            let items: [(Icon, &str, Cmd); 22] = [
                 (Icon::Home, t("시작 화면...", "Start Screen..."), Cmd::Start),
                 (Icon::New, t("새로 만들기   Ctrl+N", "New   Ctrl+N"), Cmd::New),
                 (Icon::Open, t("열기...   Ctrl+O", "Open...   Ctrl+O"), Cmd::Open),
@@ -958,6 +974,10 @@ impl App {
                 (Icon::BomDraft, t("BOM 초안 작성...", "BOM Draft..."), Cmd::BomDraft),
                 (Icon::Export3d, t("3D 모델 내보내기 (glTF)...", "Export 3D model (glTF)..."), Cmd::Export3d),
                 (Icon::Export3d, t("3D 모델 내보내기 (STEP)...", "Export 3D model (STEP)..."), Cmd::ExportStep),
+                (Icon::BomDraft, t("한국형 일위대가/C3R...", "Korean Estimate/C3R..."), Cmd::KEstimate),
+                (Icon::Export3d, t("OpenBIM (IFC4/BCF)...", "OpenBIM (IFC4/BCF)..."), Cmd::OpenBim),
+                (Icon::Clash, t("배관/전장/자동우회...", "Hydronics/Tray/Crossing..."), Cmd::MepEng),
+                (Icon::Examples, t("도면인식/리비전 비교...", "Raster/Revision Diff..."), Cmd::RevDiff),
                 (Icon::Settings, t("환경 설정...", "Options..."), Cmd::Options),
                 (Icon::Help, t("도움말   F1", "Help   F1"), Cmd::Help),
             ];

@@ -164,6 +164,71 @@ impl McpServer {
                     Err(e) => Err((-32000, format!("export_dxf failed: {e}"))),
                 }
             }
+            "get_korean_estimate" => {
+                let cfg = crate::kestimate::EstimateConfig::default();
+                let est = crate::kestimate::compute_korean_estimate(&self.proj, &cfg);
+                Ok(json!({
+                    "lines": est.lines.len(),
+                    "direct_material": est.summary.direct_material,
+                    "direct_labor": est.summary.direct_labor,
+                    "direct_expense": est.summary.direct_expense,
+                    "grand_total": est.summary.grand_total
+                }))
+            }
+            "export_c3r_xml" => {
+                let cfg = crate::kestimate::EstimateConfig::default();
+                let est = crate::kestimate::compute_korean_estimate(&self.proj, &cfg);
+                let name = args.get("project_name").and_then(|v| v.as_str()).unwrap_or("PlanBOM");
+                let xml = crate::kestimate::export_c3r_xml(&est, name);
+                Ok(json!({ "xml": xml, "bytes": xml.len() }))
+            }
+            "export_ifc4" => {
+                let name = args.get("project_name").and_then(|v| v.as_str()).unwrap_or("PlanBOM");
+                let ifc = crate::openbim::export_ifc4(&self.proj, name);
+                Ok(json!({ "ifc": ifc, "bytes": ifc.len() }))
+            }
+            "import_ifc" => {
+                let ifc = args.get("ifc").and_then(|v| v.as_str()).ok_or((-32602, "Missing 'ifc' string".into()))?;
+                let proj = crate::openbim::import_ifc(ifc).map_err(|e| (-32000, e))?;
+                let count = proj.elements.len();
+                self.proj = proj;
+                Ok(json!({ "imported_elements": count }))
+            }
+            "export_bcf_zip" => {
+                let bytes = crate::openbim::export_bcf_zip(&[]);
+                Ok(json!({ "bytes": bytes.len() }))
+            }
+            "run_hydronics_check" => {
+                let cfg = crate::mepeng::HydronicConfig::default();
+                let rep = crate::mepeng::analyze_hydronics(&self.proj, &cfg);
+                let apply = args.get("apply").and_then(|v| v.as_bool()).unwrap_or(false);
+                let resized = if apply {
+                    crate::mepeng::apply_recommended_pipe_sizes(&mut self.proj, &rep)
+                } else {
+                    0
+                };
+                Ok(json!({ "pipes": rep.rows.len(), "resized": resized }))
+            }
+            "run_tray_check" => {
+                let cfg = crate::mepeng::TrayConfig::default();
+                let rep = crate::mepeng::analyze_cable_trays(&self.proj, &cfg);
+                let fails = rep.rows.iter().filter(|r| matches!(r.fill_status, crate::mepeng::CheckStatus::Over)).count();
+                Ok(json!({ "trays": rep.rows.len(), "over": fails }))
+            }
+            "auto_resolve_crossings" => {
+                let clearance = args.get("clearance_mm").and_then(|v| v.as_f64()).unwrap_or(150.0) as f32;
+                let res = crate::mepeng::auto_resolve_crossings(&mut self.proj, None, clearance);
+                Ok(json!({ "resolved": res.resolved_count, "created": res.created_ids.len() }))
+            }
+            "detect_bwo_openings" => {
+                let margin = args.get("margin_mm").and_then(|v| v.as_f64()).unwrap_or(50.0) as f32;
+                let ops = crate::mepeng::detect_bwo_openings(&self.proj, margin);
+                Ok(json!({ "openings": ops.len() }))
+            }
+            "compare_revisions" => {
+                let rep = crate::revdiff::compare_projects(&self.proj, &self.proj);
+                Ok(json!({ "added": rep.added, "removed": rep.removed, "modified": rep.modified }))
+            }
             _ => Err((-32602, format!("Unknown tool: {name}"))),
         }
     }
