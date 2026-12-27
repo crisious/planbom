@@ -55,3 +55,10 @@ WebAssembly ベースの単一ウェブファイル（`web/PlanBOM.html`）を�
 - [`src/`](src/)：`eframe` / `egui` リボンインターフェース、2D 平面・3D 等角レンダラー、DWG/DXF パーサー、ルールベースおよび Claude 連携 BOM 積算エンジン
 - [`web/`](web/)：WebAssembly バンドルを内蔵したオフライン単一実行ファイル（[`web/PlanBOM.html`](web/PlanBOM.html)）およびウェブパッケージングスクリプト
 - [`assets/fonts/`](assets/fonts/)：韓／英 UI 切替（`한/EN`）および図面表記用の NanumGothic フォント — SIL Open Font License 1.1（[`assets/fonts/OFL.txt`](assets/fonts/OFL.txt)）に基づき同梱配布しています。
+
+## Wave 4 自律 BIM 設計・検証機能
+
+- **BIM 自律設計スタジオ**：Claude・Codex・Antigravity の 3 種 CLI と連携した初案作成・欠陥修正・視覚監査の閉ループ UI（オフライン決定的フォールバック対応）
+- **7 大 BIM 品質ゲート**：空間整合性・MEP 接続性・3D 干渉・ダクト風速・配管水理・ケーブルトレイ/BWO・IFC4 往復整合性/予算を 0〜100 点で採点
+- **PlanScript 高水準マクロ**：`ZONE_FLOOR`、`AUTO_TERMINALS`、`AUTO_MEP_SYSTEM`、`AUTO_SLEEVES`
+- **サンドボックス MCP・バッチ CLI**：`--mcp-sandbox <dir>` 隔離ブリッジおよび `--auto-bim <brief.json> --out <dir>` ヘッドレス納品パッケージ 9 種生成

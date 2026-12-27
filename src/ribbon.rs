@@ -75,6 +75,7 @@ pub enum Cmd {
     BomDraft,
     /// open the multi-CLI AI task automation window
     AiAuto,
+    AutoBim,
     /// open the AI CAD / Text-to-MEP copilot window
     AiCopilot,
     /// open the options window
@@ -221,6 +222,7 @@ impl App {
             Cmd::Start => self.open_start(),
             Cmd::BomDraft => self.open_bom_draft(),
             Cmd::AiAuto => self.open_aiauto(),
+            Cmd::AutoBim => self.autobim.open = !self.autobim.open,
             Cmd::AiCopilot => self.open_copilot(),
             Cmd::Options => self.open_options(false),
             Cmd::Open => self.open_project(),
@@ -328,6 +330,7 @@ impl App {
             Action::Cmd(Cmd::KEstimate) => self.kestimate.open,
             Action::Cmd(Cmd::OpenBim) => self.openbim.open,
             Action::Cmd(Cmd::MepEng) => self.mepeng.open,
+            Action::Cmd(Cmd::AutoBim) => self.autobim.open,
             Action::Cmd(Cmd::RevDiff) => self.revdiff.open,
             Action::Cmd(Cmd::CadModel) => self.cadqty.open && self.cadqty.tab == 0,
             Action::Cmd(Cmd::CadCount) => self.cadqty.open && self.cadqty.tab == 1,
@@ -675,6 +678,7 @@ impl App {
                         Big(self.btn(t("물량표", "BOM"), Icon::Schedule, A::Cmd(Cmd::Schedule(Sched::Bom)), "")),
                         Big(self.btn(t("BOM\n초안", "BOM\nDraft"), Icon::BomDraft, A::Cmd(Cmd::BomDraft), t("지금까지 그린 모델로 물량표 초안 작성 (AI 사용 안 함)", "BOM draft from the model so far (no AI)"))),
                         Big(self.btn(t("AI\n자동화", "AI\nAuto"), Icon::Settings, A::Cmd(Cmd::AiAuto), t("Claude·Codex·Antigravity 멀티 CLI 역할 분담·교차 검증", "Multi-CLI role-based cross-check (Claude, Codex, Antigravity)"))),
+                        Big(self.btn(t("BIM\n스튜디오", "BIM\nStudio"), Icon::Settings, A::Cmd(Cmd::AutoBim), t("자율 BIM 설계 및 7대 품질 게이트 검증 스튜디오", "Autonomous BIM design and 7-gate quality verification studio"))),
                         Big(self.btn(t("AI\n코파일럿", "AI\nCopilot"), Icon::BomDraft, A::Cmd(Cmd::AiCopilot), t("자연어→PlanScript 작도 및 고스트 프리뷰", "Natural language to PlanScript drafting with ghost preview"))),
                         Big(self.btn(t("CSV\n내보내기", "Export\nCSV"), Icon::Export, A::Cmd(Cmd::ExportBom), "")),
                     ],

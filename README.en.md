@@ -55,3 +55,10 @@ Steps for repackaging the single-file WebAssembly web edition (`web/PlanBOM.html
 - [`src/`](src/): `eframe` / `egui` ribbon UI, 2D plan and 3D isometric renderers, DWG/DXF parser, and rule-based + Claude-assisted BOM takeoff engine
 - [`web/`](web/): Offline single-file bundle embedding WebAssembly ([`web/PlanBOM.html`](web/PlanBOM.html)) and web packaging scripts
 - [`assets/fonts/`](assets/fonts/): NanumGothic font for Korean/English UI toggle (`한/EN`) and drawing annotations — distributed under the SIL Open Font License 1.1 ([`assets/fonts/OFL.txt`](assets/fonts/OFL.txt)).
+
+## Wave 4 Autonomous BIM Design & Verification
+
+- **Autonomous BIM Studio**: Closed-loop UI integrating Claude, Codex, and Antigravity CLIs for drafting, repair, and visual audit (with deterministic offline fallback)
+- **7 BIM Quality Gates**: 0–100 scorecard covering spatial integrity, MEP connectivity, 3D clashes, duct airflow, hydronics, cable tray/BWO, and IFC4 round-trip/budget
+- **High-level PlanScript Macros**: `ZONE_FLOOR`, `AUTO_TERMINALS`, `AUTO_MEP_SYSTEM`, `AUTO_SLEEVES`
+- **Sandbox MCP & Batch CLI**: `--mcp-sandbox <dir>` isolated bridge and `--auto-bim <brief.json> --out <dir>` headless 9-file deliverable generator

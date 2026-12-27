@@ -792,6 +792,43 @@ fn exec_one(
             let fails = rep.rows.iter().filter(|r| matches!(r.fill_status, crate::mepeng::CheckStatus::Over)).count();
             Ok(format!("TRAYCHECK trays={} fail={}", rep.rows.len(), fails))
         }
+        "ZONE_FLOOR" => {
+            let lvl = kv.get("level").and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+            let w = kv.get("w").or_else(|| kv.get("width")).and_then(|s| parse_f32(s)).unwrap_or(24_000.0);
+            let d = kv.get("d").or_else(|| kv.get("depth")).and_then(|s| parse_f32(s)).unwrap_or(16_000.0);
+            let rx = kv.get("rooms_x").or_else(|| kv.get("rx")).and_then(|s| s.parse::<usize>().ok()).unwrap_or(3);
+            let ry = kv.get("rooms_y").or_else(|| kv.get("ry")).and_then(|s| s.parse::<usize>().ok()).unwrap_or(2);
+            let corr = kv.get("corridor").and_then(|s| parse_f32(s)).unwrap_or(2_400.0);
+            crate::autobim::macro_zone_floor(proj, lvl, w, d, rx, ry, corr)
+        }
+        "AUTO_TERMINALS" => {
+            let lvl = kv.get("level").and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+            let spacing = kv.get("spacing").and_then(|s| parse_f32(s)).unwrap_or(3_600.0);
+            let cfm = kv.get("cfm").and_then(|s| parse_f32(s)).unwrap_or(250.0);
+            crate::autobim::macro_auto_terminals(proj, lvl, spacing, cfm)
+        }
+        "AUTO_MEP_SYSTEM" => {
+            let lvl = kv.get("level").and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+            let duct = kv.get("duct").map(|s| s != "false" && s != "0").unwrap_or(true);
+            let pipe = kv.get("pipe").map(|s| s != "false" && s != "0").unwrap_or(true);
+            let tray = kv.get("tray").map(|s| s != "false" && s != "0").unwrap_or(true);
+            crate::autobim::macro_auto_mep_system(proj, lvl, duct, pipe, tray)
+        }
+        "AUTO_SLEEVES" => {
+            let lvl = kv.get("level").and_then(|s| s.parse::<usize>().ok());
+            crate::autobim::macro_auto_sleeves(proj, lvl)
+        }
+        "BIMCHECK" => {
+            let cfg = crate::bimcheck::BimCheckConfig::default();
+            let card = crate::bimcheck::evaluate_bim_gates(proj, &cfg);
+            Ok(format!(
+                "BIMCHECK score={:.1} grade={} passed={} defects={}",
+                card.total_score,
+                card.grade,
+                card.all_passed,
+                card.defects.len()
+            ))
+        }
         _ => Err(format!("unknown command: {cmd}")),
     }
 }

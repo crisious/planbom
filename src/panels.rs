@@ -1257,6 +1257,36 @@ impl App {
         }
         self.openbim.show(ctx, &self.proj);
         crate::mepeng::show_window(ctx, &mut self.mepeng, &mut self.proj);
+        match crate::autobim::show_window(ctx, &self.proj, &mut self.autobim) {
+            crate::autobim::AutoBimUiAction::None => {}
+            crate::autobim::AutoBimUiAction::Close => self.autobim.open = false,
+            crate::autobim::AutoBimUiAction::ApplyProject { project, summary } => {
+                self.snapshot();
+                self.proj = project;
+                self.status = summary;
+            }
+            crate::autobim::AutoBimUiAction::SavePackageZip { package } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        match crate::autobim::write_delivery_package_dir(&package, &dir) {
+                            Ok(files) => {
+                                self.status = format!("납품 패키지 {}개 파일 저장: {}", files.len(), dir.display());
+                            }
+                            Err(e) => {
+                                self.status = format!("납품 패키지 저장 실패: {e}");
+                            }
+                        }
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    if let Some((_, bytes)) = package.files.iter().find(|(n, _)| n == "model.ifc") {
+                        let _ = crate::platform::save("IFC4", "model.ifc", ("IFC4", &["ifc"]), None, bytes);
+                    }
+                }
+            }
+        }
         self.revdiff_window(ctx);
         if self.vv_open {
             let vi = self.cur_view;

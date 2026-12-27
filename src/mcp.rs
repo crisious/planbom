@@ -17,7 +17,32 @@ pub struct McpServer {
     pub selected: Vec<u64>,
     undo_stack: Vec<(Vec<Element>, u64)>,
     redo_stack: Vec<(Vec<Element>, u64)>,
+    pub sandbox_mode: bool,
+    pub sandbox_allow_write: bool,
 }
+
+const SANDBOX_READ_ONLY_TOOLS: &[&str] = &[
+    "get_model_summary",
+    "list_elements",
+    "get_selection",
+    "export_planscript",
+    "export_step",
+    "check_drawing",
+    "check_clashes",
+    "check_airflow",
+    "get_bom",
+    "render_png",
+    "evaluate_bim_gates",
+];
+
+const SANDBOX_WRITE_TOOLS: &[&str] = &[
+    "select_elements",
+    "run_planscript",
+    "run_auto_bim_macro",
+    "run_autonomous_bim",
+    "undo",
+    "redo",
+];
 
 impl McpServer {
     pub fn new(proj: Project) -> Self {
@@ -27,7 +52,31 @@ impl McpServer {
             selected: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            sandbox_mode: false,
+            sandbox_allow_write: true,
         }
+    }
+
+    pub fn new_sandbox(proj: Project, allow_write: bool) -> Self {
+        Self {
+            proj,
+            cur_level: 0,
+            selected: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            sandbox_mode: true,
+            sandbox_allow_write: allow_write,
+        }
+    }
+
+    pub fn is_tool_allowed(&self, name: &str) -> bool {
+        if !self.sandbox_mode {
+            return true;
+        }
+        if SANDBOX_READ_ONLY_TOOLS.contains(&name) {
+            return true;
+        }
+        self.sandbox_allow_write && SANDBOX_WRITE_TOOLS.contains(&name)
     }
 
     pub fn run_stdio(&mut self) -> io::Result<()> {
@@ -80,7 +129,20 @@ impl McpServer {
                 }
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(tools_list()),
+            "tools/list" => {
+                let mut list = tools_list();
+                if self.sandbox_mode {
+                    if let Some(arr) = list.get_mut("tools").and_then(|v| v.as_array_mut()) {
+                        arr.retain(|t| {
+                            t.get("name")
+                                .and_then(|n| n.as_str())
+                                .map(|n| self.is_tool_allowed(n))
+                                .unwrap_or(false)
+                        });
+                    }
+                }
+                Ok(list)
+            }
             "tools/call" => {
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
@@ -104,7 +166,16 @@ impl McpServer {
     }
 
     fn call_tool(&mut self, name: &str, args: &Value) -> Result<Value, (i32, String)> {
+        if !self.is_tool_allowed(name) {
+            return Err((
+                -32001,
+                format!("Tool '{name}' is not permitted in sandbox mode"),
+            ));
+        }
         match name {
+            "evaluate_bim_gates" => Ok(text_content(&self.tool_evaluate_bim_gates())),
+            "run_auto_bim_macro" => Ok(text_content(&self.tool_run_auto_bim_macro(args)?)),
+            "run_autonomous_bim" => Ok(text_content(&self.tool_run_autonomous_bim(args))),
             "get_model_summary" => Ok(text_content(&self.tool_model_summary())),
             "list_elements" => Ok(text_content(&self.tool_list_elements(args))),
             "get_selection" => Ok(text_content(&self.tool_get_selection())),
@@ -447,6 +518,81 @@ impl McpServer {
         })
     }
 
+    fn tool_evaluate_bim_gates(&self) -> Value {
+        let cfg = crate::bimcheck::BimCheckConfig::default();
+        let card = crate::bimcheck::evaluate_bim_gates(&self.proj, &cfg);
+        serde_json::to_value(&card).unwrap_or_else(|_| json!({ "total_score": card.total_score }))
+    }
+
+    fn tool_run_auto_bim_macro(&mut self, args: &Value) -> Result<Value, (i32, String)> {
+        let macro_name = args.get("macro").and_then(|v| v.as_str()).unwrap_or("");
+        let level = args
+            .get("level")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(self.cur_level);
+        self.snapshot();
+        let msg = match macro_name {
+            "zone_floor" => {
+                let w = args.get("width_mm").and_then(|v| v.as_f64()).unwrap_or(24_000.0) as f32;
+                let d = args.get("depth_mm").and_then(|v| v.as_f64()).unwrap_or(16_000.0) as f32;
+                let rx = args.get("rooms_x").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
+                let ry = args.get("rooms_y").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+                let corr = args.get("corridor_mm").and_then(|v| v.as_f64()).unwrap_or(2_400.0) as f32;
+                crate::autobim::macro_zone_floor(&mut self.proj, level, w, d, rx, ry, corr)
+            }
+            "auto_terminals" => {
+                let spacing = args.get("spacing_mm").and_then(|v| v.as_f64()).unwrap_or(3_600.0) as f32;
+                let cfm = args.get("cfm").and_then(|v| v.as_f64()).unwrap_or(250.0) as f32;
+                crate::autobim::macro_auto_terminals(&mut self.proj, level, spacing, cfm)
+            }
+            "auto_mep_system" => {
+                let duct = args.get("include_duct").and_then(|v| v.as_bool()).unwrap_or(true);
+                let pipe = args.get("include_pipe").and_then(|v| v.as_bool()).unwrap_or(true);
+                let tray = args.get("include_tray").and_then(|v| v.as_bool()).unwrap_or(true);
+                crate::autobim::macro_auto_mep_system(&mut self.proj, level, duct, pipe, tray)
+            }
+            "auto_sleeves" => crate::autobim::macro_auto_sleeves(&mut self.proj, Some(level)),
+            other => Err(format!("Unknown macro: {other}")),
+        };
+        match msg {
+            Ok(summary) => Ok(json!({ "ok": true, "summary": summary, "element_count": self.proj.elements.len() })),
+            Err(err) => {
+                if let Some((els, nid)) = self.undo_stack.pop() {
+                    self.proj.elements = els;
+                    self.proj.next_id = nid;
+                }
+                Err((-32602, err))
+            }
+        }
+    }
+
+    fn tool_run_autonomous_bim(&mut self, args: &Value) -> Value {
+        let brief = if let Some(b) = args.get("brief") {
+            serde_json::from_value::<crate::autobim::BimProgramBrief>(b.clone())
+                .unwrap_or_default()
+        } else {
+            let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            crate::autobim::parse_brief_text(text)
+        };
+        let cfg = crate::autobim::AutoBimConfig {
+            offline_mode: args.get("offline_mode").and_then(|v| v.as_bool()).unwrap_or(true),
+            target_score: brief.target_score,
+            ..crate::autobim::AutoBimConfig::default()
+        };
+        self.snapshot();
+        let res = crate::autobim::run_autonomous_bim_loop(&self.proj, &brief, &cfg, None);
+        self.proj = res.project;
+        json!({
+            "ok": true,
+            "passed": res.passed,
+            "initial_score": res.initial_score,
+            "final_score": res.final_score,
+            "summary": res.summary,
+            "element_count": self.proj.elements.len()
+        })
+    }
+
     fn tool_render_png(&self, args: &Value) -> Result<Value, (i32, String)> {
         let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(640).clamp(64, 1920) as usize;
         let height = args.get("height").and_then(|v| v.as_u64()).unwrap_or(480).clamp(64, 1080) as usize;
@@ -606,6 +752,45 @@ fn tools_list() -> Value {
                     "type": "object",
                     "required": ["path"],
                     "properties": { "path": { "type": "string" } }
+                }
+            },
+            {
+                "name": "evaluate_bim_gates",
+                "description": "Evaluate the 7 deterministic BIM quality gates and return a 0-100 scorecard.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "run_auto_bim_macro",
+                "description": "Run a Wave 4 deterministic BIM macro (zone_floor, auto_terminals, auto_mep_system, auto_sleeves).",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["macro"],
+                    "properties": {
+                        "macro": { "type": "string" },
+                        "level": { "type": "integer" },
+                        "width_mm": { "type": "number" },
+                        "depth_mm": { "type": "number" },
+                        "rooms_x": { "type": "integer" },
+                        "rooms_y": { "type": "integer" },
+                        "corridor_mm": { "type": "number" },
+                        "spacing_mm": { "type": "number" },
+                        "cfm": { "type": "number" },
+                        "include_duct": { "type": "boolean" },
+                        "include_pipe": { "type": "boolean" },
+                        "include_tray": { "type": "boolean" }
+                    }
+                }
+            },
+            {
+                "name": "run_autonomous_bim",
+                "description": "Run the autonomous BIM design and self-correction loop from a brief.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string" },
+                        "brief": { "type": "object" },
+                        "offline_mode": { "type": "boolean" }
+                    }
                 }
             }
         ]

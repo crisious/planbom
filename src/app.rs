@@ -297,6 +297,8 @@ pub struct App {
     pub openbim: crate::openbim::OpenBimUi,
     /// MEP engineering (hydronics, cable tray, auto-crossing, riser, BWO)
     pub mepeng: crate::mepeng::MepEngUi,
+    /// Autonomous multi-CLI BIM design studio
+    pub autobim: crate::autobim::AutoBimUi,
     /// Raster underlay and VE revision diff
     pub revdiff: crate::revdiff::RevDiffUi,
     pub defaults: Defaults,
@@ -471,6 +473,7 @@ impl App {
             kestimate: Default::default(),
             openbim: Default::default(),
             mepeng: Default::default(),
+            autobim: Default::default(),
             revdiff: Default::default(),
             defaults: Defaults::default(),
             status: String::new(),

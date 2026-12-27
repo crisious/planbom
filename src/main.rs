@@ -10,7 +10,9 @@ mod aicopilot;
 mod airflow;
 mod app;
 mod array;
+mod autobim;
 mod autoroute;
+mod bimcheck;
 mod cad;
 mod cadqty;
 mod clash;
@@ -99,12 +101,36 @@ fn main() -> eframe::Result<()> {
     let mut demo: Option<String> = None;
     let mut mcp_mode = false;
     let mut mcp_standalone = false;
+    let mut mcp_sandbox: Option<std::path::PathBuf> = None;
+    let mut mcp_allow_write = false;
+    let mut out_path: Option<std::path::PathBuf> = None;
+    let mut auto_bim_brief: Option<std::path::PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         if a == "--mcp" {
             mcp_mode = true;
         } else if a == "--mcp-standalone" {
             mcp_standalone = true;
+        } else if a == "--mcp-sandbox" {
+            if let Some(p) = args.next() {
+                mcp_sandbox = Some(p.into());
+            }
+        } else if let Some(p) = a.strip_prefix("--mcp-sandbox=") {
+            mcp_sandbox = Some(p.into());
+        } else if a == "--allow-write" {
+            mcp_allow_write = true;
+        } else if a == "--out" {
+            if let Some(p) = args.next() {
+                out_path = Some(p.into());
+            }
+        } else if let Some(p) = a.strip_prefix("--out=") {
+            out_path = Some(p.into());
+        } else if a == "--auto-bim" {
+            if let Some(p) = args.next() {
+                auto_bim_brief = Some(p.into());
+            }
+        } else if let Some(p) = a.strip_prefix("--auto-bim=") {
+            auto_bim_brief = Some(p.into());
         } else if a == "--demo" {
             // scripted walkthrough, only used together with --screenshot
             demo = Some("draw".into());
@@ -119,6 +145,40 @@ fn main() -> eframe::Result<()> {
         } else if !a.starts_with("--") {
             open_file = Some(a.into());
         }
+    }
+
+    if let Some(brief_path) = auto_bim_brief {
+        let dir = out_path.unwrap_or_else(|| std::path::PathBuf::from("autobim-out"));
+        let code = match autobim::run_headless_auto_bim_cli(
+            &brief_path.to_string_lossy(),
+            &dir.to_string_lossy(),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("Auto-BIM CLI error: {e}");
+                2
+            }
+        };
+        std::process::exit(code);
+    }
+
+    if let Some(snapshot_path) = mcp_sandbox {
+        let proj = std::fs::read_to_string(&snapshot_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<model::Project>(&s).ok())
+            .unwrap_or_else(model::Project::blank);
+        let mut srv = mcp::McpServer::new_sandbox(proj, mcp_allow_write);
+        if let Err(e) = srv.run_stdio() {
+            eprintln!("MCP sandbox error: {e}");
+        }
+        if let Some(out) = out_path {
+            if let Ok(json) = serde_json::to_string_pretty(&srv.proj) {
+                if let Err(e) = std::fs::write(&out, json) {
+                    eprintln!("MCP sandbox write error ({}): {e}", out.display());
+                }
+            }
+        }
+        return Ok(());
     }
 
     if mcp_mode {

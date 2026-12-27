@@ -29,6 +29,9 @@ pub enum CliKind {
     Agy,
 }
 
+/// Wave 4 public alias for `CliKind`.
+pub type Wave4CliKind = CliKind;
+
 impl CliKind {
     pub const ALL: [CliKind; 3] = [CliKind::Claude, CliKind::Codex, CliKind::Agy];
 
@@ -448,7 +451,15 @@ pub fn run_cli_blocking(kind: CliKind, exe: &PathBuf, prompt: &str, timeout: Dur
     let mut cmd = std::process::Command::new(exe);
     let args = if kind == CliKind::Agy {
         // Windows command-line limit safety: keep -p argument short when prompt is large
-        let arg_prompt = if prompt.len() < 16_000 { prompt } else { &prompt[..16_000] };
+        let arg_prompt = if prompt.len() < 16_000 {
+            prompt
+        } else {
+            let mut end = 16_000;
+            while end > 0 && !prompt.is_char_boundary(end) {
+                end -= 1;
+            }
+            &prompt[..end]
+        };
         cli_exec_args(kind, Some(arg_prompt))
     } else {
         cli_exec_args(kind, None)
@@ -563,6 +574,777 @@ pub fn run_cli_blocking(kind: CliKind, _exe: &PathBuf, _prompt: &str, _timeout: 
     }
 }
 
+// ---------------------------------------------------------------------------
+// Wave 4: Agentic 3-CLI Runtime
+// ---------------------------------------------------------------------------
+
+/// Specification for launching PlanBOM's isolated `--mcp-sandbox` MCP server.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct McpSandboxSpec {
+    pub exe_path: String,
+    pub snapshot_path: String,
+    pub allow_write: bool,
+    pub out_path: Option<String>,
+    pub allowed_tools: Vec<String>,
+}
+
+/// Request payload for an agentic local CLI invocation.
+#[derive(Clone, Debug)]
+pub struct AgenticRequest {
+    pub cli: Wave4CliKind,
+    pub system_prompt: String,
+    pub user_prompt: String,
+    pub json_schema: Option<String>,
+    pub image_paths: Vec<String>,
+    pub context_files: Vec<(String, String)>,
+    pub mcp_sandbox: Option<McpSandboxSpec>,
+    pub timeout_secs: u64,
+}
+
+/// Parsed streaming event emitted by `stream-json` or JSONL CLI outputs.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct AgenticEvent {
+    pub kind: String,
+    pub tool_name: Option<String>,
+    pub text: String,
+}
+
+/// Unified response from `run_agentic_cli`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct AgenticResponse {
+    pub ok: bool,
+    pub raw_output: String,
+    pub structured_json: Option<String>,
+    pub events: Vec<AgenticEvent>,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+}
+
+/// Cooperative cancellation handle shared between UI/orchestrator and CLI runner.
+#[derive(Clone)]
+pub struct CliCancelHandle(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Default for CliCancelHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CliCancelHandle {
+    pub fn new() -> Self {
+        Self(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)))
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Extract structured JSON from a CLI response: direct JSON parse first,
+/// then fallback to fenced ```json ... ``` code block extraction.
+pub fn extract_structured_json(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+    {
+        return Some(trimmed.to_string());
+    }
+    if let Some(block) = extract_json_block(trimmed) {
+        if serde_json::from_str::<serde_json::Value>(block).is_ok() {
+            return Some(block.to_string());
+        }
+    }
+    None
+}
+
+/// Parse `stream-json` (Claude / Agy) or JSONL (`codex --json`) lines into
+/// normalized `AgenticEvent` entries and assemble the final assistant text.
+pub fn parse_stream_events(raw: &str) -> (Vec<AgenticEvent>, String) {
+    let mut events = Vec::new();
+    let mut assembled = String::new();
+    let mut final_result: Option<String> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let ty = v
+            .get("type")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        match ty.as_str() {
+            "assistant" => {
+                // Claude / Agy stream-json assistant message
+                if let Some(content) = v
+                    .get("message")
+                    .and_then(|m| m.get("content"))
+                    .and_then(|c| c.as_array())
+                {
+                    for item in content {
+                        let it = item.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                        if it == "tool_use" {
+                            let name = item.get("name").and_then(|x| x.as_str()).map(|s| s.to_string());
+                            let input_str = item
+                                .get("input")
+                                .map(|i| i.to_string())
+                                .unwrap_or_default();
+                            events.push(AgenticEvent {
+                                kind: "tool_use".to_string(),
+                                tool_name: name,
+                                text: input_str,
+                            });
+                        } else if let Some(txt) = item.get("text").and_then(|x| x.as_str()) {
+                            if !assembled.is_empty() {
+                                assembled.push('\n');
+                            }
+                            assembled.push_str(txt);
+                            events.push(AgenticEvent {
+                                kind: "assistant".to_string(),
+                                tool_name: None,
+                                text: txt.to_string(),
+                            });
+                        }
+                    }
+                } else if let Some(txt) = v.get("text").and_then(|x| x.as_str()) {
+                    if !assembled.is_empty() {
+                        assembled.push('\n');
+                    }
+                    assembled.push_str(txt);
+                    events.push(AgenticEvent {
+                        kind: "assistant".to_string(),
+                        tool_name: None,
+                        text: txt.to_string(),
+                    });
+                }
+            }
+            "tool_use" => {
+                let name = v
+                    .get("name")
+                    .or_else(|| v.get("tool"))
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string());
+                let text = v
+                    .get("input")
+                    .map(|i| i.to_string())
+                    .or_else(|| v.get("text").and_then(|x| x.as_str()).map(|s| s.to_string()))
+                    .unwrap_or_default();
+                events.push(AgenticEvent {
+                    kind: "tool_use".to_string(),
+                    tool_name: name,
+                    text,
+                });
+            }
+            "tool_result" => {
+                let name = v
+                    .get("tool_name")
+                    .or_else(|| v.get("name"))
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string());
+                let text = v
+                    .get("content")
+                    .map(|c| {
+                        c.as_str()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| c.to_string())
+                    })
+                    .unwrap_or_default();
+                events.push(AgenticEvent {
+                    kind: "tool_result".to_string(),
+                    tool_name: name,
+                    text,
+                });
+            }
+            "result" => {
+                let res_text = v
+                    .get("result")
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string())
+                    .or_else(|| v.get("structured_output").map(|x| x.to_string()))
+                    .unwrap_or_default();
+                if !res_text.is_empty() {
+                    final_result = Some(res_text.clone());
+                }
+                events.push(AgenticEvent {
+                    kind: "result".to_string(),
+                    tool_name: None,
+                    text: res_text,
+                });
+            }
+            "error" => {
+                let msg = v
+                    .get("message")
+                    .or_else(|| v.get("error"))
+                    .map(|m| {
+                        m.as_str()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| m.to_string())
+                    })
+                    .unwrap_or_default();
+                events.push(AgenticEvent {
+                    kind: "error".to_string(),
+                    tool_name: None,
+                    text: msg,
+                });
+            }
+            "item.completed" => {
+                // Codex JSONL event format
+                if let Some(item) = v.get("item") {
+                    let it = item.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                    match it {
+                        "agent_message" => {
+                            if let Some(txt) = item.get("text").and_then(|x| x.as_str()) {
+                                final_result = Some(txt.to_string());
+                                events.push(AgenticEvent {
+                                    kind: "assistant".to_string(),
+                                    tool_name: None,
+                                    text: txt.to_string(),
+                                });
+                            }
+                        }
+                        "mcp_tool_call" | "command_execution" => {
+                            let name = item
+                                .get("tool")
+                                .or_else(|| item.get("name"))
+                                .and_then(|x| x.as_str())
+                                .map(|s| s.to_string());
+                            let text = item
+                                .get("result")
+                                .or_else(|| item.get("output"))
+                                .map(|x| {
+                                    x.as_str()
+                                        .map(|s| s.to_string())
+                                        .unwrap_or_else(|| x.to_string())
+                                })
+                                .unwrap_or_default();
+                            events.push(AgenticEvent {
+                                kind: "tool_result".to_string(),
+                                tool_name: name,
+                                text,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            other if !other.is_empty() => {
+                let text = v
+                    .get("text")
+                    .or_else(|| v.get("message"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if !text.is_empty() {
+                    events.push(AgenticEvent {
+                        kind: other.to_string(),
+                        tool_name: None,
+                        text,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let final_text = final_result.unwrap_or_else(|| {
+        if !assembled.is_empty() {
+            assembled
+        } else {
+            raw.trim().to_string()
+        }
+    });
+    (events, final_text)
+}
+
+/// Build the MCP sandbox JSON config payload for Claude `--mcp-config` / Agy `--settings`.
+pub fn build_mcp_sandbox_json(spec: &McpSandboxSpec) -> String {
+    let mut args = vec!["--mcp-sandbox".to_string(), spec.snapshot_path.clone()];
+    if spec.allow_write {
+        args.push("--allow-write".to_string());
+    }
+    if let Some(ref out_p) = spec.out_path {
+        if !out_p.is_empty() {
+            args.push("--out".to_string());
+            args.push(out_p.clone());
+        }
+    }
+    let val = serde_json::json!({
+        "mcpServers": {
+            "planbom": {
+                "command": spec.exe_path,
+                "args": args,
+            }
+        }
+    });
+    val.to_string()
+}
+
+/// Build verified CLI arguments for agentic execution.
+///
+/// Paths to temporary files (MCP config, schema file, last-message file,
+/// Agy settings/workspace dir) are supplied by the caller so this function
+/// stays pure and directly unit-testable.
+pub fn build_agentic_args(
+    req: &AgenticRequest,
+    mcp_config_path: Option<&str>,
+    schema_path: Option<&str>,
+    last_msg_path: Option<&str>,
+    settings_path: Option<&str>,
+    agy_workspace_dir: Option<&str>,
+) -> Vec<String> {
+    match req.cli {
+        CliKind::Claude => {
+            let mut args = vec![
+                "-p".to_string(),
+                "--no-session-persistence".to_string(),
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+                "--verbose".to_string(),
+                "--tools".to_string(),
+                String::new(),
+            ];
+            if !req.system_prompt.trim().is_empty() {
+                args.push("--system-prompt".to_string());
+                args.push(req.system_prompt.clone());
+            }
+            if let Some(ref schema) = req.json_schema {
+                if !schema.trim().is_empty() {
+                    args.push("--json-schema".to_string());
+                    args.push(schema.clone());
+                }
+            }
+            if let Some(mcp_p) = mcp_config_path {
+                args.push("--mcp-config".to_string());
+                args.push(mcp_p.to_string());
+                args.push("--strict-mcp-config".to_string());
+            }
+            args
+        }
+        CliKind::Codex => {
+            let mut args = vec![
+                "exec".to_string(),
+                "--ephemeral".to_string(),
+                "--skip-git-repo-check".to_string(),
+                "-s".to_string(),
+                "read-only".to_string(),
+                "--json".to_string(),
+            ];
+            if let Some(sp) = schema_path {
+                args.push("--output-schema".to_string());
+                args.push(sp.to_string());
+            }
+            for img in &req.image_paths {
+                args.push("-i".to_string());
+                args.push(img.clone());
+            }
+            if let Some(lp) = last_msg_path {
+                args.push("-o".to_string());
+                args.push(lp.to_string());
+            }
+            // Note: legacy `-c` MCP override is deprecated in codex-cli 0.180.0;
+            // we intentionally omit it on the default path.
+            args.push("-".to_string());
+            args
+        }
+        CliKind::Agy => {
+            let timeout = req.timeout_secs.max(1);
+            let mut args = vec![
+                "--disable-slash-commands".to_string(),
+                "--print-timeout".to_string(),
+                format!("{}s", timeout),
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+                "--sandbox".to_string(),
+            ];
+            if let Some(ref schema) = req.json_schema {
+                if !schema.trim().is_empty() {
+                    args.push("--json-schema".to_string());
+                    args.push(schema.clone());
+                }
+            }
+            if let Some(sp) = settings_path {
+                args.push("--settings".to_string());
+                args.push(sp.to_string());
+            }
+            if let Some(ws) = agy_workspace_dir {
+                args.push("--add-dir".to_string());
+                args.push(ws.to_string());
+            }
+            args.push("-p".to_string());
+            args.push(
+                "Read prompt.md and all context files in the added directory (including images under views/), then respond strictly following the requested format."
+                    .to_string(),
+            );
+            args
+        }
+    }
+}
+
+/// RAII guard that removes a temporary session directory on drop.
+#[cfg(not(target_arch = "wasm32"))]
+struct TempDirGuard(PathBuf);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TempDirGuard {
+    fn create(prefix: &str) -> std::io::Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("{}-{}-{}-{}", prefix, pid, ts, seq));
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Package `req` context files, prompt, and images into a workspace directory
+/// for `agy --add-dir` so `-p` never hits the 16KB Windows command-line limit.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn package_agy_workspace(req: &AgenticRequest, dir: &std::path::Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut created = Vec::new();
+    let mut prompt_md = String::new();
+    if !req.system_prompt.trim().is_empty() {
+        prompt_md.push_str("# System\n\n");
+        prompt_md.push_str(&req.system_prompt);
+        prompt_md.push_str("\n\n");
+    }
+    prompt_md.push_str("# Request\n\n");
+    prompt_md.push_str(&req.user_prompt);
+    let prompt_file = dir.join("prompt.md");
+    std::fs::write(&prompt_file, prompt_md)?;
+    created.push(prompt_file);
+
+    for (rel_name, content) in &req.context_files {
+        let clean = rel_name.trim_start_matches(['/', '\\']).replace("..", "_");
+        let target = dir.join(clean);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&target, content)?;
+        created.push(target);
+    }
+
+    if !req.image_paths.is_empty() {
+        let views_dir = dir.join("views");
+        std::fs::create_dir_all(&views_dir)?;
+        for img in &req.image_paths {
+            let src = std::path::Path::new(img);
+            if src.is_file() {
+                if let Some(fname) = src.file_name() {
+                    let dst = views_dir.join(fname);
+                    let _ = std::fs::copy(src, &dst);
+                    created.push(dst);
+                }
+            }
+        }
+    }
+    Ok(created)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn kill_process_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let pid = child.id().to_string();
+        let mut kill_cmd = std::process::Command::new("taskkill");
+        kill_cmd
+            .args(["/PID", &pid, "/T", "/F"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        apply_no_window(&mut kill_cmd);
+        let _ = kill_cmd.status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Run an agentic local CLI session with streaming event parsing, structured
+/// JSON extraction, cooperative cancellation, process-tree termination, and
+/// automatic temporary directory cleanup.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_agentic_cli(req: &AgenticRequest, cancel: Option<&CliCancelHandle>) -> AgenticResponse {
+    use std::io::Write;
+    use std::process::Stdio;
+    let started = std::time::Instant::now();
+
+    if cancel.is_some_and(|c| c.is_cancelled()) {
+        return AgenticResponse {
+            ok: false,
+            raw_output: String::new(),
+            structured_json: None,
+            events: Vec::new(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            error: Some(t("취소됨", "Cancelled").to_string()),
+        };
+    }
+
+    let Some(exe) = resolve_cli_path(req.cli, "") else {
+        return AgenticResponse {
+            ok: false,
+            raw_output: String::new(),
+            structured_json: None,
+            events: Vec::new(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            error: Some(
+                t("실행 파일을 찾지 못했습니다.", "Executable not found.").to_string(),
+            ),
+        };
+    };
+
+    let tmp_guard = match TempDirGuard::create("planbom-agentic") {
+        Ok(g) => g,
+        Err(e) => {
+            return AgenticResponse {
+                ok: false,
+                raw_output: String::new(),
+                structured_json: None,
+                events: Vec::new(),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                error: Some(e.to_string()),
+            };
+        }
+    };
+    let tmp_dir = tmp_guard.path();
+
+    let mut mcp_cfg_path: Option<String> = None;
+    let mut schema_path: Option<String> = None;
+    let mut last_msg_path: Option<String> = None;
+    let mut settings_path: Option<String> = None;
+    let mut agy_ws_dir: Option<String> = None;
+
+    match req.cli {
+        CliKind::Claude => {
+            if let Some(ref sbx) = req.mcp_sandbox {
+                let p = tmp_dir.join("mcp_sandbox.json");
+                let _ = std::fs::write(&p, build_mcp_sandbox_json(sbx));
+                mcp_cfg_path = Some(p.to_string_lossy().to_string());
+            }
+        }
+        CliKind::Codex => {
+            if let Some(ref schema) = req.json_schema {
+                if !schema.trim().is_empty() {
+                    let p = tmp_dir.join("output_schema.json");
+                    let _ = std::fs::write(&p, schema);
+                    schema_path = Some(p.to_string_lossy().to_string());
+                }
+            }
+            let lm = tmp_dir.join("last_message.txt");
+            last_msg_path = Some(lm.to_string_lossy().to_string());
+        }
+        CliKind::Agy => {
+            let ws = tmp_dir.join("agy_ws");
+            if std::fs::create_dir_all(&ws).is_ok() {
+                let _ = package_agy_workspace(req, &ws);
+                agy_ws_dir = Some(ws.to_string_lossy().to_string());
+            }
+            if let Some(ref sbx) = req.mcp_sandbox {
+                let p = tmp_dir.join("agy_settings.json");
+                let _ = std::fs::write(&p, build_mcp_sandbox_json(sbx));
+                settings_path = Some(p.to_string_lossy().to_string());
+            }
+        }
+    }
+
+    let args = build_agentic_args(
+        req,
+        mcp_cfg_path.as_deref(),
+        schema_path.as_deref(),
+        last_msg_path.as_deref(),
+        settings_path.as_deref(),
+        agy_ws_dir.as_deref(),
+    );
+
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_no_window(&mut cmd);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return AgenticResponse {
+                ok: false,
+                raw_output: String::new(),
+                structured_json: None,
+                events: Vec::new(),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                error: Some(e.to_string()),
+            };
+        }
+    };
+
+    if req.cli != CliKind::Agy {
+        if let Some(mut stdin) = child.stdin.take() {
+            let combined_prompt = if req.cli == CliKind::Codex && !req.system_prompt.trim().is_empty() {
+                format!("{}\n\n{}", req.system_prompt, req.user_prompt)
+            } else {
+                req.user_prompt.clone()
+            };
+            let _ = stdin.write_all(combined_prompt.as_bytes());
+        }
+    } else {
+        drop(child.stdin.take());
+    }
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut s = String::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_string(&mut s);
+        }
+        s
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut s = String::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_string(&mut s);
+        }
+        s
+    });
+
+    let timeout = Duration::from_secs(req.timeout_secs.max(1));
+    let mut timed_out = false;
+    let mut cancelled = false;
+    loop {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            cancelled = true;
+            kill_process_tree(&mut child);
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    timed_out = true;
+                    kill_process_tree(&mut child);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            Err(_) => break,
+        }
+    }
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+
+    if cancelled {
+        let (events, _) = parse_stream_events(&stdout);
+        return AgenticResponse {
+            ok: false,
+            raw_output: stdout.trim().to_string(),
+            structured_json: None,
+            events,
+            elapsed_ms,
+            error: Some(t("취소됨", "Cancelled").to_string()),
+        };
+    }
+
+    if timed_out {
+        let (events, _) = parse_stream_events(&stdout);
+        return AgenticResponse {
+            ok: false,
+            raw_output: stdout.trim().to_string(),
+            structured_json: None,
+            events,
+            elapsed_ms,
+            error: Some(format!(
+                "{} ({}s)",
+                t("시간 초과", "Timed out"),
+                timeout.as_secs()
+            )),
+        };
+    }
+
+    let (events, mut final_text) = parse_stream_events(&stdout);
+    if req.cli == CliKind::Codex {
+        if let Some(ref lp) = last_msg_path {
+            if let Ok(lm_text) = std::fs::read_to_string(lp) {
+                let t = lm_text.trim();
+                if !t.is_empty() {
+                    final_text = t.to_string();
+                }
+            }
+        }
+    }
+
+    let structured_json = extract_structured_json(&final_text);
+    let ok = !final_text.trim().is_empty();
+    let error = if ok {
+        None
+    } else {
+        Some(
+            stderr
+                .trim()
+                .lines()
+                .last()
+                .unwrap_or("No output")
+                .to_string(),
+        )
+    };
+
+    AgenticResponse {
+        ok,
+        raw_output: final_text,
+        structured_json,
+        events,
+        elapsed_ms,
+        error,
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn run_agentic_cli(_req: &AgenticRequest, _cancel: Option<&CliCancelHandle>) -> AgenticResponse {
+    AgenticResponse {
+        ok: false,
+        raw_output: String::new(),
+        structured_json: None,
+        events: Vec::new(),
+        elapsed_ms: 0,
+        error: Some(
+            t(
+                "로컬 CLI는 데스크톱 앱 전용입니다.",
+                "Local CLIs are available in the desktop app only.",
+            )
+            .to_string(),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -602,5 +1384,136 @@ mod tests {
         let a = cli_exec_args(CliKind::Agy, Some("hello"));
         assert!(a.contains(&"--disable-slash-commands".to_string()));
         assert!(a.contains(&"-p".to_string()));
+    }
+
+    #[test]
+    fn wave4_agentic_args_builder_all_clis() {
+        let req_claude = AgenticRequest {
+            cli: Wave4CliKind::Claude,
+            system_prompt: "You are BIM designer.".to_string(),
+            user_prompt: "Design 1F".to_string(),
+            json_schema: Some("{\"type\":\"object\"}".to_string()),
+            image_paths: Vec::new(),
+            context_files: Vec::new(),
+            mcp_sandbox: Some(McpSandboxSpec {
+                exe_path: "planbom.exe".to_string(),
+                snapshot_path: "C:/tmp/sbx".to_string(),
+                allow_write: true,
+                out_path: Some("C:/tmp/out.planbom".to_string()),
+                allowed_tools: vec!["run_planscript".to_string()],
+            }),
+            timeout_secs: 120,
+        };
+        let ca = build_agentic_args(&req_claude, Some("C:/tmp/mcp.json"), None, None, None, None);
+        assert!(ca.contains(&"-p".to_string()));
+        assert!(ca.contains(&"--no-session-persistence".to_string()));
+        assert!(ca.contains(&"--strict-mcp-config".to_string()));
+        assert!(ca.contains(&"--mcp-config".to_string()));
+        assert!(ca.contains(&"--tools".to_string()));
+        assert!(ca.contains(&String::new()));
+        assert!(ca.contains(&"--json-schema".to_string()));
+
+        let req_codex = AgenticRequest {
+            cli: Wave4CliKind::Codex,
+            system_prompt: String::new(),
+            user_prompt: "Fix clash".to_string(),
+            json_schema: Some("{\"type\":\"object\"}".to_string()),
+            image_paths: vec!["plan.png".to_string(), "iso.png".to_string()],
+            context_files: Vec::new(),
+            mcp_sandbox: None,
+            timeout_secs: 90,
+        };
+        let xa = build_agentic_args(
+            &req_codex,
+            None,
+            Some("C:/tmp/schema.json"),
+            Some("C:/tmp/last.txt"),
+            None,
+            None,
+        );
+        assert_eq!(xa.first().map(|s| s.as_str()), Some("exec"));
+        assert!(xa.contains(&"--ephemeral".to_string()));
+        assert!(xa.contains(&"--output-schema".to_string()));
+        assert!(xa.contains(&"-i".to_string()));
+        assert!(xa.contains(&"plan.png".to_string()));
+        assert!(xa.contains(&"iso.png".to_string()));
+        assert!(xa.contains(&"-o".to_string()));
+        assert_eq!(xa.last().map(|s| s.as_str()), Some("-"));
+
+        let req_agy = AgenticRequest {
+            cli: Wave4CliKind::Agy,
+            system_prompt: "Visual auditor".to_string(),
+            user_prompt: "Audit views".to_string(),
+            json_schema: Some("{\"type\":\"object\"}".to_string()),
+            image_paths: vec!["plan.png".to_string()],
+            context_files: Vec::new(),
+            mcp_sandbox: None,
+            timeout_secs: 180,
+        };
+        let aa = build_agentic_args(
+            &req_agy,
+            None,
+            None,
+            None,
+            Some("C:/tmp/settings.json"),
+            Some("C:/tmp/agy_ws"),
+        );
+        assert!(aa.contains(&"--disable-slash-commands".to_string()));
+        assert!(aa.contains(&"--sandbox".to_string()));
+        assert!(aa.contains(&"--add-dir".to_string()));
+        assert!(aa.contains(&"C:/tmp/agy_ws".to_string()));
+        assert!(aa.contains(&"--settings".to_string()));
+        assert!(aa.contains(&"180s".to_string()));
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn agy_large_context_workspace_packaging() {
+        let large = "A".repeat(20_000);
+        let req = AgenticRequest {
+            cli: Wave4CliKind::Agy,
+            system_prompt: "sys".to_string(),
+            user_prompt: large.clone(),
+            json_schema: None,
+            image_paths: Vec::new(),
+            context_files: vec![("context/model_summary.json".to_string(), "{\"ok\":true}".to_string())],
+            mcp_sandbox: None,
+            timeout_secs: 60,
+        };
+        let guard = TempDirGuard::create("planbom-agy-test").unwrap();
+        let files = package_agy_workspace(&req, guard.path()).unwrap();
+        assert_eq!(files.len(), 2);
+        let written_prompt = std::fs::read_to_string(guard.path().join("prompt.md")).unwrap();
+        assert!(written_prompt.len() > 20_000);
+        assert!(guard.path().join("context/model_summary.json").is_file());
+    }
+
+    #[test]
+    fn stream_events_and_structured_json_extraction() {
+        let stream = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"run_planscript","input":{"script":"ZONE_FLOOR"}}]}}
+{"type":"tool_result","tool_name":"run_planscript","content":"applied"}
+{"type":"result","result":"```json\n{\"score\":95,\"approved\":true}\n```"}"#;
+        let (events, final_text) = parse_stream_events(stream);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].kind, "tool_use");
+        assert_eq!(events[0].tool_name.as_deref(), Some("run_planscript"));
+        assert_eq!(events[1].kind, "tool_result");
+        assert_eq!(events[2].kind, "result");
+        let sj = extract_structured_json(&final_text).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&sj).unwrap();
+        assert_eq!(v["score"], 95);
+        assert_eq!(v["approved"], true);
+
+        let direct = "{\"direct\": 1}";
+        assert_eq!(extract_structured_json(direct).as_deref(), Some(direct));
+    }
+
+    #[test]
+    fn cancel_handle_toggles() {
+        let h = CliCancelHandle::new();
+        assert!(!h.is_cancelled());
+        let h2 = h.clone();
+        h2.cancel();
+        assert!(h.is_cancelled());
     }
 }

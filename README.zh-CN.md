@@ -55,3 +55,10 @@ cargo build --release
 - [`src/`](src/)：`eframe` / `egui` 功能区界面、2D 平面与 3D 等轴测渲染器、DWG/DXF 解析器、基于规则及 Claude 联动的 BOM 算量引擎
 - [`web/`](web/)：内嵌 WebAssembly 包的离线单文件网页版（[`web/PlanBOM.html`](web/PlanBOM.html)）及网页打包脚本
 - [`assets/fonts/`](assets/fonts/)：用于韩/英界面切换（`한/EN`）与图纸标注的 NanumGothic 字体 — 依据 SIL Open Font License 1.1（[`assets/fonts/OFL.txt`](assets/fonts/OFL.txt)）随项目一同分发。
+
+## Wave 4 自主 BIM 设计与验证功能
+
+- **BIM 自主设计工作室**：联动 Claude、Codex、Antigravity 三种 CLI 的草案生成、缺陷修复与视觉审查闭环 UI（支持离线确定性回退）
+- **7 大 BIM 质量门禁**：从空间完整性、MEP 连通性、3D 碰撞、风管流速、水力计算、桥架/BWO 与 IFC4 往返一致性/预算进行 0–100 评分
+- **PlanScript 高级宏**：`ZONE_FLOOR`、`AUTO_TERMINALS`、`AUTO_MEP_SYSTEM`、`AUTO_SLEEVES`
+- **沙盒 MCP 与批处理 CLI**：`--mcp-sandbox <dir>` 隔离桥接与 `--auto-bim <brief.json> --out <dir>` 无头 9 项交付包生成

@@ -55,3 +55,10 @@ WebAssembly 기반 단일 웹 파일(`web/PlanBOM.html`)을 다시 패키징하�
 - [`src/`](src/): `eframe` / `egui` 리본 인터페이스, 2D 평면·3D 등각 렌더러, DWG/DXF 파서, 규칙 기반 및 Claude 연동 BOM 산출 엔진
 - [`web/`](web/): WebAssembly 번들을 내장한 오프라인 단일 실행 파일([`web/PlanBOM.html`](web/PlanBOM.html))과 웹 패키징 스크립트
 - [`assets/fonts/`](assets/fonts/): 한/영 UI 전환(`한/EN`) 및 도면 표기용 나눔고딕(NanumGothic) 글꼴 — SIL Open Font License 1.1([`assets/fonts/OFL.txt`](assets/fonts/OFL.txt))에 따라 함께 배포합니다.
+
+## Wave 4 자율 BIM 설계·검증 기능
+
+- **BIM 자율 설계 스튜디오**: Claude·Codex·Antigravity 3종 CLI 연동 초안 생성·결함 수정·시각 감사 폐루프 UI (오프라인 결정적 폴백 지원)
+- **7대 BIM 품질 게이트**: 공간 정합성·MEP 연결성·3D 간섭·덕트 유속·수배관 수리·케이블 트레이/BWO·IFC4 왕복 무결성/예산을 0~100점으로 채점
+- **PlanScript 고수준 매크로**: `ZONE_FLOOR`, `AUTO_TERMINALS`, `AUTO_MEP_SYSTEM`, `AUTO_SLEEVES`
+- **샌드박스 MCP 및 배치 CLI**: `--mcp-sandbox <dir>` 격리 브리지와 `--auto-bim <brief.json> --out <dir>` 헤드리스 납품 패키지 9종 생성
