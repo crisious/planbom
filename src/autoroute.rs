@@ -94,11 +94,32 @@ fn seg_hits_rect(a: P2, b: P2, c: P2, hw: f32, hd: f32) -> bool {
     false
 }
 
+/// External rectangular obstacle in plan coordinates (e.g. linked NWD member AABB).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ObstacleBox {
+    pub cx: f32,
+    pub cy: f32,
+    pub hw: f32,
+    pub hd: f32,
+}
+
 /// Compute an orthogonal (Manhattan) path from `start` to `end` on `level`,
 /// detouring around column obstacles when the direct L-shape intersects one.
 pub fn route_orthogonal(proj: &Project, level: usize, start: P2, end: P2) -> Vec<(P2, P2)> {
+    route_orthogonal_with_obstacles(proj, level, start, end, &[])
+}
+
+/// Compute an orthogonal (Manhattan) path detouring around both project columns
+/// and optional external AABB obstacles (such as linked NWD elements).
+pub fn route_orthogonal_with_obstacles(
+    proj: &Project,
+    level: usize,
+    start: P2,
+    end: P2,
+    extra: &[ObstacleBox],
+) -> Vec<(P2, P2)> {
     let clearance = 350.0;
-    let obstacles: Vec<(P2, f32, f32)> = proj
+    let mut obstacles: Vec<(P2, f32, f32)> = proj
         .elements
         .iter()
         .filter(|e| e.level == level)
@@ -107,6 +128,9 @@ pub fn route_orthogonal(proj: &Project, level: usize, start: P2, end: P2) -> Vec
             _ => None,
         })
         .collect();
+    for ob in extra {
+        obstacles.push((p2(ob.cx, ob.cy), ob.hw + clearance, ob.hd + clearance));
+    }
 
     let blocked = |p0: P2, p1: P2| -> bool {
         obstacles.iter().any(|(c, hw, hd)| seg_hits_rect(p0, p1, *c, *hw, *hd))
@@ -190,6 +214,80 @@ pub fn autoroute_level_ducts(proj: &mut Project, level: usize, z: f32) -> usize 
     created
 }
 
+/// Auto-route supply pipes from the first Equip on `level` to all sprinklers/terminals on `level`.
+pub fn autoroute_level_pipes(proj: &mut Project, level: usize, z: f32) -> usize {
+    let source = proj
+        .elements
+        .iter()
+        .find(|e| e.level == level && matches!(e.kind, Kind::Equip { .. }))
+        .and_then(|e| match &e.kind {
+            Kind::Equip { p, .. } => Some(*p),
+            _ => None,
+        });
+    let Some(src_p) = source else { return 0 };
+    let targets: Vec<P2> = proj
+        .elements
+        .iter()
+        .filter(|e| e.level == level)
+        .filter_map(|e| match &e.kind {
+            Kind::Sprinkler { p, .. } | Kind::Terminal { p, .. } => Some(*p),
+            _ => None,
+        })
+        .collect();
+    let mut created = 0usize;
+    for dst_p in targets {
+        for (a, b) in route_orthogonal(proj, level, src_p, dst_p) {
+            let id = proj.new_id();
+            proj.elements.push(Element {
+                id,
+                level,
+                kind: Kind::Pipe { a, b, dia: 50.0, z, sys: PipeSys::HwSupply },
+                mark: String::new(),
+                note: "AUTOROUTE".into(),
+            });
+            created += 1;
+        }
+    }
+    created
+}
+
+/// Auto-route cable trays from the first Panel on `level` to all lights on `level`.
+pub fn autoroute_level_trays(proj: &mut Project, level: usize, z: f32) -> usize {
+    let source = proj
+        .elements
+        .iter()
+        .find(|e| e.level == level && matches!(e.kind, Kind::Panel { .. } | Kind::Equip { .. }))
+        .and_then(|e| match &e.kind {
+            Kind::Panel { p, .. } | Kind::Equip { p, .. } => Some(*p),
+            _ => None,
+        });
+    let Some(src_p) = source else { return 0 };
+    let targets: Vec<P2> = proj
+        .elements
+        .iter()
+        .filter(|e| e.level == level)
+        .filter_map(|e| match &e.kind {
+            Kind::Light { p, .. } => Some(*p),
+            _ => None,
+        })
+        .collect();
+    let mut created = 0usize;
+    for dst_p in targets {
+        for (a, b) in route_orthogonal(proj, level, src_p, dst_p) {
+            let id = proj.new_id();
+            proj.elements.push(Element {
+                id,
+                level,
+                kind: Kind::Tray { a, b, w: 300.0, h: 100.0, z },
+                mark: String::new(),
+                note: "AUTOROUTE".into(),
+            });
+            created += 1;
+        }
+    }
+    created
+}
+
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
@@ -229,6 +327,14 @@ mod tests {
         });
         let segs = route_orthogonal(&proj, 0, p2(0.0, 0.0), p2(5000.0, 0.0));
         assert!(segs.len() >= 2, "expected detour around column, got {segs:?}");
+    }
+
+    #[test]
+    fn orthogonal_router_detours_around_external_obstacle_aabb() {
+        let proj = Project::blank();
+        let extra = [ObstacleBox { cx: 2500.0, cy: 0.0, hw: 400.0, hd: 400.0 }];
+        let segs = route_orthogonal_with_obstacles(&proj, 0, p2(0.0, 0.0), p2(5000.0, 0.0), &extra);
+        assert!(segs.len() >= 2, "expected detour around external AABB, got {segs:?}");
     }
 
     #[test]

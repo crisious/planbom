@@ -25,6 +25,13 @@ A design assistant that lets you draft walls, ducts, piping, and electrical equi
 
 Enable AI drafting in Settings and verify your Anthropic Claude API key to receive an enriched BOM draft generated solely from your item, specification, and quantity summary. Full source drawings are never transmitted, and the API key is saved locally on your PC only if you opt to store it.
 
+### AI CAD, Auto-Routing, STEP Export & MCP
+
+- **Multi-AI CLI Automation**: Connect locally installed Claude, Codex, and Antigravity CLIs for role-split workflows and cross-verification.
+- **`PlanScript` Console & AI Copilot**: Run commands and view live echo for manual drafting/array actions in the bottom console; use the Text-to-MEP AI Copilot with 2D/3D ghost previews and viewport selection context.
+- **Built-in MCP Server (`--mcp`)**: Auto-bridges to a running desktop GUI over loopback (or runs headless with `--mcp-standalone`), exposing `get_selection`, `select_elements`, `export_planscript`, and `export_step`.
+- **Sheet-Metal BOM, Auto-Routing & STEP Export**: Includes duct sheet-metal gauge BOM takeoff, obstacle-avoiding orthogonal auto-routing (`ROUTE` / `AUTOROUTE` / `AUTOSIZE`), and pure Rust ISO 10303-21 `STEP` (`.step`) 3D CAD export on both desktop and WebAssembly.
+
 ## Building from Source
 
 Build from the repository root with the [Rust](https://rustup.rs) toolchain (Edition 2021):

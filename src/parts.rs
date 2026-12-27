@@ -1974,6 +1974,7 @@ pub enum Fmt {
     Stl,
     Obj,
     Glb,
+    Step,
 }
 
 impl Fmt {
@@ -1982,6 +1983,7 @@ impl Fmt {
             Fmt::Stl => "stl",
             Fmt::Obj => "obj",
             Fmt::Glb => "glb",
+            Fmt::Step => "step",
         }
     }
     pub fn filter(self) -> crate::platform::Filter<'static> {
@@ -1989,6 +1991,7 @@ impl Fmt {
             Fmt::Stl => ("STL", &["stl"]),
             Fmt::Obj => ("Wavefront OBJ", &["obj"]),
             Fmt::Glb => ("glTF binary", &["glb"]),
+            Fmt::Step => ("STEP 3D CAD", &["step", "stp"]),
         }
     }
 }
@@ -2159,6 +2162,7 @@ pub fn export_bytes(def: &PartDef, m: &PartMesh, fmt: Fmt) -> Vec<u8> {
         Fmt::Stl => stl_bytes(m, &def.name),
         Fmt::Obj => obj_text(m, &def.name).into_bytes(),
         Fmt::Glb => part_glb(def, m),
+        Fmt::Step => crate::stepout::export_mesh_step(m, &def.name).into_bytes(),
     }
 }
 
@@ -3206,6 +3210,18 @@ impl App {
         self.save_file(t("건물 3D 모델 내보내기 (glTF)", "Export building 3D model (glTF)"), &name, Fmt::Glb.filter(), &bytes);
     }
 
+    /// The project's 3D architectural and MEP model as an ISO-10303-21 STEP file.
+    pub fn export_building_step(&mut self) {
+        let step = crate::stepout::export_project_step(&self.proj, None);
+        let name = format!("{}.step", safe_file_name(&self.proj.name));
+        self.save_file(
+            t("건물 3D 모델 내보내기 (STEP)", "Export building 3D model (STEP)"),
+            &name,
+            Fmt::Step.filter(),
+            step.as_bytes(),
+        );
+    }
+
     pub fn part_import(&mut self) {
         if let Some(r) = crate::platform::pick(crate::platform::Purpose::Parts, t("부품 파일 불러오기", "Load part file"), (t("부품 파일 (.json)", "Part file (.json)"), &["json"])) {
             self.file_opened(r);
@@ -3408,6 +3424,7 @@ impl App {
                         (Fmt::Stl, "STL", t("3D 프린팅용 STL (mm)", "STL for 3D printing (mm)")),
                         (Fmt::Obj, "OBJ", t("Wavefront OBJ (mm, Z 위)", "Wavefront OBJ (mm, Z up)")),
                         (Fmt::Glb, "glTF", t("glTF 2.0 바이너리 (.glb, 웹·AR 뷰어)", "glTF 2.0 binary (.glb, web and AR viewers)")),
+                        (Fmt::Step, "STEP", t("ISO 10303-21 STEP 3D CAD (.step, mm)", "ISO 10303-21 STEP 3D CAD (.step, mm)")),
                     ] {
                         if tool_btn(ui, FIcon::Export, label, tip, has) {
                             acts.push(Act::Export(f));

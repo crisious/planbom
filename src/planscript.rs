@@ -147,7 +147,7 @@ TERMINAL pos=(6000,3000,2700) [size=600] [flow=600] [sys=sa|ra|ea] | \
 SPRINKLER pos=(3000,3000,2700) | LIGHT pos=(3000,2000,2700) | PANEL pos=(500,500) [name=\"EP-1\"] | \
 DIM a=(0,0) b=(6000,0) [off=800] | TEXT p=(0,0) s=\"Note\" | \
 MOVE id=1 dx=500 dy=0 | RESIZE id=1 w=700 h=400 | SET id=1 mark=\"D-01\" note=\"...\" | \
-ARRAY id=1 count=4 dx=2500 dy=0 | DELETE id=1 | CLEAR [level|all] | UNDO | REDO | HELP"
+ARRAY id=1 count=4 dx=2500 dy=0 | DELETE id=1 | AUTOROUTE [DUCT|PIPE|TRAY] | AUTOSIZE | EXPORT | CLEAR [level|all] | UNDO | REDO | HELP"
 }
 
 // ---------------------------------------------------------------------------
@@ -669,9 +669,52 @@ fn exec_one(
             }
         }
         "AUTOROUTE" => {
-            let z = kv.get("z").and_then(|s| parse_f32(s)).unwrap_or(2950.0);
-            let n = crate::autoroute::autoroute_level_ducts(proj, *level, z);
-            Ok(format!("AUTOROUTE created {n} ducts"))
+            let kind_str = pos.first().map(|s| s.to_ascii_uppercase()).unwrap_or_else(|| "DUCT".into());
+            match kind_str.as_str() {
+                "PIPE" => {
+                    let z = kv.get("z").and_then(|s| parse_f32(s)).unwrap_or(3200.0);
+                    let n = crate::autoroute::autoroute_level_pipes(proj, *level, z);
+                    Ok(format!("AUTOROUTE PIPE created {n} pipes"))
+                }
+                "TRAY" => {
+                    let z = kv.get("z").and_then(|s| parse_f32(s)).unwrap_or(3600.0);
+                    let n = crate::autoroute::autoroute_level_trays(proj, *level, z);
+                    Ok(format!("AUTOROUTE TRAY created {n} trays"))
+                }
+                _ => {
+                    let z = kv.get("z").and_then(|s| parse_f32(s)).unwrap_or(2950.0);
+                    let n = crate::autoroute::autoroute_level_ducts(proj, *level, z);
+                    Ok(format!("AUTOROUTE DUCT created {n} ducts"))
+                }
+            }
+        }
+        "AUTOSIZE" => {
+            let af = crate::airflow::compute(proj, &crate::airflow::Limits::default());
+            let mut resized = 0usize;
+            for d in &af.ducts {
+                if let Some((sw, sh)) = d.suggest {
+                    if let Some(el) = proj.elements.iter_mut().find(|e| e.id == d.id) {
+                        if let Kind::Duct { w, h, .. } = &mut el.kind {
+                            if (*w - sw).abs() > 1.0 || (*h - sh).abs() > 1.0 {
+                                *w = sw;
+                                *h = sh;
+                                resized += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(format!("AUTOSIZE resized {resized} ducts"))
+        }
+        "EXPORT" => {
+            let scope_lv = if pos.first().is_some_and(|s| s.eq_ignore_ascii_case("all")) {
+                None
+            } else {
+                Some(*level)
+            };
+            let s = export_planscript(proj, scope_lv);
+            let lines = s.lines().filter(|l| !l.trim().is_empty() && !l.trim().starts_with('#')).count();
+            Ok(format!("EXPORT {lines} commands"))
         }
         "ROUTE" => {
             let (a, za) = kv.get("from").or_else(|| kv.get("a")).and_then(|s| parse_pt(s)).ok_or("ROUTE requires from=(x,y[,z])")?;
@@ -706,6 +749,128 @@ fn exec_one(
         }
         _ => Err(format!("unknown command: {cmd}")),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Bidirectional Model -> PlanScript serializer
+// ---------------------------------------------------------------------------
+
+/// Format a single element `Kind` as a `PlanScript` command line.
+pub fn format_element_kind(kind: &Kind, mark: &str) -> String {
+    let mark_arg = if mark.is_empty() {
+        String::new()
+    } else {
+        format!(" mark=\"{mark}\"")
+    };
+    match kind {
+        Kind::Wall { a, b, t, h, wt } => {
+            let wt_s = match wt {
+                WallType::Ext300 => "ext",
+                WallType::Part100 => "part",
+                WallType::Parapet => "parapet",
+                WallType::Int200 => "int",
+            };
+            format!("WALL p1=({:.0},{:.0}) p2=({:.0},{:.0}) t={:.0} h={:.0} wt={wt_s}{mark_arg}", a.x, a.y, b.x, b.y, t, h)
+        }
+        Kind::Door { host, d, w, h, flip } => {
+            format!("DOOR host={host} d={d:.0} w={w:.0} h={h:.0} flip={flip}{mark_arg}")
+        }
+        Kind::Window { host, d, w, h, sill } => {
+            format!("WINDOW host={host} d={d:.0} w={w:.0} h={h:.0} sill={sill:.0}{mark_arg}")
+        }
+        Kind::Column { p, w, d, h } => {
+            format!("COLUMN p=({:.0},{:.0}) w={w:.0} d={d:.0} h={h:.0}{mark_arg}", p.x, p.y)
+        }
+        Kind::Room { a, b, name, .. } => {
+            format!("ROOM a=({:.0},{:.0}) b=({:.0},{:.0}) name=\"{name}\"{mark_arg}", a.x, a.y, b.x, b.y)
+        }
+        Kind::Grid { a, b, label } => {
+            format!("GRID a=({:.0},{:.0}) b=({:.0},{:.0}) label=\"{label}\"{mark_arg}", a.x, a.y, b.x, b.y)
+        }
+        Kind::Duct { a, b, w, h, z, sys } => {
+            let sys_s = match sys {
+                DuctSys::Supply => "sa",
+                DuctSys::Return => "ra",
+                DuctSys::Exhaust => "ea",
+            };
+            format!("DUCT from=({:.0},{:.0},{z:.0}) to=({:.0},{:.0},{z:.0}) w={w:.0} h={h:.0} sys={sys_s}{mark_arg}", a.x, a.y, b.x, b.y)
+        }
+        Kind::Pipe { a, b, dia, z, sys } => {
+            let sys_s = match sys {
+                PipeSys::HwSupply => "hws",
+                PipeSys::HwReturn => "hwr",
+                PipeSys::ColdWater => "cw",
+                PipeSys::HotWater => "hw",
+                PipeSys::Sanitary => "san",
+                PipeSys::Fire => "fire",
+            };
+            format!("PIPE from=({:.0},{:.0},{z:.0}) to=({:.0},{:.0},{z:.0}) dn={dia:.0} sys={sys_s}{mark_arg}", a.x, a.y, b.x, b.y)
+        }
+        Kind::Tray { a, b, w, h, z } => {
+            format!("TRAY from=({:.0},{:.0},{z:.0}) to=({:.0},{:.0},{z:.0}) w={w:.0} h={h:.0}{mark_arg}", a.x, a.y, b.x, b.y)
+        }
+        Kind::Equip { p, w, d, h, rot, et, name } => {
+            let et_s = match et {
+                EquipType::Ahu => "ahu",
+                EquipType::Fcu => "fcu",
+                EquipType::Fan => "fan",
+                EquipType::Pump => "pump",
+                EquipType::Chiller => "chiller",
+                EquipType::Custom(_) => "fcu",
+            };
+            format!("EQUIP type={et_s} pos=({:.0},{:.0}) w={w:.0} d={d:.0} h={h:.0} rot={:.1} tag=\"{name}\"", p.x, p.y, rot.to_degrees())
+        }
+        Kind::Terminal { p, size, flow, z, sys } => {
+            let sys_s = match sys {
+                DuctSys::Supply => "sa",
+                DuctSys::Return => "ra",
+                DuctSys::Exhaust => "ea",
+            };
+            format!("TERMINAL pos=({:.0},{:.0},{z:.0}) size={size:.0} flow={flow:.0} sys={sys_s}{mark_arg}", p.x, p.y)
+        }
+        Kind::Sprinkler { p, z } => {
+            format!("SPRINKLER pos=({:.0},{:.0},{z:.0}){mark_arg}", p.x, p.y)
+        }
+        Kind::Light { p, w, d, z, rot } => {
+            format!("LIGHT pos=({:.0},{:.0},{z:.0}) w={w:.0} d={d:.0} rot={:.1}{mark_arg}", p.x, p.y, rot.to_degrees())
+        }
+        Kind::Panel { p, w, d, h, rot, name } => {
+            format!("PANEL pos=({:.0},{:.0}) w={w:.0} d={d:.0} h={h:.0} rot={:.1} name=\"{name}\"", p.x, p.y, rot.to_degrees())
+        }
+        Kind::Dim { a, b, off } => {
+            format!("DIM a=({:.0},{:.0}) b=({:.0},{:.0}) off={off:.0}", a.x, a.y, b.x, b.y)
+        }
+        Kind::Text { p, s, size } => {
+            format!("TEXT p=({:.0},{:.0}) s=\"{s}\" size={size:.1}", p.x, p.y)
+        }
+    }
+}
+
+/// Serialize a `Project` (all levels when `level` is `None`, or a single level)
+/// into executable `PlanScript` text.
+pub fn export_planscript(proj: &Project, level: Option<usize>) -> String {
+    let mut out = String::new();
+    out.push_str("# Exported by PlanBOM PlanScript\n");
+    let mut last_lv: Option<usize> = None;
+    for e in &proj.elements {
+        if let Some(only) = level {
+            if e.level != only {
+                continue;
+            }
+        }
+        if last_lv != Some(e.level) {
+            if let Some(lv) = proj.levels.get(e.level) {
+                out.push_str(&format!(
+                    "LEVEL \"{}\" elev={:.0} h={:.0}\n",
+                    lv.name, lv.elev, lv.height
+                ));
+            }
+            last_lv = Some(e.level);
+        }
+        out.push_str(&format_element_kind(&e.kind, &e.mark));
+        out.push('\n');
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -919,5 +1084,33 @@ DIM a=(0,0) b=(12000,0) off=800
         assert_eq!(prev.err_count, 2);
         assert_eq!(prev.ok_count, 0);
         assert!(prev.delta.is_empty());
+    }
+
+    #[test]
+    fn export_planscript_roundtrips_core_elements() {
+        let src_script = r#"
+WALL p1=(0,0) p2=(12000,0) h=3600 t=200 wt=ext
+COLUMN p=(6000,0) w=500 d=500 h=3600
+EQUIP type=ahu pos=(2000,2000) tag="AHU-1"
+DUCT from=(2000,2000,2900) to=(8000,2000,2900) w=600 h=400 sys=sa
+PIPE from=(1000,1000,2600) to=(9000,1000,2600) dn=80 sys=hws
+TRAY from=(0,3000,3400) to=(8000,3000,3400) w=300 h=100
+TERMINAL pos=(6000,2000,2700) size=600 flow=500 sys=sa
+"#;
+        let built = preview_script(&Project::blank(), 0, src_script);
+        assert_eq!(built.err_count, 0);
+        let exported = export_planscript(&built.proj, None);
+        let replayed = preview_script(&Project::blank(), 0, &exported);
+        assert_eq!(replayed.err_count, 0, "exported had errors:\n{exported}\n{:?}", replayed.outcomes);
+        assert_eq!(replayed.proj.elements.len(), built.proj.elements.len());
+    }
+
+    #[test]
+    fn autosize_command_runs_cleanly() {
+        let mut proj = Project::blank();
+        let s = preview_script(&proj, 0, "DUCT from=(0,0,2800) to=(5000,0,2800) w=300 h=200 sys=sa\nTERMINAL pos=(5000,0,2700) size=600 flow=1200 sys=sa");
+        proj = s.proj;
+        let res = preview_script(&proj, 0, "AUTOSIZE");
+        assert_eq!(res.err_count, 0, "{:?}", res.outcomes);
     }
 }

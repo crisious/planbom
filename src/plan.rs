@@ -704,7 +704,9 @@ impl App {
     fn create(&mut self, kind: Kind) -> u64 {
         self.snapshot();
         let lvl = self.level();
+        let line = crate::planscript::format_element_kind(&kind, "");
         let id = self.proj.add(lvl, kind);
+        self.echo(crate::planscript::EchoSource::Gui, line);
         self.changed();
         id
     }

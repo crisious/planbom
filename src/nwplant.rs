@@ -589,14 +589,24 @@ fn mm(s: &str) -> Option<f64> {
 
 /// "100mm" → "Ø100", "4in" → "4\"".
 fn bore(s: &str) -> Option<String> {
-    let (v, u) = amount(s)?;
+    let trimmed = s.trim();
+    let rest = if trimmed.len() >= 2 && trimmed[..2].eq_ignore_ascii_case("dn") {
+        trimmed[2..].trim_start()
+    } else if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("nps") {
+        trimmed[3..].trim_start()
+    } else {
+        trimmed
+    };
+    let (v, u) = amount(rest)?;
     if v <= 0.0 {
         return None;
     }
     let n = |v: f64| if (v - v.round()).abs() < 0.01 { format!("{:.0}", v) } else { format!("{v}") };
     match u.to_ascii_lowercase().as_str() {
         "in" | "\"" | "inch" => Some(format!("{}\"", n(v))),
-        _ => mm(s).map(|v| format!("Ø{}", n(v))),
+        "" if trimmed.len() >= 2 && trimmed[..2].eq_ignore_ascii_case("dn") => Some(format!("Ø{}", n(v))),
+        "" if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("nps") => Some(format!("Ø{}", n(v))),
+        _ => mm(rest).map(|v| format!("Ø{}", n(v))),
     }
 }
 
@@ -779,5 +789,25 @@ mod tests {
         assert_eq!(ifc("IfcElementAssembly").map(|x| x.0), Some(Role::Holds));
         assert_eq!(ifc("IfcBeamType"), None);
         assert_eq!(ifc("Beam"), None);
+    }
+
+    #[test]
+    fn phase4_plant_bore_weight_and_ifc_mep_mapping() {
+        // DN / NPS / mm / inch bore normalization
+        assert_eq!(bore("DN150").as_deref(), Some("Ø150"));
+        assert_eq!(bore("NPS 6").as_deref(), Some("Ø6"));
+        assert_eq!(bore("250 mm").as_deref(), Some("Ø250"));
+        assert_eq!(bore("2\"").as_deref(), Some("2\""));
+        assert_eq!(bore("0 in"), None);
+
+        // Weight unit normalization (kg / t / g / lb)
+        assert!((kg("250 kg").unwrap() - 250.0).abs() < 1e-6);
+        assert!((kg("0.5 t").unwrap() - 500.0).abs() < 1e-6);
+        assert!((kg("1500 g").unwrap() - 1.5).abs() < 1e-6);
+
+        // Additional IFC piping/ducting/equipment classes
+        assert_eq!(ifc("IfcPipeSegment"), Some((Role::Element, Kind::Pipe)));
+        assert_eq!(ifc("IfcDuctSegment"), Some((Role::Element, Kind::Duct)));
+        assert_eq!(ifc("IfcColumn"), Some((Role::Element, Kind::Column)));
     }
 }

@@ -802,4 +802,33 @@ mod tests {
         // more than 4 trailing bytes (even zeros) must be rejected
         assert!(Cur { d: &[1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0], p: 4 }.end().is_none());
     }
+
+    #[test]
+    fn rec_kind_line_and_point_helpers() {
+        let line = Rec {
+            kind: RecKind::Line,
+            v0: 0,
+            vn: 4,
+            i0: 0,
+            ino: 4,
+            lo: [0.0; 3],
+            hi: [1.0; 3],
+            rgba: None,
+        };
+        assert_eq!(line.tri_count(), 0);
+        assert_eq!(line.seg_count(), 2);
+
+        let pt = Rec {
+            kind: RecKind::Point,
+            v0: 0,
+            vn: 5,
+            i0: 0,
+            ino: 0,
+            lo: [0.0; 3],
+            hi: [1.0; 3],
+            rgba: None,
+        };
+        assert_eq!(pt.tri_count(), 0);
+        assert_eq!(pt.seg_count(), 0);
+    }
 }

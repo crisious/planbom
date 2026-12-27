@@ -25,6 +25,13 @@
 
 환경 설정에서 AI 초안 기능을 켜고 Anthropic Claude API 키를 입력해 연결을 확인하면, 품목·규격·수량 요약만을 바탕으로 보강된 BOM 초안을 받을 수 있습니다. 도면 원본 전체는 전송하지 않으며, API 키는 사용자가 저장을 선택한 경우에만 로컬 PC에 보관됩니다.
 
+### AI CAD · 자동 라우팅 · STEP · MCP
+
+- **멀티 AI CLI 연동 및 작업 자동화**: 로컬에 설치된 Claude · Codex · Antigravity CLI를 연결해 역할 분담과 교차 검증을 자동화합니다.
+- **`PlanScript` 명령줄 및 AI 제도 코파일럿**: 하단 콘솔에서 명령어와 마우스 작도·배열 Echo를 주고받고, Text-to-MEP 코파일럿으로 2D/3D 고스트 프리뷰 및 선택 요소 컨텍스트 기반 설계를 수행합니다.
+- **내장 MCP 서버 (`--mcp`)**: 실행 중인 GUI에 루프백 브리지로 연결하거나(`--mcp-standalone` 시 헤드리스), `get_selection` · `select_elements` · `export_planscript` · `export_step` 도구를 제공합니다.
+- **판금 전개 BOM · 자동 라우팅 · STEP 내보내기**: 덕트 판금 두께별 전개 BOM, 장애물 회피 직교 자동 라우팅(`ROUTE` / `AUTOROUTE` / `AUTOSIZE`), 순수 Rust ISO 10303-21 `STEP`(`.step`) 3D CAD 내보내기를 데스크톱과 웹에서 동일하게 지원합니다.
+
 ## 직접 빌드
 
 [Rust](https://rustup.rs) 툴체인(Edition 2021)이 설치된 환경에서 저장소 루트 기준으로 빌드합니다.

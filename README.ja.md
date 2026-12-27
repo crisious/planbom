@@ -25,6 +25,13 @@
 
 環境設定で AI 草案機能を有効にし、Anthropic Claude API キーを入力して接続を確認すると、品目・規格・数量のサマリーのみをもとに補強された BOM 草案を受け取れます。図面データ全体が送信されることはなく、API キーはユーザーが保存を選択した場合にのみローカル PC に保管されます。
 
+### AI CAD・自動ルーティング・STEP 出力・MCP
+
+- **マルチ AI CLI 連携と作業自動化**：ローカルに導入した Claude・Codex・Antigravity CLI を連携し、役割分担と相互検証を自動化します。
+- **`PlanScript` コンソール＆AI 製図コパイロット**：下部コンソールでコマンド実行や手動・配列作図の Echo を確認でき、Text-to-MEP コパイロットで 2D/3D ゴーストプレビューや選択要素コンテキストを活用した設計が可能です。
+- **内蔵 MCP サーバー（`--mcp`）**：起動中のデスクトップ GUI へループバックブリッジ接続（`--mcp-standalone` でヘッドレス動作）し、`get_selection`・`select_elements`・`export_planscript`・`export_step` を提供します。
+- **板金展開 BOM・自動ルーティング・STEP エクスポート**：ダクト板厚別の展開 BOM、障害物回避の直交自動ルーティング（`ROUTE` / `AUTOROUTE` / `AUTOSIZE`）、純 Rust 実装の ISO 10303-21 `STEP`（`.step`）3D CAD エクスポートにデスクトップ・ウェブ両対応しています。
+
 ## ソースからのビルド
 
 [Rust](https://rustup.rs) ツールチェーン（Edition 2021）が導入された環境で、リポジトリルートからビルドします。

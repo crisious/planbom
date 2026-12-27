@@ -14,6 +14,7 @@ use std::path::Path;
 pub struct McpServer {
     pub proj: Project,
     pub cur_level: usize,
+    pub selected: Vec<u64>,
     undo_stack: Vec<(Vec<Element>, u64)>,
     redo_stack: Vec<(Vec<Element>, u64)>,
 }
@@ -23,6 +24,7 @@ impl McpServer {
         Self {
             proj,
             cur_level: 0,
+            selected: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -105,6 +107,10 @@ impl McpServer {
         match name {
             "get_model_summary" => Ok(text_content(&self.tool_model_summary())),
             "list_elements" => Ok(text_content(&self.tool_list_elements(args))),
+            "get_selection" => Ok(text_content(&self.tool_get_selection())),
+            "select_elements" => Ok(text_content(&self.tool_select_elements(args))),
+            "export_planscript" => Ok(text_content(&self.tool_export_planscript(args))),
+            "export_step" => Ok(text_content(&self.tool_export_step(args))),
             "run_planscript" => Ok(text_content(&self.tool_run_planscript(args))),
             "undo" => {
                 let ok = if let Some((els, nid)) = self.undo_stack.pop() {
@@ -212,6 +218,64 @@ impl McpServer {
             })
             .collect();
         json!({ "count": items.len(), "elements": items })
+    }
+
+    fn tool_get_selection(&self) -> Value {
+        let items: Vec<Value> = self
+            .selected
+            .iter()
+            .filter_map(|id| self.proj.elements.iter().find(|e| e.id == *id))
+            .map(|e| {
+                let pts: Vec<[f32; 2]> = self.proj.elem_points(e).into_iter().map(|p| [p.x, p.y]).collect();
+                json!({
+                    "id": e.id,
+                    "level": e.level,
+                    "category": format!("{:?}", e.cat()),
+                    "mark": e.mark,
+                    "describe": e.describe(),
+                    "points_mm": pts
+                })
+            })
+            .collect();
+        json!({ "count": items.len(), "ids": self.selected, "elements": items })
+    }
+
+    fn tool_select_elements(&mut self, args: &Value) -> Value {
+        let ids: Vec<u64> = args
+            .get("ids")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_u64())
+                    .filter(|id| self.proj.elements.iter().any(|e| e.id == *id))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.selected = ids.clone();
+        json!({ "ok": true, "selected_count": ids.len(), "ids": ids })
+    }
+
+    fn tool_export_planscript(&self, args: &Value) -> Value {
+        let level = args.get("level").and_then(|v| v.as_u64()).map(|v| v as usize);
+        let script = planscript::export_planscript(&self.proj, level);
+        let line_count = script.lines().filter(|l| !l.trim().is_empty() && !l.trim().starts_with('#')).count();
+        json!({ "ok": true, "level": level, "lines": line_count, "script": script })
+    }
+
+    fn tool_export_step(&self, args: &Value) -> Value {
+        let level = args.get("level").and_then(|v| v.as_u64()).map(|v| v as usize);
+        let step = crate::stepout::export_project_step(&self.proj, level);
+        let solids = step.matches("FACETED_BREP('").count();
+        let bytes = step.len();
+        if let Some(path) = args.get("path").and_then(|v| v.as_str()) {
+            if !path.trim().is_empty() {
+                if let Err(e) = std::fs::write(path, step.as_bytes()) {
+                    return json!({ "ok": false, "error": e.to_string() });
+                }
+                return json!({ "ok": true, "level": level, "solids": solids, "bytes": bytes, "path": path });
+            }
+        }
+        json!({ "ok": true, "level": level, "solids": solids, "bytes": bytes, "step": step })
     }
 
     fn tool_run_planscript(&mut self, args: &Value) -> Value {
@@ -368,6 +432,43 @@ fn tools_list() -> Value {
                         "level": { "type": "integer" },
                         "category": { "type": "string" },
                         "limit": { "type": "integer" }
+                    }
+                }
+            },
+            {
+                "name": "get_selection",
+                "description": "Return currently selected viewport elements (id, category, mark, coordinates).",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "select_elements",
+                "description": "Set the viewport selection highlight to the given element IDs.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["ids"],
+                    "properties": {
+                        "ids": { "type": "array", "items": { "type": "integer" } }
+                    }
+                }
+            },
+            {
+                "name": "export_planscript",
+                "description": "Serialize the model (all levels or one level) back to executable PlanScript.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "level": { "type": "integer" }
+                    }
+                }
+            },
+            {
+                "name": "export_step",
+                "description": "Export the 3D architectural and MEP model as an ISO-10303-21 STEP (.step) file.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "level": { "type": "integer" },
+                        "path": { "type": "string" }
                     }
                 }
             },
@@ -606,12 +707,203 @@ pub fn base64_decode(s: &str) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
+// Live GUI <-> MCP Loopback Bridge (Auto Bridged / Headless mode)
+// ---------------------------------------------------------------------------
+
+pub struct BridgeReq {
+    pub raw_json: String,
+    pub reply_tx: std::sync::mpsc::Sender<Option<String>>,
+}
+
+pub struct McpBridge {
+    pub port: u16,
+    rx: std::sync::mpsc::Receiver<BridgeReq>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+pub fn bridge_state_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("planbom-mcp-bridge.json")
+}
+
+impl McpBridge {
+    pub fn start(ctx: eframe::egui::Context) -> io::Result<Self> {
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Arc,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let _ = listener.set_nonblocking(true);
+        let (tx, rx) = mpsc::channel::<BridgeReq>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_t = Arc::clone(&stop);
+
+        let info = json!({
+            "port": port,
+            "pid": std::process::id(),
+        });
+        let _ = std::fs::write(bridge_state_path(), info.to_string());
+
+        std::thread::spawn(move || {
+            while !stop_t.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let tx_c = tx.clone();
+                        let ctx_c = ctx.clone();
+                        std::thread::spawn(move || {
+                            let _ = handle_bridge_client(stream, tx_c, ctx_c);
+                        });
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(40));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(Self { port, rx, stop })
+    }
+
+    pub fn try_recv(&self) -> Option<BridgeReq> {
+        self.rx.try_recv().ok()
+    }
+}
+
+impl Drop for McpBridge {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let p = bridge_state_path();
+        if let Ok(s) = std::fs::read_to_string(&p) {
+            if let Ok(v) = serde_json::from_str::<Value>(&s) {
+                if v.get("port").and_then(|x| x.as_u64()) == Some(self.port as u64) {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+    }
+}
+
+fn handle_bridge_client(
+    stream: std::net::TcpStream,
+    tx: std::sync::mpsc::Sender<BridgeReq>,
+    ctx: eframe::egui::Context,
+) -> io::Result<()> {
+    let reader = io::BufReader::new(stream.try_clone()?);
+    let mut writer = io::BufWriter::new(stream);
+    for line in reader.lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (rtx, rrx) = std::sync::mpsc::channel();
+        if tx
+            .send(BridgeReq {
+                raw_json: trimmed.to_string(),
+                reply_tx: rtx,
+            })
+            .is_err()
+        {
+            break;
+        }
+        ctx.request_repaint();
+        match rrx.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok(Some(resp)) => {
+                writer.write_all(resp.as_bytes())?;
+                writer.write_all(b"\n")?;
+                writer.flush()?;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32000, "message": "GUI bridge timeout" }
+                });
+                writer.write_all(err.to_string().as_bytes())?;
+                writer.write_all(b"\n")?;
+                writer.flush()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// If a live PlanBOM GUI bridge is listening, transparently proxy stdin/stdout
+/// JSON-RPC lines to it. Returns `None` if no live bridge is available.
+pub fn try_run_bridged_stdio() -> Option<io::Result<()>> {
+    use std::net::{SocketAddr, TcpStream};
+    let s = std::fs::read_to_string(bridge_state_path()).ok()?;
+    let v: Value = serde_json::from_str(&s).ok()?;
+    let port = v.get("port")?.as_u64()? as u16;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let stream = TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(250)).ok()?;
+    Some(proxy_stdio_to_stream(stream))
+}
+
+fn proxy_stdio_to_stream(stream: std::net::TcpStream) -> io::Result<()> {
+    let mut sock_w = io::BufWriter::new(stream.try_clone()?);
+    let mut sock_r = io::BufReader::new(stream);
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    for line in stdin.lock().lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        sock_w.write_all(trimmed.as_bytes())?;
+        sock_w.write_all(b"\n")?;
+        sock_w.flush()?;
+        // Notifications expect no reply
+        if let Ok(req) = serde_json::from_str::<Value>(trimmed) {
+            if req.get("id").is_none() || req.get("method").and_then(|m| m.as_str()) == Some("notifications/initialized") {
+                continue;
+            }
+        }
+        let mut resp = String::new();
+        if sock_r.read_line(&mut resp)? == 0 {
+            break;
+        }
+        out.write_all(resp.as_bytes())?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_selection_and_export_tools_work() {
+        let mut srv = McpServer::new(Project::blank());
+        let _ = srv.handle_json_str(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_planscript","arguments":{"script":"WALL p1=(0,0) p2=(6000,0)\nDUCT from=(0,1000,2800) to=(4000,1000,2800) w=500 h=300"}}}"#);
+
+        let sel = srv
+            .handle_json_str(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"select_elements","arguments":{"ids":[2]}}}"#)
+            .unwrap();
+        assert!(sel["result"]["content"][0]["text"].as_str().unwrap().contains("\"selected_count\": 1"));
+
+        let got = srv
+            .handle_json_str(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_selection","arguments":{}}}"#)
+            .unwrap();
+        let got_txt = got["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(got_txt.contains("Duct"), "expected Duct in selection: {got_txt}");
+
+        let exp = srv
+            .handle_json_str(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"export_planscript","arguments":{}}}"#)
+            .unwrap();
+        let exp_txt = exp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(exp_txt.contains("WALL") && exp_txt.contains("DUCT"), "expected exported PlanScript: {exp_txt}");
+    }
 
     #[test]
     fn mcp_jsonrpc_roundtrip_end_to_end() {

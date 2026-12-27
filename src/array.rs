@@ -75,6 +75,7 @@ impl App {
         }
         let made = all.len() - first.len();
         self.sel = all;
+        self.echo(crate::planscript::EchoSource::Gui, format!("ARRAY n={nx}x{ny} dx={dx:.0} dy={dy:.0} count={made}"));
         self.changed();
         self.dirty = true;
         self.status = if is_english() { format!("Made {} copies in {nx} × {ny}. Ctrl+Z undoes it.", nx * ny - 1) } else { format!("{nx} × {ny} 배열로 사본 {}개를 만들었습니다 (요소 {made}개). Ctrl+Z로 되돌립니다.", nx * ny - 1) };

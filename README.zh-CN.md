@@ -25,6 +25,13 @@
 
 在环境设置中开启 AI 草案功能并填入 Anthropic Claude API 密钥完成连通校验后，可仅基于品目、规格与数量摘要获取补充完善的 BOM 草案。程序不会上传原始完整图纸，且仅在用户主动选择保存时才将 API 密钥保存在本地电脑上。
 
+### AI CAD、自动布线、STEP 导出与 MCP
+
+- **多 AI CLI 联动与任务自动化**：集成并调用本地 Claude、Codex、Antigravity CLI，实现角色分工与交叉校验自动化。
+- **`PlanScript` 命令行与 AI 制图副驾驶**：在底部控制台执行脚本并实时回显手动绘图/阵列操作；通过 Text-to-MEP AI 副驾驶进行 2D/3D 虚影预览及基于选中图元上下文的辅助设计。
+- **内置 MCP 服务（`--mcp`）**：通过本地回环桥接运行中的桌面 GUI（`--mcp-standalone` 可切换无头模式），提供 `get_selection`、`select_elements`、`export_planscript` 与 `export_step` 工具。
+- **钣金展开 BOM、自动布线与 STEP 导出**：桌面端与网页端均支持风管板厚展开 BOM、避障正交自动布线（`ROUTE` / `AUTOROUTE` / `AUTOSIZE`）以及纯 Rust ISO 10303-21 `STEP`（`.step`）3D CAD 导出。
+
 ## 从源码构建
 
 在已安装 [Rust](https://rustup.rs) 工具链（Edition 2021）的环境中，于仓库根目录执行编译：

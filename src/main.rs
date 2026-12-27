@@ -37,6 +37,7 @@ mod nwsample;
 mod nwui;
 mod nwview;
 mod planscript;
+mod stepout;
 mod raster;
 mod options;
 mod panels;
@@ -93,10 +94,13 @@ fn main() -> eframe::Result<()> {
     let mut open_file: Option<std::path::PathBuf> = None;
     let mut demo: Option<String> = None;
     let mut mcp_mode = false;
+    let mut mcp_standalone = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         if a == "--mcp" {
             mcp_mode = true;
+        } else if a == "--mcp-standalone" {
+            mcp_standalone = true;
         } else if a == "--demo" {
             // scripted walkthrough, only used together with --screenshot
             demo = Some("draw".into());
@@ -114,6 +118,14 @@ fn main() -> eframe::Result<()> {
     }
 
     if mcp_mode {
+        if open_file.is_none() && !mcp_standalone {
+            if let Some(res) = mcp::try_run_bridged_stdio() {
+                if let Err(e) = res {
+                    eprintln!("MCP bridge error: {e}");
+                }
+                return Ok(());
+            }
+        }
         let proj = if let Some(path) = open_file {
             std::fs::read_to_string(&path)
                 .ok()

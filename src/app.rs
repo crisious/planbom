@@ -364,6 +364,9 @@ pub struct App {
     pub cmdbar: crate::planscript::CmdBarUi,
     /// AI CAD / Text-to-MEP Copilot and ghost preview state.
     pub copilot: crate::aicopilot::AiCopilotUi,
+    /// Live GUI <-> MCP loopback bridge (desktop only).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub mcp_bridge: Option<crate::mcp::McpBridge>,
     /// Linked Navisworks models: the files as they were read, and what is shown of them
     pub nw: crate::nwlink::NwCache,
     pub nwv: crate::nwview::NwView,
@@ -372,6 +375,43 @@ pub struct App {
 }
 
 impl App {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn poll_mcp_bridge(&mut self) {
+        let mut reqs = Vec::new();
+        if let Some(br) = &self.mcp_bridge {
+            while let Some(r) = br.try_recv() {
+                reqs.push(r);
+            }
+        }
+        for req in reqs {
+            let mut srv = crate::mcp::McpServer::new(self.proj.clone());
+            srv.cur_level = self.level();
+            srv.selected = self.sel.iter().copied().collect();
+            let before_els = self.proj.elements.len();
+            let resp = srv.handle_json_str(&req.raw_json).map(|v| v.to_string());
+            // Apply model mutations or selection changes back to the live GUI
+            if req.raw_json.contains("run_planscript")
+                || req.raw_json.contains("load_project")
+                || req.raw_json.contains("undo")
+                || req.raw_json.contains("redo")
+            {
+                if srv.proj.elements.len() != before_els
+                    || srv.proj.next_id != self.proj.next_id
+                    || srv.proj.levels.len() != self.proj.levels.len()
+                {
+                    self.snapshot();
+                    self.proj = srv.proj;
+                    self.changed();
+                    self.cmdbar.push_echo(crate::planscript::EchoSource::Ai, "MCP live update", false);
+                }
+            }
+            if req.raw_json.contains("select_elements") {
+                self.sel = srv.selected.into_iter().collect();
+            }
+            let _ = req.reply_tx.send(resp);
+        }
+    }
+
     pub fn new(cc: &eframe::CreationContext<'_>, shot: Option<PathBuf>, open: Option<PathBuf>, demo: Option<String>) -> Self {
         crate::platform::set_ctx(&cc.egui_ctx);
         let korean_font = theme::setup_fonts(&cc.egui_ctx);
@@ -467,6 +507,8 @@ impl App {
             aiauto: Default::default(),
             cmdbar: Default::default(),
             copilot: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            mcp_bridge: None,
             nw: Default::default(),
             nwv: Default::default(),
             nwui: Default::default(),
@@ -476,6 +518,10 @@ impl App {
         crate::parts::sync(&app.proj.parts);
         if persist {
             app.apply_layout();
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                app.mcp_bridge = crate::mcp::McpBridge::start(cc.egui_ctx.clone()).ok();
+            }
         }
         let opened_file = open.is_some();
         if let Some(path) = open {
@@ -1338,6 +1384,8 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame_no += 1;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_mcp_bridge();
         // Walkthroughs click spots laid out for a 1600×900 window. On a smaller
         // screen draw smaller, so the layout (in points) stays the same.
         if self.demo.is_some() && self.shot.is_some() {

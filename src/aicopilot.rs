@@ -158,6 +158,7 @@ pub struct AiCopilotUi {
     pub script_draft: String,
     pub selected_cli: usize,
     pub multi_cli_auto: bool,
+    pub include_selection: bool,
     pub busy: bool,
     pub cancel_flag: Option<Arc<AtomicBool>>,
     pub rx: Option<Receiver<Result<AutoDesignOutput, String>>>,
@@ -175,6 +176,7 @@ impl Default for AiCopilotUi {
             script_draft: String::new(),
             selected_cli: 0,
             multi_cli_auto: false,
+            include_selection: true,
             busy: false,
             cancel_flag: None,
             rx: None,
@@ -206,12 +208,30 @@ pub fn extract_planscript_block(text: &str) -> String {
 
 /// Build a concise context-aware prompt for generating PlanScript commands.
 pub fn build_copilot_prompt(proj: &Project, cur_level: usize, user_request: &str) -> String {
+    build_copilot_prompt_with_selection(proj, cur_level, &[], user_request)
+}
+
+/// Build a context-aware prompt with selected viewport elements prioritized first.
+pub fn build_copilot_prompt_with_selection(
+    proj: &Project,
+    cur_level: usize,
+    selected_ids: &[u64],
+    user_request: &str,
+) -> String {
     let lv_name = proj.levels.get(cur_level).map(|l| l.name.as_str()).unwrap_or("Level 1");
     let mut ctx = String::new();
     ctx.push_str("You are a CAD/MEP drafting copilot for PlanBOM.\n");
     ctx.push_str("Output ONLY a ```planscript ... ``` code block containing valid PlanScript commands (mm units).\n");
     ctx.push_str("Syntax:\n");
     ctx.push_str(planscript::help_text());
+    if !selected_ids.is_empty() {
+        ctx.push_str(&format!("\n\nSelected viewport elements ({}):\n", selected_ids.len()));
+        for id in selected_ids {
+            if let Some(e) = proj.elements.iter().find(|el| el.id == *id) {
+                ctx.push_str(&format!("  * id={} {:?} mark=\"{}\" {}\n", e.id, e.cat(), e.mark, e.describe()));
+            }
+        }
+    }
     ctx.push_str(&format!("\n\nCurrent Level: {lv_name} (index {cur_level})\nExisting elements (up to 40):\n"));
     for e in proj.elements.iter().filter(|e| e.level == cur_level).take(40) {
         let desc = match &e.kind {
@@ -320,7 +340,12 @@ impl App {
             let multi = self.copilot.multi_cli_auto;
             let base_proj = self.proj.clone();
             let cur_lv = self.level();
-            let prompt = build_copilot_prompt(&base_proj, cur_lv, &req);
+            let sel_ids: Vec<u64> = if self.copilot.include_selection {
+                self.sel.iter().copied().collect()
+            } else {
+                Vec::new()
+            };
+            let prompt = build_copilot_prompt_with_selection(&base_proj, cur_lv, &sel_ids, &req);
             let cancel = Arc::new(AtomicBool::new(false));
             let cancel_t = Arc::clone(&cancel);
             let (tx, rx) = std::sync::mpsc::channel();
@@ -465,6 +490,30 @@ impl App {
                     }
                 });
 
+                if !self.sel.is_empty() {
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let lbl = format!("{} ({})", t("선택 요소 컨텍스트 포함", "Include selection context"), self.sel.len());
+                        ui.checkbox(&mut self.copilot.include_selection, lbl);
+                        for id in self.sel.iter().take(6) {
+                            if let Some(e) = self.proj.elements.iter().find(|el| el.id == *id) {
+                                let pill = format!("#{} {:?} {}", e.id, e.cat(), e.mark);
+                                let pill = pill.trim().to_string();
+                                egui::Frame::new()
+                                    .fill(Color32::from_rgb(0x1E, 0x3A, 0x5F))
+                                    .corner_radius(8.0)
+                                    .inner_margin(egui::Margin::symmetric(6, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(pill).size(10.5).color(Color32::from_rgb(0x93, 0xC5, 0xFD)));
+                                    });
+                            }
+                        }
+                        if self.sel.len() > 6 {
+                            ui.label(RichText::new(format!("+{}", self.sel.len() - 6)).size(10.5).color(Color32::from_rgb(0x93, 0xC5, 0xFD)));
+                        }
+                    });
+                }
+
                 ui.add_space(4.0);
                 ui.label(t("자연어 작도 요청:", "Natural language request:"));
                 ui.add(
@@ -497,6 +546,11 @@ impl App {
                     }
                     if ui.button(t("예제: 기계실 배관", "Preset: Mech Piping")).clicked() {
                         self.copilot.script_draft = PRESET_MECH_PIPING.into();
+                        do_preview = true;
+                    }
+                    if ui.button(t("현재 도면 스크립트 불러오기", "Load Current PlanScript")).clicked() {
+                        self.copilot.script_draft = planscript::export_planscript(&self.proj, Some(self.level()));
+                        self.copilot.status_msg = t("현재 층을 PlanScript로 내보냈습니다.", "Exported current level to PlanScript.").into();
                         do_preview = true;
                     }
                 });

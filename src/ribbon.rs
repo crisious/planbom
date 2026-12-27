@@ -66,6 +66,7 @@ pub enum Cmd {
     PartPlace,
     PartExport(crate::parts::Fmt),
     Export3d,
+    ExportStep,
     PartImport,
     PartSave,
     /// open the start screen
@@ -233,6 +234,7 @@ impl App {
             Cmd::PartPlace => self.part_place(),
             Cmd::PartExport(f) => self.part_export(f),
             Cmd::Export3d => self.export_building_glb(),
+            Cmd::ExportStep => self.export_building_step(),
             Cmd::PartImport => self.part_import(),
             Cmd::PartSave => self.part_save(),
             Cmd::Undo => self.undo(),
@@ -701,8 +703,10 @@ impl App {
                             self.btn(t("STL (3D 프린팅)", "STL (3D printing)"), Icon::Export3d, A::Cmd(Cmd::PartExport(Fmt::Stl)), t("부품을 STL로 내보내기", "Export the part as STL")),
                             self.btn("OBJ", Icon::Export3d, A::Cmd(Cmd::PartExport(Fmt::Obj)), t("부품을 OBJ로 내보내기", "Export the part as OBJ")),
                             self.btn("glTF (.glb)", Icon::Export3d, A::Cmd(Cmd::PartExport(Fmt::Glb)), t("부품을 glTF 바이너리로 내보내기", "Export the part as binary glTF")),
+                            self.btn("STEP (.step)", Icon::Export3d, A::Cmd(Cmd::PartExport(Fmt::Step)), t("부품을 ISO 10303-21 STEP 3D CAD 파일로 내보내기", "Export the part as ISO 10303-21 STEP 3D CAD")),
                         ]),
                         Big(self.btn(t("건물\n3D glTF", "Building\n3D glTF"), Icon::Export3d, A::Cmd(Cmd::Export3d), t("3D 뷰에 보이는 건물 모델을 glTF(.glb)로 내보내기", "Export the building shown in the 3D view as glTF (.glb)"))),
+                        Big(self.btn(t("건물\nSTEP", "Building\nSTEP"), Icon::Export3d, A::Cmd(Cmd::ExportStep), t("프로젝트 3D 건축·설비 모델을 ISO 10303-21 STEP(.step)으로 내보내기", "Export the 3D architectural and MEP model as ISO 10303-21 STEP (.step)"))),
                     ],
                 });
                 v.push(RPanel {
@@ -937,7 +941,7 @@ impl App {
         }
         egui::popup_below_widget(ui, popup_id, &fresp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
             ui.set_min_width(220.0);
-            let items: [(Icon, &str, Cmd); 17] = [
+            let items: [(Icon, &str, Cmd); 18] = [
                 (Icon::Home, t("시작 화면...", "Start Screen..."), Cmd::Start),
                 (Icon::New, t("새로 만들기   Ctrl+N", "New   Ctrl+N"), Cmd::New),
                 (Icon::Open, t("열기...   Ctrl+O", "Open...   Ctrl+O"), Cmd::Open),
@@ -953,6 +957,7 @@ impl App {
                 (Icon::ExportDxf, t("평면 DXF 내보내기...", "Export plan (DXF)..."), Cmd::ExportDxf),
                 (Icon::BomDraft, t("BOM 초안 작성...", "BOM Draft..."), Cmd::BomDraft),
                 (Icon::Export3d, t("3D 모델 내보내기 (glTF)...", "Export 3D model (glTF)..."), Cmd::Export3d),
+                (Icon::Export3d, t("3D 모델 내보내기 (STEP)...", "Export 3D model (STEP)..."), Cmd::ExportStep),
                 (Icon::Settings, t("환경 설정...", "Options..."), Cmd::Options),
                 (Icon::Help, t("도움말   F1", "Help   F1"), Cmd::Help),
             ];
