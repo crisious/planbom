@@ -1724,6 +1724,660 @@ pub fn export_bcf_zip(issues: &[BcfIssue]) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
+// BCF 2.1 (.bcfzip) Reader (Pure Rust ZIP + lightweight XML tag scanner)
+// ---------------------------------------------------------------------------
+
+/// A single comment parsed from a BCF 2.1 `markup.bcf` file.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ImportedBcfComment {
+    pub guid: String,
+    pub date: String,
+    pub author: String,
+    pub comment: String,
+}
+
+/// A single issue topic parsed from a BCF 2.1 `.bcfzip` archive.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ImportedBcfTopic {
+    pub guid: String,
+    pub topic_type: String,
+    pub status: String,
+    pub priority: String,
+    pub title: String,
+    pub author: String,
+    pub assigned_to: String,
+    pub description: String,
+    pub camera_pos_mm: Option<[f32; 3]>,
+    pub camera_dir: Option<[f32; 3]>,
+    pub camera_up: Option<[f32; 3]>,
+    pub selected_guids: Vec<String>,
+    pub has_snapshot: bool,
+    pub comments: Vec<ImportedBcfComment>,
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn extract_xml_attr(tag_head: &str, attr_name: &str) -> Option<String> {
+    let needle_dq = format!("{attr_name}=\"");
+    if let Some(pos) = tag_head.find(&needle_dq) {
+        let rest = &tag_head[pos + needle_dq.len()..];
+        if let Some(end) = rest.find('"') {
+            return Some(xml_unescape(&rest[..end]));
+        }
+    }
+    let needle_sq = format!("{attr_name}='");
+    if let Some(pos) = tag_head.find(&needle_sq) {
+        let rest = &tag_head[pos + needle_sq.len()..];
+        if let Some(end) = rest.find('\'') {
+            return Some(xml_unescape(&rest[..end]));
+        }
+    }
+    None
+}
+
+fn extract_xml_tag_text(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut search = 0usize;
+    while let Some(rel) = xml[search..].find(&open) {
+        let start = search + rel;
+        let after = start + open.len();
+        let next_ch = xml[after..].chars().next();
+        if !matches!(next_ch, Some('>') | Some(' ') | Some('\t') | Some('\r') | Some('\n') | Some('/')) {
+            search = after;
+            continue;
+        }
+        let gt_rel = xml[after..].find('>')?;
+        let gt_pos = after + gt_rel;
+        if xml[after..gt_pos].trim_end().ends_with('/') {
+            return Some(String::new());
+        }
+        let content_start = gt_pos + 1;
+        let end_rel = xml[content_start..].find(&close)?;
+        return Some(xml_unescape(xml[content_start..content_start + end_rel].trim()));
+    }
+    None
+}
+
+fn extract_xml_block<'a>(xml: &'a str, tag: &str) -> Option<(&'a str, &'a str)> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut search = 0usize;
+    while let Some(rel) = xml[search..].find(&open) {
+        let start = search + rel;
+        let after = start + open.len();
+        let next_ch = xml[after..].chars().next();
+        if !matches!(next_ch, Some('>') | Some(' ') | Some('\t') | Some('\r') | Some('\n')) {
+            search = after;
+            continue;
+        }
+        let gt_rel = xml[after..].find('>')?;
+        let head = &xml[after..after + gt_rel];
+        let body_start = after + gt_rel + 1;
+        let end_rel = xml[body_start..].find(&close)?;
+        let body = &xml[body_start..body_start + end_rel];
+        return Some((head, body));
+    }
+    None
+}
+
+fn parse_xml_vec3(xml: &str, tag: &str, scale: f32) -> Option<[f32; 3]> {
+    let (_, body) = extract_xml_block(xml, tag)?;
+    let x = extract_xml_tag_text(body, "X")?.parse::<f32>().ok()?;
+    let y = extract_xml_tag_text(body, "Y")?.parse::<f32>().ok()?;
+    let z = extract_xml_tag_text(body, "Z")?.parse::<f32>().ok()?;
+    Some([x * scale, y * scale, z * scale])
+}
+
+fn parse_bcf_comments(markup_xml: &str) -> Vec<ImportedBcfComment> {
+    let mut comments = Vec::new();
+    let mut search = 0usize;
+    while let Some(rel) = markup_xml[search..].find("<Comment") {
+        let start = search + rel;
+        let after = start + "<Comment".len();
+        let next_ch = markup_xml[after..].chars().next();
+        if !matches!(next_ch, Some('>') | Some(' ') | Some('\t') | Some('\r') | Some('\n')) {
+            search = after;
+            continue;
+        }
+        let Some(gt_rel) = markup_xml[after..].find('>') else {
+            break;
+        };
+        let head = &markup_xml[after..after + gt_rel];
+        let body_start = after + gt_rel + 1;
+        let mut depth = 1usize;
+        let mut scan = body_start;
+        let mut end_pos = None;
+        while depth > 0 {
+            let next_open = markup_xml[scan..].find("<Comment").map(|i| scan + i);
+            let next_close = markup_xml[scan..].find("</Comment>").map(|i| scan + i);
+            match (next_open, next_close) {
+                (Some(o), Some(c)) if o < c => {
+                    let ch = markup_xml[o + "<Comment".len()..].chars().next();
+                    if matches!(ch, Some('>') | Some(' ') | Some('\t') | Some('\r') | Some('\n')) {
+                        depth += 1;
+                    }
+                    scan = o + "<Comment".len();
+                }
+                (_, Some(c)) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end_pos = Some(c);
+                        break;
+                    }
+                    scan = c + "</Comment>".len();
+                }
+                _ => break,
+            }
+        }
+        let Some(end_abs) = end_pos else {
+            break;
+        };
+        let end_rel = end_abs - body_start;
+        let body = &markup_xml[body_start..end_abs];
+        let guid = extract_xml_attr(head, "Guid").unwrap_or_default();
+        let date = extract_xml_tag_text(body, "Date").unwrap_or_default();
+        let author = extract_xml_tag_text(body, "Author").unwrap_or_default();
+        let comment = extract_xml_tag_text(body, "Comment").unwrap_or_default();
+        if !guid.is_empty() || !comment.is_empty() {
+            comments.push(ImportedBcfComment {
+                guid,
+                date,
+                author,
+                comment,
+            });
+        }
+        search = body_start + end_rel + "</Comment>".len();
+    }
+    comments
+}
+
+fn parse_bcf_selected_guids(vp_xml: &str) -> Vec<String> {
+    let mut guids = Vec::new();
+    let Some((_, sel_body)) = extract_xml_block(vp_xml, "Selection") else {
+        return guids;
+    };
+    let mut search = 0usize;
+    while let Some(rel) = sel_body[search..].find("<Component") {
+        let start = search + rel;
+        let after = start + "<Component".len();
+        let Some(gt_rel) = sel_body[after..].find('>') else {
+            break;
+        };
+        let head = &sel_body[after..after + gt_rel];
+        if let Some(g) = extract_xml_attr(head, "IfcGuid") {
+            if !g.is_empty() {
+                guids.push(g);
+            }
+        }
+        search = after + gt_rel + 1;
+    }
+    guids
+}
+
+/// Imports a BCF 2.1 `.bcfzip` archive from memory bytes into a list of `ImportedBcfTopic`.
+/// Supports both Stored and Deflate compressed entries. `CameraViewPoint` coordinates in metres
+/// are converted to PlanBOM millimetres (`* 1000.0`).
+pub fn import_bcf_zip(bytes: &[u8]) -> Result<Vec<ImportedBcfTopic>, String> {
+    let entries = crate::ziputil::extract_zip_entries(bytes)?;
+    let mut topic_map: std::collections::BTreeMap<String, ImportedBcfTopic> =
+        std::collections::BTreeMap::new();
+
+    for (raw_name, payload) in entries {
+        let norm = raw_name.replace('\\', "/");
+        let Some((folder, file)) = norm.split_once('/') else {
+            continue;
+        };
+        if folder.is_empty() {
+            continue;
+        }
+        let lower_file = file.to_ascii_lowercase();
+        let topic = topic_map
+            .entry(folder.to_string())
+            .or_insert_with(|| ImportedBcfTopic {
+                guid: folder.to_string(),
+                topic_type: String::new(),
+                status: String::new(),
+                priority: String::new(),
+                title: String::new(),
+                author: String::new(),
+                assigned_to: String::new(),
+                description: String::new(),
+                camera_pos_mm: None,
+                camera_dir: None,
+                camera_up: None,
+                selected_guids: Vec::new(),
+                has_snapshot: false,
+                comments: Vec::new(),
+            });
+
+        if lower_file == "markup.bcf" {
+            let xml = String::from_utf8_lossy(&payload);
+            if let Some((head, body)) = extract_xml_block(&xml, "Topic") {
+                if let Some(g) = extract_xml_attr(head, "Guid") {
+                    if !g.is_empty() {
+                        topic.guid = g;
+                    }
+                }
+                topic.topic_type = extract_xml_attr(head, "TopicType").unwrap_or_default();
+                topic.status = extract_xml_attr(head, "TopicStatus").unwrap_or_default();
+                topic.priority = extract_xml_tag_text(body, "Priority").unwrap_or_default();
+                topic.title = extract_xml_tag_text(body, "Title").unwrap_or_default();
+                topic.author = extract_xml_tag_text(body, "CreationAuthor").unwrap_or_default();
+                topic.assigned_to = extract_xml_tag_text(body, "AssignedTo").unwrap_or_default();
+                topic.description = extract_xml_tag_text(body, "Description").unwrap_or_default();
+            }
+            topic.comments = parse_bcf_comments(&xml);
+        } else if lower_file.ends_with(".bcfv") {
+            let xml = String::from_utf8_lossy(&payload);
+            let cam_block = extract_xml_block(&xml, "PerspectiveCamera")
+                .or_else(|| extract_xml_block(&xml, "OrthogonalCamera"));
+            if let Some((_, cam_body)) = cam_block {
+                topic.camera_pos_mm = parse_xml_vec3(cam_body, "CameraViewPoint", 1000.0);
+                topic.camera_dir = parse_xml_vec3(cam_body, "CameraDirection", 1.0);
+                topic.camera_up = parse_xml_vec3(cam_body, "CameraUpVector", 1.0);
+            }
+            topic.selected_guids = parse_bcf_selected_guids(&xml);
+        } else if lower_file.ends_with(".png") || lower_file.ends_with(".jpg") || lower_file.ends_with(".jpeg") {
+            topic.has_snapshot = !payload.is_empty();
+        }
+    }
+
+    Ok(topic_map.into_values().collect())
+}
+
+// ---------------------------------------------------------------------------
+// COBie 2.4 Required 8-Sheet Export (CSV / JSON / ZIP)
+// ---------------------------------------------------------------------------
+
+/// Summary counts for an exported COBie 2.4 dataset.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Cobie24Summary {
+    pub facility_name: String,
+    pub floor_count: usize,
+    pub space_count: usize,
+    pub type_count: usize,
+    pub component_count: usize,
+    pub system_count: usize,
+    pub connection_count: usize,
+    pub attribute_count: usize,
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn build_csv(headers: &[&str], rows: &[Vec<String>]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{}",
+        headers
+            .iter()
+            .map(|h| csv_escape(h))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    for row in rows {
+        let line = row
+            .iter()
+            .map(|cell| csv_escape(cell))
+            .collect::<Vec<_>>()
+            .join(",");
+        let _ = writeln!(out, "{line}");
+    }
+    out
+}
+
+fn collect_cobie24_sheets(
+    proj: &Project,
+    project_name: &str,
+) -> (Cobie24Summary, Vec<(&'static str, &'static [&'static str], Vec<Vec<String>>)>) {
+    const CREATED_BY: &str = "PlanBOM";
+    const CREATED_ON: &str = "2026-12-28T00:00:00";
+
+    let facility_name = if project_name.trim().is_empty() {
+        proj.name.clone()
+    } else {
+        project_name.trim().to_string()
+    };
+
+    // 1. Facility
+    let facility_rows = vec![vec![
+        facility_name.clone(),
+        CREATED_BY.to_string(),
+        CREATED_ON.to_string(),
+        "Building".to_string(),
+        facility_name.clone(),
+        "Default Site".to_string(),
+        "millimeters".to_string(),
+        "squaremeters".to_string(),
+        "KRW".to_string(),
+        "Exported from PlanBOM COBie 2.4".to_string(),
+    ]];
+
+    // 2. Floor
+    let floor_rows: Vec<Vec<String>> = proj
+        .levels
+        .iter()
+        .enumerate()
+        .map(|(i, lvl)| {
+            vec![
+                lvl.name.clone(),
+                CREATED_BY.to_string(),
+                CREATED_ON.to_string(),
+                "Floor".to_string(),
+                format!("{:.0}", lvl.elev),
+                format!("{:.0}", lvl.height),
+                format!("Level index {i}"),
+            ]
+        })
+        .collect();
+
+    // 3. Space (Room elements)
+    let mut space_rows = Vec::new();
+    for el in &proj.elements {
+        if let Kind::Room { a, b, name, .. } = &el.kind {
+            let floor_name = proj
+                .levels
+                .get(el.level)
+                .map(|l| l.name.clone())
+                .unwrap_or_else(|| format!("Level {}", el.level + 1));
+            let height = proj.levels.get(el.level).map(|l| l.height).unwrap_or(3000.0);
+            let area_m2 = ((b.x - a.x).abs() as f64 * (b.y - a.y).abs() as f64) / 1_000_000.0;
+            space_rows.push(vec![
+                name.clone(),
+                CREATED_BY.to_string(),
+                CREATED_ON.to_string(),
+                "Space".to_string(),
+                floor_name,
+                el.note.clone(),
+                format!("{:.0}", height),
+                format!("{area_m2:.2}"),
+                format!("{area_m2:.2}"),
+            ]);
+        }
+    }
+
+    // 4. Type, 5. Component, 6. System, 7. Connection, 8. Attribute
+    let mut type_set: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut component_rows = Vec::new();
+    let mut system_members: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut attribute_rows = Vec::new();
+    let mut mep_endpoints: Vec<(String, usize, [f32; 3])> = Vec::new();
+
+    for el in &proj.elements {
+        if matches!(
+            el.kind,
+            Kind::Room { .. } | Kind::Grid { .. } | Kind::Dim { .. } | Kind::Text { .. }
+        ) {
+            continue;
+        }
+        let type_name = el.type_name();
+        let cat_name = format!("{:?}", el.cat());
+        let comp_name = if el.mark.trim().is_empty() {
+            format!("{type_name}-{}", el.id)
+        } else {
+            format!("{} ({})", el.mark.trim(), el.id)
+        };
+        let floor_name = proj
+            .levels
+            .get(el.level)
+            .map(|l| l.name.clone())
+            .unwrap_or_else(|| format!("Level {}", el.level + 1));
+
+        type_set.entry(type_name.clone()).or_insert_with(|| {
+            vec![
+                type_name.clone(),
+                CREATED_BY.to_string(),
+                CREATED_ON.to_string(),
+                cat_name.clone(),
+                format!("PlanBOM {cat_name} type"),
+                "Fixed".to_string(),
+                "PlanBOM".to_string(),
+                type_name.clone(),
+                "20".to_string(),
+                "year".to_string(),
+            ]
+        });
+
+        component_rows.push(vec![
+            comp_name.clone(),
+            CREATED_BY.to_string(),
+            CREATED_ON.to_string(),
+            type_name.clone(),
+            floor_name,
+            el.note.clone(),
+            format!("SN-{}", el.id),
+            CREATED_ON[..10].to_string(),
+            el.mark.clone(),
+            ifc_global_id(&format!("elem:{}", el.id)),
+        ]);
+
+        let sys_name = match &el.kind {
+            Kind::Duct { sys, a, b, z, .. } => {
+                mep_endpoints.push((comp_name.clone(), el.level, [a.x, a.y, *z]));
+                mep_endpoints.push((comp_name.clone(), el.level, [b.x, b.y, *z]));
+                format!("Duct-{sys:?}")
+            }
+            Kind::Pipe { sys, a, b, z, .. } => {
+                mep_endpoints.push((comp_name.clone(), el.level, [a.x, a.y, *z]));
+                mep_endpoints.push((comp_name.clone(), el.level, [b.x, b.y, *z]));
+                format!("Pipe-{sys:?}")
+            }
+            Kind::Tray { a, b, z, .. } => {
+                mep_endpoints.push((comp_name.clone(), el.level, [a.x, a.y, *z]));
+                mep_endpoints.push((comp_name.clone(), el.level, [b.x, b.y, *z]));
+                "Elec-Tray".to_string()
+            }
+            Kind::Terminal { sys, p, z, flow, .. } => {
+                mep_endpoints.push((comp_name.clone(), el.level, [p.x, p.y, *z]));
+                attribute_rows.push(vec![
+                    "DesignFlow".to_string(),
+                    CREATED_BY.to_string(),
+                    CREATED_ON.to_string(),
+                    "MEP".to_string(),
+                    "Component".to_string(),
+                    comp_name.clone(),
+                    format!("{flow:.1}"),
+                    "CMH".to_string(),
+                    "Air terminal design flow".to_string(),
+                ]);
+                format!("Duct-{sys:?}")
+            }
+            Kind::Panel { p, .. } => {
+                mep_endpoints.push((comp_name.clone(), el.level, [p.x, p.y, 200.0]));
+                "Elec-Distribution".to_string()
+            }
+            Kind::Sprinkler { p, z } => {
+                mep_endpoints.push((comp_name.clone(), el.level, [p.x, p.y, *z]));
+                "Fire-Sprinkler".to_string()
+            }
+            Kind::Equip { et, .. } => format!("Equip-{et:?}"),
+            _ => String::new(),
+        };
+
+        if !sys_name.is_empty() {
+            system_members.entry(sys_name).or_default().push(comp_name.clone());
+        }
+
+        if !el.mark.trim().is_empty() {
+            attribute_rows.push(vec![
+                "SpoolTag".to_string(),
+                CREATED_BY.to_string(),
+                CREATED_ON.to_string(),
+                "Fabrication".to_string(),
+                "Component".to_string(),
+                comp_name,
+                el.mark.trim().to_string(),
+                "tag".to_string(),
+                "Element mark / spool identifier".to_string(),
+            ]);
+        }
+    }
+
+    let type_rows: Vec<Vec<String>> = type_set.into_values().collect();
+    let system_rows: Vec<Vec<String>> = system_members
+        .into_iter()
+        .map(|(sys, members)| {
+            vec![
+                sys.clone(),
+                CREATED_BY.to_string(),
+                CREATED_ON.to_string(),
+                "MEP".to_string(),
+                members.join(","),
+                format!("System {sys}"),
+            ]
+        })
+        .collect();
+
+    // 7. Connection (port endpoints within 50mm on the same level)
+    let mut connection_rows = Vec::new();
+    let mut conn_idx = 1usize;
+    let snap_sq = 50.0f32 * 50.0f32;
+    for i in 0..mep_endpoints.len() {
+        let (ref n1, l1, c1) = mep_endpoints[i];
+        for j in (i + 1)..mep_endpoints.len() {
+            let (ref n2, l2, c2) = mep_endpoints[j];
+            if l1 != l2 || n1 == n2 {
+                continue;
+            }
+            let dx = c1[0] - c2[0];
+            let dy = c1[1] - c2[1];
+            let dz = c1[2] - c2[2];
+            if dx * dx + dy * dy + dz * dz <= snap_sq {
+                connection_rows.push(vec![
+                    format!("CONN-{conn_idx:04}"),
+                    CREATED_BY.to_string(),
+                    CREATED_ON.to_string(),
+                    "Physical".to_string(),
+                    "Component".to_string(),
+                    n1.clone(),
+                    n2.clone(),
+                    "MEP port snap connection (<=50mm)".to_string(),
+                ]);
+                conn_idx += 1;
+            }
+        }
+    }
+
+    let summary = Cobie24Summary {
+        facility_name,
+        floor_count: floor_rows.len(),
+        space_count: space_rows.len(),
+        type_count: type_rows.len(),
+        component_count: component_rows.len(),
+        system_count: system_rows.len(),
+        connection_count: connection_rows.len(),
+        attribute_count: attribute_rows.len(),
+    };
+
+    const FACILITY_HDR: &[&str] = &[
+        "Name", "CreatedBy", "CreatedOn", "Category", "ProjectName",
+        "SiteName", "LinearUnits", "AreaUnits", "CurrencyUnit", "Description",
+    ];
+    const FLOOR_HDR: &[&str] = &[
+        "Name", "CreatedBy", "CreatedOn", "Category", "Elevation", "Height", "Description",
+    ];
+    const SPACE_HDR: &[&str] = &[
+        "Name", "CreatedBy", "CreatedOn", "Category", "FloorName",
+        "Description", "UsableHeight", "GrossArea", "NetArea",
+    ];
+    const TYPE_HDR: &[&str] = &[
+        "Name", "CreatedBy", "CreatedOn", "Category", "Description",
+        "AssetType", "Manufacturer", "ModelNumber", "ExpectedLife", "WarrantyDurationUnit",
+    ];
+    const COMPONENT_HDR: &[&str] = &[
+        "Name", "CreatedBy", "CreatedOn", "TypeName", "Space",
+        "Description", "SerialNumber", "InstallationDate", "TagNumber", "BarCode",
+    ];
+    const SYSTEM_HDR: &[&str] = &[
+        "Name", "CreatedBy", "CreatedOn", "Category", "ComponentNames", "Description",
+    ];
+    const CONNECTION_HDR: &[&str] = &[
+        "Name", "CreatedBy", "CreatedOn", "ConnectionType", "SheetName",
+        "RowName1", "RowName2", "Description",
+    ];
+    const ATTRIBUTE_HDR: &[&str] = &[
+        "Name", "CreatedBy", "CreatedOn", "Category", "SheetName",
+        "RowName", "Value", "Unit", "Description",
+    ];
+
+    let sheets = vec![
+        ("Facility", FACILITY_HDR, facility_rows),
+        ("Floor", FLOOR_HDR, floor_rows),
+        ("Space", SPACE_HDR, space_rows),
+        ("Type", TYPE_HDR, type_rows),
+        ("Component", COMPONENT_HDR, component_rows),
+        ("System", SYSTEM_HDR, system_rows),
+        ("Connection", CONNECTION_HDR, connection_rows),
+        ("Attribute", ATTRIBUTE_HDR, attribute_rows),
+    ];
+
+    (summary, sheets)
+}
+
+/// Exports the 8 mandatory COBie 2.4 sheets as UTF-8 No-BOM CSV `(filename, content)` pairs.
+pub fn export_cobie24_csvs(proj: &Project) -> Vec<(String, String)> {
+    let (_, sheets) = collect_cobie24_sheets(proj, &proj.name);
+    sheets
+        .into_iter()
+        .map(|(name, headers, rows)| (format!("cobie_{name}.csv"), build_csv(headers, &rows)))
+        .collect()
+}
+
+/// Exports the 8 mandatory COBie 2.4 sheets and summary as a structured JSON string.
+pub fn export_cobie24_json(proj: &Project, project_name: &str) -> (Cobie24Summary, String) {
+    let (summary, sheets) = collect_cobie24_sheets(proj, project_name);
+    let mut sheet_map = serde_json::Map::new();
+    for (sheet_name, headers, rows) in sheets {
+        let arr: Vec<serde_json::Value> = rows
+            .into_iter()
+            .map(|row| {
+                let mut obj = serde_json::Map::new();
+                for (h, val) in headers.iter().zip(row.into_iter()) {
+                    obj.insert((*h).to_string(), serde_json::Value::String(val));
+                }
+                serde_json::Value::Object(obj)
+            })
+            .collect();
+        sheet_map.insert(sheet_name.to_string(), serde_json::Value::Array(arr));
+    }
+    let root = serde_json::json!({
+        "standard": "COBie 2.4",
+        "summary": summary,
+        "sheets": sheet_map,
+    });
+    let json_str = serde_json::to_string_pretty(&root).unwrap_or_else(|_| "{}".to_string());
+    (summary, json_str)
+}
+
+/// Packages all 8 COBie 2.4 CSV sheets and `cobie-2.4.json` into a Stored ZIP archive.
+pub fn export_cobie24_zip(proj: &Project, project_name: &str) -> Vec<u8> {
+    let csvs = export_cobie24_csvs(proj);
+    let (_, json_str) = export_cobie24_json(proj, project_name);
+    let mut entries: Vec<(String, Vec<u8>)> = csvs
+        .into_iter()
+        .map(|(name, content)| (name, content.into_bytes()))
+        .collect();
+    entries.push(("cobie-2.4.json".to_string(), json_str.into_bytes()));
+    let refs: Vec<(&str, &[u8])> = entries.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+    crate::ziputil::build_stored_zip(&refs)
+}
+
+// ---------------------------------------------------------------------------
 // In-App OpenBIM Dialog Helper
 // ---------------------------------------------------------------------------
 
@@ -2013,5 +2667,189 @@ mod tests {
         assert!(names.iter().any(|n| n.ends_with("/markup.bcf")));
         assert!(names.iter().any(|n| n.ends_with("/viewpoint.bcfv")));
         assert!(names.iter().any(|n| n.ends_with("/snapshot.png")));
+    }
+
+    #[test]
+    fn export_cobie24_csvs_and_json_cover_8_sheets() {
+        let p = sample_project();
+        let csvs = export_cobie24_csvs(&p);
+        assert_eq!(csvs.len(), 8);
+        let expected_names = [
+            "cobie_Facility.csv",
+            "cobie_Floor.csv",
+            "cobie_Space.csv",
+            "cobie_Type.csv",
+            "cobie_Component.csv",
+            "cobie_System.csv",
+            "cobie_Connection.csv",
+            "cobie_Attribute.csv",
+        ];
+        for exp in expected_names {
+            let found = csvs.iter().find(|(n, _)| n == exp).expect("missing sheet");
+            assert!(found.1.starts_with("Name,CreatedBy,CreatedOn"));
+            assert!(!found.1.starts_with('\u{feff}'));
+        }
+        let (summary, json_str) = export_cobie24_json(&p, "CobieTest");
+        assert_eq!(summary.facility_name, "CobieTest");
+        assert_eq!(summary.floor_count, p.levels.len());
+        assert_eq!(summary.component_count, p.elements.len());
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("valid JSON");
+        assert_eq!(parsed["standard"], "COBie 2.4");
+        assert_eq!(parsed["sheets"]["Facility"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            parsed["sheets"]["Component"].as_array().unwrap().len(),
+            p.elements.len()
+        );
+        let zip_bytes = export_cobie24_zip(&p, "CobieTest");
+        let entries = crate::ziputil::list_zip_entries(&zip_bytes).expect("list cobie zip");
+        assert_eq!(entries.len(), 9);
+    }
+
+    #[test]
+    fn import_bcf_zip_roundtrip_from_export() {
+        let g1 = ifc_global_id("elem:2");
+        let g2 = ifc_global_id("elem:3");
+        let issue = BcfIssue {
+            topic_guid: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
+            title: "Pipe vs Duct Clash".into(),
+            priority: "High".into(),
+            status: "Open".into(),
+            description: "Cold water pipe hits supply duct".into(),
+            author: "Engineer".into(),
+            level_name: "1F".into(),
+            overlap_mm: 55.0,
+            point_mm: [2000.0, 1000.0, 2700.0],
+            selection_guids: vec![g1.clone(), g2.clone()],
+            snapshot_png: Vec::new(),
+        };
+        let zip = export_bcf_zip(&[issue]);
+        let topics = import_bcf_zip(&zip).expect("import_bcf_zip roundtrip");
+        assert_eq!(topics.len(), 1);
+        let t = &topics[0];
+        assert_eq!(t.guid, "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee");
+        assert_eq!(t.topic_type, "Clash");
+        assert_eq!(t.status, "Open");
+        assert_eq!(t.priority, "High");
+        assert_eq!(t.title, "Pipe vs Duct Clash");
+        assert_eq!(t.author, "Engineer");
+        assert!(t.has_snapshot);
+        assert_eq!(t.selected_guids, vec![g1, g2]);
+        let cam = t.camera_pos_mm.expect("camera_pos_mm");
+        assert!((cam[0] - 4500.0).abs() < 1.0);
+        assert!((cam[1] - (-1500.0)).abs() < 1.0);
+        assert!((cam[2] - 4500.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn import_bcf_zip_deflate_external_format() {
+        use flate2::write::DeflateEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let guid = "12345678-1234-4123-8123-123456789abc";
+        let markup = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Markup>
+  <Topic Guid="{guid}" TopicType="Issue" TopicStatus="Active">
+    <Title>Beam Clearance</Title>
+    <Priority>Critical</Priority>
+    <CreationAuthor>Alice</CreationAuthor>
+    <AssignedTo>Bob</AssignedTo>
+    <Description>Check duct height under beam</Description>
+  </Topic>
+  <Comment Guid="c1">
+    <Date>2026-12-28T01:00:00Z</Date>
+    <Author>Bob</Author>
+    <Comment>Will lower duct by 150mm</Comment>
+  </Comment>
+</Markup>"#
+        );
+        let viewpoint = r#"<?xml version="1.0" encoding="UTF-8"?>
+<VisualizationInfo Guid="vp-1">
+  <Components>
+    <Selection>
+      <Component IfcGuid="0123456789ABCDEFGHIJKL"/>
+    </Selection>
+  </Components>
+  <PerspectiveCamera>
+    <CameraViewPoint><X>3.5</X><Y>2.0</Y><Z>4.2</Z></CameraViewPoint>
+    <CameraDirection><X>1.0</X><Y>0.0</Y><Z>0.0</Z></CameraDirection>
+    <CameraUpVector><X>0.0</X><Y>0.0</Y><Z>1.0</Z></CameraUpVector>
+  </PerspectiveCamera>
+</VisualizationInfo>"#;
+
+        let entries: Vec<(String, &[u8])> = vec![
+            ("bcf.version".to_string(), br#"<Version VersionId="2.1"/>"#),
+            (format!("{guid}/markup.bcf"), markup.as_bytes()),
+            (format!("{guid}/viewpoint.bcfv"), viewpoint.as_bytes()),
+        ];
+
+        // Build a minimal Deflate ZIP (method=8)
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in &entries {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(data).unwrap();
+            let comp = enc.finish().unwrap();
+            let nb = name.as_bytes();
+            let crc = crc32_ieee(data);
+            let offset = out.len() as u32;
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&8u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(nb);
+            out.extend_from_slice(&comp);
+
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&8u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(nb);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+
+        let topics = import_bcf_zip(&out).expect("import deflated bcf");
+        assert_eq!(topics.len(), 1);
+        let t = &topics[0];
+        assert_eq!(t.title, "Beam Clearance");
+        assert_eq!(t.status, "Active");
+        assert_eq!(t.assigned_to, "Bob");
+        assert_eq!(t.camera_pos_mm, Some([3500.0, 2000.0, 4200.0]));
+        assert_eq!(t.selected_guids, vec!["0123456789ABCDEFGHIJKL".to_string()]);
+        assert_eq!(t.comments.len(), 1);
+        assert_eq!(t.comments[0].author, "Bob");
+        assert_eq!(t.comments[0].comment, "Will lower duct by 150mm");
     }
 }

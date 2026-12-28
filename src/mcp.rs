@@ -43,6 +43,12 @@ const SANDBOX_READ_ONLY_TOOLS: &[&str] = &[
     "export_openbim_bcf",
     "diff_revisions",
     "build_delivery_zip",
+    "compute_hvac_loads",
+    "export_tab_report",
+    "evaluate_kec_panel",
+    "verify_nfpc103",
+    "export_cobie24",
+    "import_bcf_zip",
 ];
 
 const SANDBOX_WRITE_TOOLS: &[&str] = &[
@@ -478,6 +484,76 @@ impl McpServer {
                     "zip_bytes": zip_bytes.len(),
                     "entries": entries,
                     "zip_base64": base64_encode(&zip_bytes)
+                }))
+            }
+            "compute_hvac_loads" => {
+                let loads = crate::hvacload::summarize_hvac_loads(&self.proj);
+                let carbon = crate::hvacload::compute_embodied_carbon(&self.proj);
+                Ok(json!({
+                    "hvac_loads": loads,
+                    "embodied_carbon": carbon
+                }))
+            }
+            "export_tab_report" => {
+                let checks = crate::hvacload::evaluate_mech_law_checks(&self.proj);
+                let csv = crate::hvacload::export_tab_balancing_csv(&self.proj);
+                Ok(json!({
+                    "mech_law_checks": checks,
+                    "csv_bytes": csv.len(),
+                    "tab_csv": csv
+                }))
+            }
+            "evaluate_kec_panel" => {
+                let mode = match args.get("supply_mode").and_then(|v| v.as_str()) {
+                    Some("hv") | Some("high_voltage") => crate::kecpanel::KecSupplyMode::HighVoltageSubstation,
+                    _ => crate::kecpanel::KecSupplyMode::LowVoltage,
+                };
+                let report = crate::kecpanel::evaluate_kec_panels(&self.proj, mode);
+                let csv = crate::kecpanel::export_kec_panel_schedule_csv(&report);
+                Ok(json!({
+                    "report": report,
+                    "csv_bytes": csv.len(),
+                    "panel_schedule_csv": csv
+                }))
+            }
+            "verify_nfpc103" => {
+                let source_mpa = args.get("source_mpa").and_then(|v| v.as_f64()).unwrap_or(0.45) as f32;
+                let nfpc = crate::nfpc::evaluate_project_nfpc103(&self.proj, source_mpa);
+                let sanitary = crate::nfpc::evaluate_project_sanitary_units(&self.proj);
+                Ok(json!({
+                    "nfpc103": nfpc,
+                    "sanitary": sanitary
+                }))
+            }
+            "export_cobie24" => {
+                let name = args.get("project_name").and_then(|v| v.as_str()).unwrap_or(&self.proj.name);
+                let (summary, cobie_json) = crate::openbim::export_cobie24_json(&self.proj, name);
+                let include_zip = args.get("include_zip").and_then(|v| v.as_bool()).unwrap_or(false);
+                if include_zip {
+                    let zip_bytes = crate::openbim::export_cobie24_zip(&self.proj, name);
+                    Ok(json!({
+                        "summary": summary,
+                        "json_bytes": cobie_json.len(),
+                        "zip_bytes": zip_bytes.len(),
+                        "zip_base64": base64_encode(&zip_bytes)
+                    }))
+                } else {
+                    Ok(json!({
+                        "summary": summary,
+                        "json_bytes": cobie_json.len(),
+                        "cobie_json": cobie_json
+                    }))
+                }
+            }
+            "import_bcf_zip" => {
+                let b64 = args.get("bcfzip_base64").and_then(|v| v.as_str())
+                    .ok_or((-32602, "Missing 'bcfzip_base64' string".into()))?;
+                let bytes = base64_decode(b64);
+                let topics = crate::openbim::import_bcf_zip(&bytes)
+                    .map_err(|e| (-32000, format!("Invalid BCF zip: {e}")))?;
+                Ok(json!({
+                    "topic_count": topics.len(),
+                    "topics": topics
                 }))
             }
             "export_delivery_zip_info" => {
@@ -1040,6 +1116,52 @@ fn tools_list() -> Value {
                 }
             },
             {
+                "name": "compute_hvac_loads",
+                "description": "Compute room-level HVAC cooling/heating loads (CMH, LPM) and embodied carbon (kgCO2e/tCO2e).",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "export_tab_report",
+                "description": "Evaluate Korean Mechanical Equipment Law checklist and export TAB balancing sheet CSV.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "evaluate_kec_panel",
+                "description": "Evaluate KEC panelboard schedules (MCCB/ELCB AT/AF, voltage drop) and export CSV schedule.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "supply_mode": { "type": "string", "enum": ["lv", "hv"] } }
+                }
+            },
+            {
+                "name": "verify_nfpc103",
+                "description": "Verify NFPC 103 sprinkler hydraulic calculation, pipe schedule, and Hunter FU/DFU sanitary sizing.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "source_mpa": { "type": "number" } }
+                }
+            },
+            {
+                "name": "export_cobie24",
+                "description": "Export COBie 2.4 8-sheet summary and JSON (or optional base64 ZIP).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "project_name": { "type": "string" },
+                        "include_zip": { "type": "boolean" }
+                    }
+                }
+            },
+            {
+                "name": "import_bcf_zip",
+                "description": "Import a BCF 2.1 archive (.bcfzip) from base64 and return parsed topics, viewpoints, and GUIDs.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["bcfzip_base64"],
+                    "properties": { "bcfzip_base64": { "type": "string" } }
+                }
+            },
+            {
                 "name": "route_tie_in",
                 "description": "Route a brownfield tie-in connection (duct, pipe, or tray) with undo snapshot.",
                 "inputSchema": {
@@ -1495,7 +1617,7 @@ mod tests {
     #[test]
     fn wave6_mcp_27_tools_and_sandbox() {
         let list = tools_list();
-        assert_eq!(list["tools"].as_array().unwrap().len(), 27);
+        assert_eq!(list["tools"].as_array().unwrap().len(), 33);
 
         let mut ro = McpServer::new_sandbox(crate::sample::sample_project(), false);
         assert!(ro.is_tool_allowed("export_pdf_plot"));
@@ -1536,5 +1658,40 @@ mod tests {
         let mut rw = McpServer::new_sandbox(crate::sample::sample_project(), true);
         let shaft = rw.call_tool("create_multi_story_shaft", &json!({ "levels": 2 })).unwrap();
         assert_eq!(shaft["ok"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn wave7_mcp_33_tools_and_calls() {
+        let list = tools_list();
+        assert_eq!(list["tools"].as_array().unwrap().len(), 33);
+        let mut ro = McpServer::new_sandbox(crate::sample::sample_project(), false);
+        assert!(ro.is_tool_allowed("compute_hvac_loads"));
+        assert!(ro.is_tool_allowed("export_tab_report"));
+        assert!(ro.is_tool_allowed("evaluate_kec_panel"));
+        assert!(ro.is_tool_allowed("verify_nfpc103"));
+        assert!(ro.is_tool_allowed("export_cobie24"));
+        assert!(ro.is_tool_allowed("import_bcf_zip"));
+
+        let hvac = ro.call_tool("compute_hvac_loads", &json!({})).unwrap();
+        assert!(hvac.get("hvac_loads").is_some());
+        assert!(hvac.get("embodied_carbon").is_some());
+
+        let tab = ro.call_tool("export_tab_report", &json!({})).unwrap();
+        assert!(tab["csv_bytes"].as_u64().unwrap() > 0);
+
+        let kec = ro.call_tool("evaluate_kec_panel", &json!({})).unwrap();
+        assert!(kec["csv_bytes"].as_u64().unwrap() > 0);
+
+        let nfpc = ro.call_tool("verify_nfpc103", &json!({ "source_mpa": 0.45 })).unwrap();
+        assert!(nfpc.get("nfpc103").is_some());
+        assert!(nfpc.get("sanitary").is_some());
+
+        let cobie = ro.call_tool("export_cobie24", &json!({})).unwrap();
+        assert!(cobie["json_bytes"].as_u64().unwrap() > 0);
+
+        let bcf_out = ro.call_tool("export_openbim_bcf", &json!({})).unwrap();
+        let bcf_b64 = bcf_out["bcfzip_base64"].as_str().unwrap();
+        let bcf_in = ro.call_tool("import_bcf_zip", &json!({ "bcfzip_base64": bcf_b64 })).unwrap();
+        assert!(bcf_in.get("topic_count").is_some());
     }
 }

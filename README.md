@@ -77,3 +77,12 @@ WebAssembly 기반 단일 웹 파일(`web/PlanBOM.html`)을 다시 패키징하�
 - **최불리 경로 엔지니어링(`src/mepeng.rs`, `src/airflow.rs`)**: 팬 정압(ESP)·펌프 양정(TDH), 밸런싱 밸브(`BV`/`PICV`) 추천 및 덕트 NC 간이 소음 평가
 - **IFC4 포트 위상·리비전 VE 증감표(`src/openbim.rs`, `src/revdiff.rs`)**: `IFCDISTRIBUTIONPORT`/`IFCRELCONNECTSPORTS`/`Pset_PlanBOM_MEP` 왕복 보존 및 공종별 공사비 증감(`delta_krw`) 산출
 - **4D 공정·조달 일정 및 특수 시설 프리셋(`src/kestimate.rs`, `src/autobim.rs`)**: `schedule-4d.csv`(총 공종일·투입 인일·스풀 선발주), `DataCenterN1`/`HospitalClean` 프리셋 및 **13종+ZIP** 표준 납품 번들
+
+## Wave 7 엔지니어링·법규·OpenBIM·3D 시각화 확장
+
+- **열부하 · 내재 탄소 · 기계설비법 TAB (`hvacload`)**: ASHRAE 실별 냉난방 열부하(`W/m2`)를 기반으로 `CMH`/`LPM`을 자동 역산하고, ICE DB 계수 기반 내재 탄소(`kgCO2e`) 집계 및 기계설비법 `TAB` 밸런싱 기록표(`tab-balancing-sheet.csv`)를 출력합니다.
+- **KEC 232.3.9 분전반 부하계산 & 단선결선도 SLD (`kecpanel`, `pdfplot`)**: 간선/분기 누적 전압강하 판정, `MCCB`/`ELCB` 차단기(`AT/AF`)·케이블 규격 자동 선정(`panel-schedule.csv`) 및 벡터 PDF 단선결선도(SLD) 시트를 생성합니다.
+- **NFPC 103 소방 수리계산 & Hunter FU/DFU (`nfpc`, `mepeng`)**: 최불리 말단 스프링클러 방수압(`>= 0.1 MPa`)·방수량(`>= 80 L/min`) 검증 및 위생기구 `Hunter FU`/`DFU` 동시사용유량(`LPM`) 산출을 지원합니다.
+- **COBie 2.4 & BCF 2.1 역임포트 (`openbim`, `ziputil`)**: COBie 2.4 8대 필수 시트(`cobie-2.4.json`) 내보내기 및 외부 BIM 도구의 `.bcfzip` 역임포트(`import_bcf_zip`)를 순수 Rust로 제공합니다.
+- **3D `Section Box` & 엔지니어링 히트맵 (`view3d`)**: 3D 뷰포트 XYZ 클리핑 박스 및 유속·압력손실·전압강하·공사비·내재 탄소 컬러 히트맵 오버레이를 지원합니다.
+- **MCP 33종 & 16종 + ZIP 납품 패키지 (`mcp`, `autobim`)**: 내장 MCP 도구가 총 33종으로 확장되었으며, `--auto-bim` 실행 시 16종 납품 파일과 `delivery-package.zip`(16개 엔트리)을 일괄 생성합니다.

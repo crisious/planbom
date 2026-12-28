@@ -77,3 +77,12 @@ WebAssembly ベースの単一ウェブファイル（`web/PlanBOM.html`）を�
 - **最不利経路エンジニアリング（`src/mepeng.rs`, `src/airflow.rs`）**：ファン静圧（ESP）・ポンプ揚程（TDH）、バランス弁（`BV`/`PICV`）推奨、ダクト NC 簡易騒音評価
 - **IFC4 ポート位相・リビジョン VE 増減表（`src/openbim.rs`, `src/revdiff.rs`）**：`IFCDISTRIBUTIONPORT`/`IFCRELCONNECTSPORTS`/`Pset_PlanBOM_MEP` 往復保持および工種別工事費増減（`delta_krw`）算出
 - **4D 工程・調達日程および特殊施設プリセット（`src/kestimate.rs`, `src/autobim.rs`）**：`schedule-4d.csv`（日数・人工・スプール先行発注）、`DataCenterN1`/`HospitalClean` プリセット、**13 種＋ZIP** 標準納品バンドル
+
+## Wave 7 エンジニアリング・法規・OpenBIM・3D 可視化拡張
+
+- **熱負荷・内包炭素・TAB 記録表（`hvacload`）**：ASHRAE 室別冷暖房熱負荷（`W/m2`）から `CMH`/`LPM` を自動逆算し、ICE DB 係数による内包炭素（`kgCO2e`）集計および機械設備法 TAB バランシングシート（`tab-balancing-sheet.csv`）を出力します。
+- **KEC 232.3.9 分電盤計算＆単線結線図 SLD（`kecpanel`, `pdfplot`）**：幹線・分岐の累積電圧降下判定、`MCCB`/`ELCB` 遮断器（`AT/AF`）・ケーブルサイズ自動選定（`panel-schedule.csv`）、およびベクター PDF 単線結線図（SLD）シートを生成します。
+- **NFPC 103 消防水理計算＆Hunter FU/DFU（`nfpc`, `mepeng`）**：最不利末端スプリンクラーの放水圧（`>= 0.1 MPa`）・放水量（`>= 80 L/min`）検証と、衛生器具 `Hunter FU`/`DFU` 同時使用流量（`LPM`）算出に対応しています。
+- **COBie 2.4 出力＆BCF 2.1 逆インポート（`openbim`, `ziputil`）**：COBie 2.4 の 8 必須シート（`cobie-2.4.json`）出力および外部 BIM ツールの `.bcfzip` 逆インポート（`import_bcf_zip`）を純 Rust で提供します。
+- **3D `Section Box`＆エンジニアリングヒートマップ（`view3d`）**：XYZ クリッピングボックスおよび流速・圧力損失・電圧降下・工事費・内包炭素のカラーヒートマップ表示に対応します。
+- **MCP 33 種＆16 種＋ZIP 納品パッケージ（`mcp`, `autobim`）**：内蔵 MCP ツールを計 33 種へ拡張し、`--auto-bim` 実行時に 16 種の納品ファイルと `delivery-package.zip`（16 エントリ）を一括生成します。

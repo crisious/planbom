@@ -146,6 +146,11 @@ fn default_flow_lpm(sys: PipeSys, dn: f32) -> f32 {
     q_m3s * 60_000.0
 }
 
+/// Bridge helper estimating domestic/sanitary design flow (LPM) from Hunter fixture units (FU).
+pub fn default_sanitary_flow_from_fu(fu: f32, flush_valve_dominant: bool) -> f32 {
+    crate::nfpc::hunter_fu_to_lpm(fu, flush_valve_dominant)
+}
+
 fn material_for_sys(sys: PipeSys, fallback: PipeMaterial) -> PipeMaterial {
     match sys {
         PipeSys::Sanitary => PipeMaterial::Pvc,

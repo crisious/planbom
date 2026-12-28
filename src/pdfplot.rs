@@ -136,6 +136,7 @@ pub struct PdfPlotExtOptions {
     pub include_sections: bool,
     pub include_mech_detail: bool,
     pub include_spool_iso: bool,
+    pub include_sld: bool,
     pub max_spool_sheets: usize,
     pub text_mode: PdfTextMode,
 }
@@ -147,6 +148,7 @@ impl Default for PdfPlotExtOptions {
             include_sections: true,
             include_mech_detail: true,
             include_spool_iso: true,
+            include_sld: true,
             max_spool_sheets: 4,
             text_mode: PdfTextMode::VectorHangulOutline,
         }
@@ -185,13 +187,15 @@ pub fn export_project_pdf_ext(proj: &Project, opts: &PdfPlotExtOptions) -> Vec<u
     } else {
         0
     };
+    let sld_sheets = if opts.include_sld { 1 } else { 0 };
 
     let total_sheets = total_plan_sheets
         + usize::from(cfg.include_riser_diagram)
         + usize::from(cfg.include_schedule_sheet)
         + section_sheets
         + mech_sheets
-        + spool_sheets;
+        + spool_sheets
+        + sld_sheets;
 
     // 1..L: Floor plan sheets
     for li in 0..total_plan_sheets {
@@ -282,6 +286,14 @@ pub fn export_project_pdf_ext(proj: &Project, opts: &PdfPlotExtOptions) -> Vec<u
             doc.add_page(pw, ph, s.finish());
             next_sheet += 1;
         }
+    }
+
+    // Electrical Single-Line Diagram (SLD) sheet
+    if opts.include_sld {
+        let report = crate::kecpanel::evaluate_kec_panels(proj, crate::kecpanel::KecSupplyMode::LowVoltage);
+        let mut s = PdfStream::new();
+        draw_sld_sheet(&mut s, &cfg, opts, &report, next_sheet, total_sheets, pw, ph);
+        doc.add_page(pw, ph, s.finish());
     }
 
     doc.build()
@@ -2120,6 +2132,193 @@ fn draw_spool_iso_sheet(
 }
 
 // ---------------------------------------------------------------------------
+// Extended Sheet 4: Electrical Single-Line Diagram (SLD) Sheet
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn draw_sld_sheet(
+    s: &mut PdfStream,
+    cfg: &PdfPlotConfig,
+    opts: &PdfPlotExtOptions,
+    report: &crate::kecpanel::KecProjectReport,
+    sheet_no: usize,
+    total_sheets: usize,
+    pw: f64,
+    ph: f64,
+) {
+    let (vp_l, vp_b, vp_r, vp_t) =
+        draw_sheet_frame(s, cfg, "ELECTRICAL SINGLE-LINE DIAGRAM (SLD)", "NTS", sheet_no, total_sheets, pw, ph);
+    if opts.text_mode == PdfTextMode::VectorHangulOutline {
+        draw_hangul_sheet_banner(s, &opts.project_name, "전기 단선결선도 (SLD)", pw, ph);
+    }
+
+    let vp_w = (vp_r - vp_l).max(200.0);
+    let mid_x = (vp_l + vp_r) * 0.5;
+    let table_h = 84.0;
+    let bus_y = vp_t - 68.0;
+
+    // Top incoming / main breaker
+    let main_sel = crate::kecpanel::select_kec_breaker_with_supply(
+        report.total_demand_kw * 1000.0,
+        380.0,
+        0.85,
+        15.0,
+        true,
+        crate::kecpanel::KecLoadCategory::HvacMotor,
+        report.supply_mode,
+        0.0,
+    );
+    s.stroke_rgb(0.10, 0.14, 0.22);
+    s.line_width(1.4);
+    s.line(mid_x, vp_t - 10.0, mid_x, bus_y);
+    s.fill_rgb(0.95, 0.96, 0.99);
+    s.rect_fill_stroke(mid_x - 72.0, vp_t - 42.0, 144.0, 24.0);
+    s.fill_rgb(0.08, 0.12, 0.20);
+    s.text(
+        mid_x - 66.0,
+        vp_t - 28.0,
+        7.0,
+        "F1",
+        &format!("MAIN MCCB {}AT/{}AF {}kA", main_sel.at_a, main_sel.af_a, main_sel.short_circuit_ka),
+    );
+    s.text(
+        mid_x - 66.0,
+        vp_t - 38.0,
+        6.0,
+        "F2",
+        &format!("TOTAL {:.2}kW (DEM {:.2}kW)", report.total_connected_kw, report.total_demand_kw),
+    );
+
+    // Main horizontal busbar
+    let bus_l = vp_l + 24.0;
+    let bus_r = vp_r - 24.0;
+    s.stroke_rgb(0.75, 0.16, 0.16);
+    s.line_width(2.6);
+    s.line(bus_l, bus_y, bus_r, bus_y);
+    s.fill_rgb(0.75, 0.16, 0.16);
+    s.text(bus_l, bus_y + 5.0, 6.2, "F1", "MAIN BUSBAR 3P4W 380/220V");
+
+    // Panelboard columns below busbar
+    let panel_count = report.panels.len().max(1);
+    let col_w = (bus_r - bus_l) / panel_count as f64;
+    let panel_top_y = bus_y - 34.0;
+    let branch_start_y = panel_top_y - 34.0;
+
+    if report.panels.is_empty() {
+        s.fill_rgb(0.30, 0.34, 0.40);
+        s.text(mid_x - 60.0, panel_top_y - 20.0, 8.0, "F1", "NO ELECTRICAL LOADS FOUND");
+    } else {
+        for (pi, panel) in report.panels.iter().enumerate() {
+            let px = bus_l + (pi as f64 + 0.5) * col_w;
+            let mb = &panel.main_breaker;
+
+            // Feeder line from busbar to panel box
+            s.stroke_rgb(0.16, 0.22, 0.32);
+            s.line_width(1.2);
+            s.line(px, bus_y, px, panel_top_y);
+            s.fill_rgb(0.16, 0.22, 0.32);
+            s.text(
+                px + 4.0,
+                bus_y - 16.0,
+                5.4,
+                "F2",
+                &format!("CV {:.1}mm2 L={:.0}m ({:.2}%)", mb.cable_mm2, panel.feeder_length_m, panel.feeder_drop_pct),
+            );
+
+            // Panel box
+            let pw_box = (col_w - 18.0).clamp(80.0, 170.0);
+            s.fill_rgb(0.93, 0.96, 1.00);
+            s.stroke_rgb(0.14, 0.26, 0.52);
+            s.line_width(1.1);
+            s.rect_fill_stroke(px - pw_box * 0.5, panel_top_y - 24.0, pw_box, 24.0);
+            s.fill_rgb(0.08, 0.14, 0.28);
+            s.text(
+                px - pw_box * 0.5 + 5.0,
+                panel_top_y - 10.0,
+                6.8,
+                "F1",
+                &format!("{} ({})", safe_label(&panel.panel_tag, "LP"), safe_label(&panel.level_name, "FL")),
+            );
+            s.text(
+                px - pw_box * 0.5 + 5.0,
+                panel_top_y - 20.0,
+                5.5,
+                "F2",
+                &format!("{} {}AT/{}AF {:.2}kW", mb.breaker_kind, mb.at_a, mb.af_a, panel.total_demand_kw),
+            );
+
+            // Branch circuits
+            let max_rows = ((branch_start_y - (vp_b + table_h + 18.0)) / 24.0).floor().max(1.0) as usize;
+            let trunk_bottom = branch_start_y - (panel.branches.len().min(max_rows) as f64) * 24.0 + 10.0;
+            s.stroke_rgb(0.24, 0.28, 0.36);
+            s.line_width(0.9);
+            s.line(px - pw_box * 0.35, panel_top_y - 24.0, px - pw_box * 0.35, trunk_bottom);
+
+            for (bi, br) in panel.branches.iter().take(max_rows).enumerate() {
+                let by = branch_start_y - bi as f64 * 24.0;
+                let tx = px - pw_box * 0.35;
+                let sel = &br.selection;
+                s.stroke_rgb(0.24, 0.28, 0.36);
+                s.line_width(0.7);
+                s.line(tx, by, tx + 10.0, by);
+                s.circle_stroke(tx + 12.0, by, 2.0);
+                let elcb_tag = sel
+                    .elcb_sensitivity_ma
+                    .map(|ma| format!(" {}mA", ma))
+                    .unwrap_or_default();
+                let status = if sel.kec_ok { "KEC OK" } else { "NG" };
+                s.fill_rgb(0.12, 0.14, 0.18);
+                s.text(
+                    tx + 17.0,
+                    by + 2.0,
+                    5.4,
+                    "F1",
+                    &format!("C{} {}{} {}AT/{}AF", br.circuit_no, sel.breaker_kind, elcb_tag, sel.at_a, sel.af_a),
+                );
+                s.text(
+                    tx + 17.0,
+                    by - 6.0,
+                    5.0,
+                    "F2",
+                    &format!("{:.2}kW CV{:.1} {:.2}% {}", br.connected_w / 1000.0, sel.cable_mm2, sel.voltage_drop_pct, status),
+                );
+            }
+        }
+    }
+
+    // Bottom panelboard load summary table
+    let bx = vp_l + 6.0;
+    let bw = vp_w - 12.0;
+    let row_h = 14.0;
+    let mut y = vp_b + table_h;
+    s.fill_rgb(0.16, 0.22, 0.30);
+    s.rect_fill(bx, y - row_h, bw, row_h);
+    s.fill_rgb(1.0, 1.0, 1.0);
+    s.text(bx + 6.0, y - 10.0, 6.4, "F1", "PANEL");
+    s.text(bx + bw * 0.18, y - 10.0, 6.4, "F1", "CONNECTED (kW)");
+    s.text(bx + bw * 0.34, y - 10.0, 6.4, "F1", "DEMAND (kW)");
+    s.text(bx + bw * 0.49, y - 10.0, 6.4, "F1", "MAIN BREAKER");
+    s.text(bx + bw * 0.68, y - 10.0, 6.4, "F1", "MAX DROP (%)");
+    s.text(bx + bw * 0.84, y - 10.0, 6.4, "F1", "STATUS");
+    y -= row_h;
+
+    for panel in report.panels.iter().take(4) {
+        let mb = &panel.main_breaker;
+        s.stroke_rgb(0.75, 0.78, 0.84);
+        s.line_width(0.4);
+        s.rect_stroke(bx, y - row_h, bw, row_h);
+        s.fill_rgb(0.12, 0.14, 0.18);
+        s.text(bx + 6.0, y - 10.0, 6.0, "F2", &safe_label(&panel.panel_tag, "LP"));
+        s.text(bx + bw * 0.18, y - 10.0, 6.0, "F2", &format!("{:.2}", panel.total_connected_kw));
+        s.text(bx + bw * 0.34, y - 10.0, 6.0, "F2", &format!("{:.2}", panel.total_demand_kw));
+        s.text(bx + bw * 0.49, y - 10.0, 6.0, "F2", &format!("{} {}AT/{}AF", mb.breaker_kind, mb.at_a, mb.af_a));
+        s.text(bx + bw * 0.68, y - 10.0, 6.0, "F2", &format!("{:.2}%", panel.max_total_drop_pct));
+        s.text(bx + bw * 0.84, y - 10.0, 6.0, "F2", if panel.all_kec_ok { "KEC OK" } else { "NG" });
+        y -= row_h;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
@@ -2202,6 +2401,7 @@ mod tests {
             include_sections: true,
             include_mech_detail: true,
             include_spool_iso: true,
+            include_sld: true,
             max_spool_sheets: 4,
             text_mode: PdfTextMode::VectorHangulOutline,
         };
@@ -2213,7 +2413,7 @@ mod tests {
         assert!(text.trim_end().ends_with("%%EOF"), "missing %%EOF footer");
 
         let ext_pages = count_pdf_pages(&bytes);
-        assert!(ext_pages >= base_pages + 4, "expected >= {} pages, got {}", base_pages + 4, ext_pages);
+        assert!(ext_pages >= base_pages + 5, "expected >= {} pages, got {}", base_pages + 5, ext_pages);
 
         // Verify Hangul vector outlines emitted filled vector paths (m/l/h/f)
         assert!(text.contains("\nh\nf\n"), "expected vector Hangul outline fill operators");
@@ -2221,5 +2421,31 @@ mod tests {
         assert!(text.contains(r"TRANSVERSE SECTION \(Y-Z\)"));
         assert!(text.contains("MECHANICAL ROOM / CORE DETAIL"));
         assert!(text.contains("SPOOL ISOMETRIC FABRICATION #01"));
+        assert!(text.contains("ELECTRICAL SINGLE-LINE DIAGRAM"));
+    }
+
+    #[test]
+    fn ext_pdf_sld_sheet_preserves_pdf_integrity() {
+        let mut proj = sample_project();
+        proj.add(0, Kind::Light { p: p2(2000.0, 2000.0), w: 600.0, d: 600.0, z: 2700.0, rot: 0.0 });
+        let without_sld = PdfPlotExtOptions {
+            include_sections: false,
+            include_mech_detail: false,
+            include_spool_iso: false,
+            include_sld: false,
+            ..Default::default()
+        };
+        let with_sld = PdfPlotExtOptions {
+            include_sld: true,
+            ..without_sld.clone()
+        };
+        let bytes_without = export_project_pdf_ext(&proj, &without_sld);
+        let bytes_with = export_project_pdf_ext(&proj, &with_sld);
+        assert_eq!(count_pdf_pages(&bytes_with), count_pdf_pages(&bytes_without) + 1);
+        let text = String::from_utf8_lossy(&bytes_with);
+        assert!(text.starts_with("%PDF-1.4\n"));
+        assert!(text.contains("xref\n"));
+        assert!(text.trim_end().ends_with("%%EOF"));
+        assert!(text.contains("MAIN BUSBAR 3P4W 380/220V"));
     }
 }

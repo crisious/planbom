@@ -77,3 +77,12 @@ Steps for repackaging the single-file WebAssembly web edition (`web/PlanBOM.html
 - **Critical Index Run Engineering (`src/mepeng.rs`, `src/airflow.rs`)**: Automatic ESP/TDH sizing, balancing valve (`BV`/`PICV`) recommendations, and duct NC acoustic checks
 - **IFC4 Port Topology & Revision VE Diff (`src/openbim.rs`, `src/revdiff.rs`)**: `IFCDISTRIBUTIONPORT`, `IFCRELCONNECTSPORTS`, and `Pset_PlanBOM_MEP` round-trip plus VE cost delta (`delta_krw`) reporting
 - **4D Schedule & Specialty Presets (`src/kestimate.rs`, `src/autobim.rs`)**: `schedule-4d.csv` (durations, person-days, spool lead times), `DataCenterN1`/`HospitalClean` presets, and the **13-file + ZIP** delivery bundle
+
+## Wave 7 Engineering, Code Compliance, OpenBIM & 3D Visualization
+
+- **HVAC Load, Embodied Carbon & TAB Sheet (`hvacload`)**: Back-calculates `CMH`/`LPM` from ASHRAE room cooling/heating loads (`W/m2`), aggregates embodied carbon (`kgCO2e`) using ICE DB factors, and exports Korean Mechanical Equipment Act TAB balancing sheets (`tab-balancing-sheet.csv`).
+- **KEC 232.3.9 Panel Schedule & Vector PDF SLD (`kecpanel`, `pdfplot`)**: Checks cumulative feeder/branch voltage drop, sizes `MCCB`/`ELCB` breakers (`AT/AF`) and cables (`panel-schedule.csv`), and appends vector PDF single-line diagram (SLD) sheets.
+- **NFPC 103 Sprinkler Hydraulics & Hunter FU/DFU (`nfpc`, `mepeng`)**: Verifies most-remote sprinkler end pressure (`>= 0.1 MPa`) and flow (`>= 80 L/min`), and computes `Hunter FU`/`DFU` peak fixture flow (`LPM`).
+- **COBie 2.4 Export & BCF 2.1 Import (`openbim`, `ziputil`)**: Exports COBie 2.4 8 required sheets (`cobie-2.4.json`) and imports external `.bcfzip` issue packages (`import_bcf_zip`) in pure Rust.
+- **3D `Section Box` & Engineering Heatmap (`view3d`)**: Adds XYZ section-box clipping and color heatmap overlays for velocity, pressure loss, voltage drop, cost, and embodied carbon.
+- **33 MCP Tools & 16-File + ZIP Delivery (`mcp`, `autobim`)**: Expands the built-in MCP server to 33 tools and outputs 16 delivery files bundled into `delivery-package.zip` (16 entries).

@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #![allow(float_literal_f32_fallback, dead_code)]
+#![recursion_limit = "256"]
 //! PlanBOM - floor plan / MEP layout tool with a ribbon interface,
 //! a live 3D view and quantity (bill of materials) schedules.
 
@@ -25,13 +26,16 @@ mod drawcheck;
 mod dxfout;
 mod examples;
 mod fabspool;
+mod hvacload;
 mod i18n;
 mod icons;
+mod kecpanel;
 mod kestimate;
 #[cfg(not(target_arch = "wasm32"))]
 mod mcp;
 mod mepeng;
 mod model;
+mod nfpc;
 mod nwd;
 mod nwbuild;
 mod nwimport;

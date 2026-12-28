@@ -77,3 +77,12 @@ cargo build --release
 - **最不利回路工程计算（`src/mepeng.rs`, `src/airflow.rs`）**：风机静压（ESP）、水泵扬程（TDH）、平衡阀（`BV`/`PICV`）选型推荐与风管 NC 简易噪声评估
 - **IFC4 端口拓扑与版本 VE 增减表（`src/openbim.rs`, `src/revdiff.rs`）**：`IFCDISTRIBUTIONPORT`/`IFCRELCONNECTSPORTS`/`Pset_PlanBOM_MEP` 往返保留及分项造价增减（`delta_krw`）统计
 - **4D 进度与特殊设施预设（`src/kestimate.rs`, `src/autobim.rs`）**：`schedule-4d.csv`（工期、人工、管段提前订货）、`DataCenterN1`/`HospitalClean` 预设与 **13 项＋ZIP** 标准交付包
+
+## Wave 7 工程计算、规范校核、OpenBIM 与 3D 可视化扩展
+
+- **热负荷、隐含碳与 TAB 调试表（`hvacload`）**：基于 ASHRAE 分室冷热负荷（`W/m2`）自动反算 `CMH`/`LPM`，按 ICE DB 系数汇总隐含碳（`kgCO2e`），并导出机械设备法 TAB 平衡调试记录表（`tab-balancing-sheet.csv`）。
+- **KEC 232.3.9 配电箱计算与单线图 SLD（`kecpanel`、`pdfplot`）**：自动校验干线/支路累计压降，选型 `MCCB`/`ELCB` 断路器（`AT/AF`）与电缆规格（`panel-schedule.csv`），并生成矢量 PDF 单线结线图（SLD）图纸。
+- **NFPC 103 消防水力计算与 Hunter FU/DFU（`nfpc`、`mepeng`）**：校核最不利末端喷头工作压力（`>= 0.1 MPa`）与流量（`>= 80 L/min`），并计算卫生器具 `Hunter FU`/`DFU` 同时使用流量（`LPM`）。
+- **COBie 2.4 导出与 BCF 2.1 导入（`openbim`、`ziputil`）**：纯 Rust 实现 COBie 2.4 8 大核心工作表（`cobie-2.4.json`）导出，以及外部 BIM 工具 `.bcfzip` 问题包逆向导入（`import_bcf_zip`）。
+- **3D `Section Box` 与工程热力图（`view3d`）**：支持 XYZ 剖切盒裁剪，以及流速、压损、压降、造价与隐含碳彩色热力图叠加显示。
+- **33 项 MCP 工具与 16 项+ZIP 交付包（`mcp`、`autobim`）**：内置 MCP 工具扩展至 33 项，`--auto-bim` 可一键输出 16 项交付文件及 `delivery-package.zip`（16 个条目）。

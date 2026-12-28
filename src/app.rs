@@ -7,7 +7,7 @@ use crate::plan::{DragOp, PlanCam, SnapHit};
 use crate::platform::{Picked, Purpose};
 use crate::schedule::Sched;
 use crate::theme;
-use crate::view3d::{Cam3d, VisualStyle};
+use crate::view3d::{Cam3d, HeatmapMode, SectionBox, VisualStyle};
 use eframe::egui::{self, Color32, Frame, Margin};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -271,6 +271,8 @@ pub struct App {
     pub cam3d_init: bool,
     pub style3d: VisualStyle,
     pub all_levels_3d: bool,
+    pub section_box: SectionBox,
+    pub heatmap_mode: HeatmapMode,
     pub view3d_name: String,
     pub active_pane: Pane,
     pub maximized: Option<Pane>,
@@ -454,6 +456,8 @@ impl App {
             cam3d_init: false,
             style3d: VisualStyle::Shaded,
             all_levels_3d: false,
+            section_box: SectionBox::default(),
+            heatmap_mode: HeatmapMode::None,
             view3d_name: "{3D}".into(),
             active_pane: Pane::Plan,
             maximized: None,

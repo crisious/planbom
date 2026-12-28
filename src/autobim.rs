@@ -1885,12 +1885,20 @@ pub fn build_delivery_package_with_trace(
 
     let pdf_opts = pdfplot::PdfPlotExtOptions {
         project_name: project_name.to_string(),
+        include_sld: true,
         ..pdfplot::PdfPlotExtOptions::default()
     };
     let drawings_pdf = pdfplot::export_project_pdf_ext(proj, &pdf_opts);
     let spool_csv = fabspool::export_spool_schedule_csv(proj);
     let sched_4d = kestimate::build_project_4d_schedule(proj);
     let sched_4d_csv = kestimate::export_4d_schedule_csv(&sched_4d);
+    let hvac_sum = crate::hvacload::summarize_hvac_loads(proj);
+    let carbon_rep = crate::hvacload::compute_embodied_carbon(proj);
+    let tab_csv = crate::hvacload::export_tab_balancing_csv(proj);
+    let kec_rep = crate::kecpanel::evaluate_kec_panels(proj, crate::kecpanel::KecSupplyMode::LowVoltage);
+    let panel_csv = crate::kecpanel::export_kec_panel_schedule_csv(&kec_rep);
+    let nfpc_rep = crate::nfpc::evaluate_project_nfpc103(proj, 0.45);
+    let (_cobie_sum, cobie_json) = openbim::export_cobie24_json(proj, project_name);
     let trace_jsonl = if trace_events.is_empty() {
         agent_trace_to_jsonl(&[AgentTraceEvent {
             stage: "DeliveryPackage".to_string(),
@@ -1908,6 +1916,11 @@ pub fn build_delivery_package_with_trace(
     };
 
     let mut report_md = format_verification_report_md(project_name, card);
+    report_md.push_str("\n## Wave 7 Engineering Summary\n\n");
+    report_md.push_str(&format!("- Total Cooling Load: {:.1} kW\n", hvac_sum.total_cooling_kw));
+    report_md.push_str(&format!("- Embodied Carbon (A1-A3): {:.1} kgCO2e ({:.2} tCO2e)\n", carbon_rep.total_co2e_kg, carbon_rep.total_tco2e));
+    report_md.push_str(&format!("- KEC Panelboards: {} panels, ok={}, violations={}\n", kec_rep.panels.len(), kec_rep.all_kec_ok, kec_rep.violation_count));
+    report_md.push_str(&format!("- NFPC 103 Sprinkler: {} heads, end {:.3} MPa / {:.1} L/min, pass={}\n", nfpc_rep.total_sprinklers, nfpc_rep.critical_check.end_pressure_mpa, nfpc_rep.critical_check.end_flow_lpm, nfpc_rep.all_pass));
     if !result_summary.trim().is_empty() {
         report_md.push_str("\n## Run Summary\n\n");
         report_md.push_str(result_summary);
@@ -1929,6 +1942,9 @@ pub fn build_delivery_package_with_trace(
             ("spool-schedule.csv".to_string(), spool_csv.into_bytes()),
             ("schedule-4d.csv".to_string(), sched_4d_csv.into_bytes()),
             ("agent-trace.jsonl".to_string(), trace_jsonl.into_bytes()),
+            ("tab-balancing-sheet.csv".to_string(), tab_csv.into_bytes()),
+            ("panel-schedule.csv".to_string(), panel_csv.into_bytes()),
+            ("cobie-2.4.json".to_string(), cobie_json.into_bytes()),
         ],
         scorecard: card.clone(),
     }
@@ -2508,6 +2524,9 @@ mod tests {
             "spool-schedule.csv",
             "schedule-4d.csv",
             "agent-trace.jsonl",
+            "tab-balancing-sheet.csv",
+            "panel-schedule.csv",
+            "cobie-2.4.json",
         ];
         assert_eq!(pkg.files.len(), expected.len());
         for name in expected {

@@ -93,6 +93,212 @@ impl VisualStyle {
     }
 }
 
+/// Engineering heatmap colorization mode for the 3D viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum HeatmapMode {
+    #[default]
+    None,
+    Velocity,
+    PressureLoss,
+    VoltageDrop,
+    Cost,
+    EmbodiedCarbon,
+}
+
+impl HeatmapMode {
+    pub const ALL: [HeatmapMode; 6] = [
+        HeatmapMode::None,
+        HeatmapMode::Velocity,
+        HeatmapMode::PressureLoss,
+        HeatmapMode::VoltageDrop,
+        HeatmapMode::Cost,
+        HeatmapMode::EmbodiedCarbon,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            HeatmapMode::None => t("기본 색상", "Default"),
+            HeatmapMode::Velocity => t("유속", "Velocity"),
+            HeatmapMode::PressureLoss => t("압력손실", "Pressure loss"),
+            HeatmapMode::VoltageDrop => t("전압강하", "Voltage drop"),
+            HeatmapMode::Cost => t("공사비", "Cost"),
+            HeatmapMode::EmbodiedCarbon => t("탄소배출", "Carbon"),
+        }
+    }
+
+    pub fn unit(self) -> &'static str {
+        match self {
+            HeatmapMode::None => "",
+            HeatmapMode::Velocity => "m/s",
+            HeatmapMode::PressureLoss => "Pa/m",
+            HeatmapMode::VoltageDrop => "%",
+            HeatmapMode::Cost => "KRW",
+            HeatmapMode::EmbodiedCarbon => "kgCO2e",
+        }
+    }
+}
+
+/// Axis-aligned 3D section box in millimetres for clipping viewport geometry.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct SectionBox {
+    pub enabled: bool,
+    pub min_mm: [f32; 3],
+    pub max_mm: [f32; 3],
+}
+
+impl Default for SectionBox {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_mm: [0.0, 0.0, 0.0],
+            max_mm: [50000.0, 50000.0, 10000.0],
+        }
+    }
+}
+
+impl SectionBox {
+    /// Returns true if an axis-aligned bounding box `[bmin, bmax]` intersects this section box.
+    pub fn intersects_aabb(&self, bmin: [f32; 3], bmax: [f32; 3]) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        bmax[0] >= self.min_mm[0]
+            && bmin[0] <= self.max_mm[0]
+            && bmax[1] >= self.min_mm[1]
+            && bmin[1] <= self.max_mm[1]
+            && bmax[2] >= self.min_mm[2]
+            && bmin[2] <= self.max_mm[2]
+    }
+
+    /// Returns true if a single face (by its vertices) intersects this section box.
+    pub fn intersects_face(&self, pts: &[V3]) -> bool {
+        if !self.enabled || pts.is_empty() {
+            return true;
+        }
+        let mut bmin = [f32::MAX; 3];
+        let mut bmax = [f32::MIN; 3];
+        for p in pts {
+            bmin[0] = bmin[0].min(p.x);
+            bmin[1] = bmin[1].min(p.y);
+            bmin[2] = bmin[2].min(p.z);
+            bmax[0] = bmax[0].max(p.x);
+            bmax[1] = bmax[1].max(p.y);
+            bmax[2] = bmax[2].max(p.z);
+        }
+        self.intersects_aabb(bmin, bmax)
+    }
+
+    /// Fit this section box to the bounding box of all given faces with small padding.
+    pub fn fit_to_faces(&mut self, faces: &[Face]) {
+        let mut lo = [f32::MAX; 3];
+        let mut hi = [f32::MIN; 3];
+        for f in faces {
+            for p in &f.pts {
+                lo[0] = lo[0].min(p.x);
+                lo[1] = lo[1].min(p.y);
+                lo[2] = lo[2].min(p.z);
+                hi[0] = hi[0].max(p.x);
+                hi[1] = hi[1].max(p.y);
+                hi[2] = hi[2].max(p.z);
+            }
+        }
+        if lo[0] <= hi[0] {
+            self.min_mm = [lo[0] - 200.0, lo[1] - 200.0, lo[2] - 200.0];
+            self.max_mm = [hi[0] + 200.0, hi[1] + 200.0, hi[2] + 200.0];
+        }
+    }
+}
+
+/// Maps normalized `t` in `0.0..=1.0` to a blue -> green -> yellow -> red gradient.
+pub fn heatmap_color(t: f32) -> Color32 {
+    let u = t.clamp(0.0, 1.0);
+    let lerp = |a: u8, b: u8, f: f32| -> u8 { (a as f32 + (b as f32 - a as f32) * f).round().clamp(0.0, 255.0) as u8 };
+    let (c0, c1, f) = if u < 0.33 {
+        ([0x25, 0x63, 0xEB], [0x10, 0xB9, 0x81], u / 0.33)
+    } else if u < 0.66 {
+        ([0x10, 0xB9, 0x81], [0xF5, 0x9E, 0x0B], (u - 0.33) / 0.33)
+    } else {
+        ([0xF5, 0x9E, 0x0B], [0xEF, 0x44, 0x44], (u - 0.66) / 0.34)
+    };
+    Color32::from_rgb(lerp(c0[0], c1[0], f), lerp(c0[1], c1[1], f), lerp(c0[2], c1[2], f))
+}
+
+/// Compute normalized `0.0..=1.0` heatmap values per element ID for the active `HeatmapMode`.
+pub fn compute_heatmap_metrics(proj: &Project, mode: HeatmapMode) -> (std::collections::HashMap<u64, f32>, f32) {
+    use std::collections::HashMap;
+    let mut raw: HashMap<u64, f32> = HashMap::new();
+    if mode == HeatmapMode::None {
+        return (raw, 0.0);
+    }
+    match mode {
+        HeatmapMode::EmbodiedCarbon => {
+            raw = crate::hvacload::element_embodied_carbon_map(proj);
+        }
+        HeatmapMode::Velocity => {
+            for e in &proj.elements {
+                let v = match &e.kind {
+                    Kind::Duct { w, h, .. } => {
+                        let area = ((*w * *h) / 1_000_000.0).max(0.02);
+                        (0.35 / area).min(12.0)
+                    }
+                    Kind::Pipe { dia, .. } => {
+                        let r = (*dia * 0.5) / 1000.0;
+                        let area = (std::f32::consts::PI * r * r).max(0.0005);
+                        (0.003 / area).min(3.5)
+                    }
+                    _ => continue,
+                };
+                raw.insert(e.id, v);
+            }
+        }
+        HeatmapMode::PressureLoss => {
+            for e in &proj.elements {
+                let loss = match &e.kind {
+                    Kind::Duct { w, h, .. } => {
+                        let dh = (2.0 * *w * *h / (*w + *h).max(1.0)).max(50.0);
+                        (250.0 / dh).min(4.0)
+                    }
+                    Kind::Pipe { dia, .. } => (8000.0_f32 / (*dia).max(15.0)).min(600.0),
+                    _ => continue,
+                };
+                raw.insert(e.id, loss);
+            }
+        }
+        HeatmapMode::VoltageDrop => {
+            for e in &proj.elements {
+                if let Kind::Tray { a, b, w, .. } = &e.kind {
+                    let len_m = a.dist(*b) / 1000.0;
+                    let drop = (len_m * 0.12 * (300.0 / (*w).max(50.0))).min(5.0);
+                    raw.insert(e.id, drop);
+                }
+            }
+        }
+        HeatmapMode::Cost => {
+            for e in &proj.elements {
+                let c = match &e.kind {
+                    Kind::Duct { a, b, w, h, .. } => (a.dist(*b) / 1000.0) * (2.0 * (*w + *h) / 1000.0) * 45000.0,
+                    Kind::Pipe { a, b, dia, .. } => (a.dist(*b) / 1000.0) * (*dia * 350.0),
+                    Kind::Tray { a, b, w, .. } => (a.dist(*b) / 1000.0) * (*w * 120.0),
+                    Kind::Equip { w, d, h, .. } => (*w * *d * *h / 1_000_000_000.0).max(0.1) * 1_500_000.0,
+                    Kind::Wall { a, b, h, .. } => (a.dist(*b) / 1000.0) * (*h / 1000.0) * 120000.0,
+                    _ => 0.0,
+                };
+                if c > 0.0 {
+                    raw.insert(e.id, c);
+                }
+            }
+        }
+        HeatmapMode::None => {}
+    }
+    let max_val = raw.values().copied().fold(0.0_f32, f32::max);
+    if max_val > 1e-6 {
+        for v in raw.values_mut() {
+            *v = (*v / max_val).clamp(0.0, 1.0);
+        }
+    }
+    (raw, max_val)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Cam3d {
     pub yaw: f32,
@@ -615,7 +821,31 @@ impl App {
             self.active_pane = Pane::ThreeD;
         }
         crate::drawcheck::lap("before 3D");
-        let (made_of, faces) = self.faces_3d();
+        let (made_of, faces_arc) = self.faces_3d();
+        let (faces_owned, heatmap_max) = if self.heatmap_mode != HeatmapMode::None || self.section_box.enabled {
+            let mut v: Vec<Face> = faces_arc.iter().cloned().collect();
+            let mx = if self.heatmap_mode != HeatmapMode::None {
+                let (hm, mx) = compute_heatmap_metrics(&self.proj, self.heatmap_mode);
+                for f in &mut v {
+                    if f.id != 0 {
+                        if let Some(&t_val) = hm.get(&f.id) {
+                            f.color = heatmap_color(t_val);
+                        }
+                    }
+                }
+                mx
+            } else {
+                0.0
+            };
+            if self.section_box.enabled {
+                let sb = self.section_box;
+                v.retain(|f| sb.intersects_face(&f.pts));
+            }
+            (Some(v), mx)
+        } else {
+            (None, 0.0)
+        };
+        let faces: &[Face] = faces_owned.as_deref().unwrap_or(faces_arc.as_slice());
         crate::drawcheck::lap("3D faces");
         if !self.cam3d_init {
             self.fit3d(&faces, rect);
@@ -690,6 +920,39 @@ impl App {
             self.paint_faces(&painter, rect, &faces)
         };
         self.paint_clashes_3d(&painter, rect);
+        if self.section_box.enabled {
+            let sb = self.section_box;
+            let [x0, y0, z0] = sb.min_mm;
+            let [x1, y1, z1] = sb.max_mm;
+            let corners = [
+                v3(x0, y0, z0), v3(x1, y0, z0), v3(x1, y1, z0), v3(x0, y1, z0),
+                v3(x0, y0, z1), v3(x1, y0, z1), v3(x1, y1, z1), v3(x0, y1, z1),
+            ];
+            let edges = [(0,1),(1,2),(2,3),(3,0),(4,5),(5,6),(6,7),(7,4),(0,4),(1,5),(2,6),(3,7)];
+            let stroke = Stroke::new(1.2, Color32::from_rgba_unmultiplied(0x25, 0x63, 0xEB, 180));
+            for (i, j) in edges {
+                painter.line_segment([self.cam3d.project(rect, corners[i]), self.cam3d.project(rect, corners[j])], stroke);
+            }
+        }
+        if self.heatmap_mode != HeatmapMode::None {
+            let badge_w = 138.0;
+            let badge_h = 40.0;
+            let br = Rect::from_min_size(pos2(rect.left() + 8.0, rect.top() + 8.0), vec2(badge_w, badge_h));
+            painter.rect_filled(br, 4.0, Color32::from_rgba_unmultiplied(255, 255, 255, 235));
+            painter.rect_stroke(br, 4.0, Stroke::new(1.0, Color32::from_rgb(0xCB, 0xD5, 0xE1)), egui::StrokeKind::Inside);
+            let title = format!("{} ({})", self.heatmap_mode.label(), self.heatmap_mode.unit());
+            painter.text(pos2(br.left() + 6.0, br.top() + 5.0), Align2::LEFT_TOP, title, theme::font(10.5), Color32::from_rgb(0x1E, 0x29, 0x3B));
+            let bar = Rect::from_min_size(pos2(br.left() + 6.0, br.top() + 21.0), vec2(badge_w - 12.0, 8.0));
+            let steps = 16;
+            for i in 0..steps {
+                let u0 = i as f32 / steps as f32;
+                let u1 = (i + 1) as f32 / steps as f32;
+                let seg = Rect::from_min_max(pos2(bar.left() + bar.width() * u0, bar.top()), pos2(bar.left() + bar.width() * u1, bar.bottom()));
+                painter.rect_filled(seg, 0.0, heatmap_color((u0 + u1) * 0.5));
+            }
+            painter.text(pos2(bar.left(), bar.bottom() + 1.0), Align2::LEFT_TOP, "0", theme::font(8.5), Color32::from_rgb(0x47, 0x55, 0x69));
+            painter.text(pos2(bar.right(), bar.bottom() + 1.0), Align2::RIGHT_TOP, format!("{heatmap_max:.1}"), theme::font(8.5), Color32::from_rgb(0x47, 0x55, 0x69));
+        }
         crate::drawcheck::lap("3D paint");
 
         // picking
@@ -767,6 +1030,29 @@ impl App {
                 self.cam3d_init = false;
                 ui.close_menu();
             }
+            ui.separator();
+            if ui.checkbox(&mut self.section_box.enabled, t("단면 박스", "Section box")).clicked() {
+                if self.section_box.enabled {
+                    let (_, all_f) = self.faces_3d();
+                    self.section_box.fit_to_faces(&all_f);
+                }
+                ui.close_menu();
+            }
+            if ui.button(t("단면 박스 맞춤", "Fit section box")).clicked() {
+                let (_, all_f) = self.faces_3d();
+                self.section_box.fit_to_faces(&all_f);
+                self.section_box.enabled = true;
+                ui.close_menu();
+            }
+            ui.separator();
+            ui.menu_button(t("히트맵", "Heatmap"), |ui| {
+                for m in HeatmapMode::ALL {
+                    if ui.radio(self.heatmap_mode == m, m.label()).clicked() {
+                        self.heatmap_mode = m;
+                        ui.close_menu();
+                    }
+                }
+            });
         });
 
         self.paint_copilot_ghost_3d(&painter, rect);
@@ -953,3 +1239,32 @@ impl App {
 }
 
 fn painter_unused(_p: &Painter) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn section_box_intersects_and_clips() {
+        let mut sb = SectionBox {
+            enabled: false,
+            min_mm: [0.0, 0.0, 0.0],
+            max_mm: [1000.0, 1000.0, 3000.0],
+        };
+        // Disabled passes everything
+        assert!(sb.intersects_face(&[v3(5000.0, 5000.0, 0.0)]));
+        sb.enabled = true;
+        // Inside passes
+        assert!(sb.intersects_face(&[v3(200.0, 300.0, 500.0), v3(400.0, 300.0, 500.0)]));
+        // Outside is clipped
+        assert!(!sb.intersects_face(&[v3(2000.0, 2000.0, 500.0), v3(2500.0, 2000.0, 500.0)]));
+    }
+
+    #[test]
+    fn heatmap_color_gradient_endpoints() {
+        let lo = heatmap_color(0.0);
+        let hi = heatmap_color(1.0);
+        assert!(lo.b() > lo.r(), "low value should be bluish");
+        assert!(hi.r() > hi.b(), "high value should be reddish");
+    }
+}

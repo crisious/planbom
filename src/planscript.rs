@@ -811,6 +811,79 @@ fn exec_one(
                 Ok(format!("PDFPLOT generated {pages} pages ({} bytes)", bytes.len()))
             }
         }
+        "HVACLOAD" => {
+            let s = crate::hvacload::summarize_hvac_loads(proj);
+            Ok(format!(
+                "HVACLOAD {} rooms: cooling {:.1} kW, heating {:.1} kW, supply {:.0} CMH, CHW {:.1} LPM",
+                s.rooms.len(),
+                s.total_cooling_kw,
+                s.total_heating_kw,
+                s.total_supply_cmh,
+                s.total_chw_lpm
+            ))
+        }
+        "CARBON" => {
+            let c = crate::hvacload::compute_embodied_carbon(proj);
+            Ok(format!(
+                "CARBON {:.1} kgCO2e ({:.2} tCO2e)",
+                c.total_co2e_kg,
+                c.total_tco2e
+            ))
+        }
+        "TABCSV" => {
+            let checks = crate::hvacload::evaluate_mech_law_checks(proj);
+            let passed = checks.iter().filter(|r| r.passed).count();
+            let csv = crate::hvacload::export_tab_balancing_csv(proj);
+            Ok(format!(
+                "TABCSV {}/{} law checks ok ({} bytes)",
+                passed,
+                checks.len(),
+                csv.len()
+            ))
+        }
+        "KECPANEL" => {
+            let rep = crate::kecpanel::evaluate_kec_panels(proj, crate::kecpanel::KecSupplyMode::LowVoltage);
+            Ok(format!(
+                "KECPANEL {} panels, demand {:.1} kW, violations {}, ok={}",
+                rep.panels.len(),
+                rep.total_demand_kw,
+                rep.violation_count,
+                rep.all_kec_ok
+            ))
+        }
+        "NFPC" => {
+            let src = kv.get("source_mpa").and_then(|s| parse_f32(s)).unwrap_or(0.45);
+            let rep = crate::nfpc::evaluate_project_nfpc103(proj, src);
+            Ok(format!(
+                "NFPC {} heads, end {:.3} MPa / {:.1} LPM, violations {}, pass={}",
+                rep.total_sprinklers,
+                rep.critical_check.end_pressure_mpa,
+                rep.critical_check.end_flow_lpm,
+                rep.schedule_violations.len(),
+                rep.all_pass
+            ))
+        }
+        "HUNTER" => {
+            let san = crate::nfpc::evaluate_project_sanitary_units(proj);
+            Ok(format!(
+                "HUNTER FU {:.1}, DFU {:.1}, supply {:.1} LPM, DN{:.0}",
+                san.total_supply_fu,
+                san.total_drain_dfu,
+                san.simultaneous_flow_lpm,
+                san.recommended_main_supply_dn_mm
+            ))
+        }
+        "COBIE" => {
+            let name = kv.get("title").map(|s| s.as_str()).unwrap_or(&proj.name);
+            let (sum, json) = crate::openbim::export_cobie24_json(proj, name);
+            Ok(format!(
+                "COBIE 8 sheets, {} spaces, {} types, {} components ({} bytes)",
+                sum.space_count,
+                sum.type_count,
+                sum.component_count,
+                json.len()
+            ))
+        }
         "EXPORT" => {
             let scope_lv = if pos.first().is_some_and(|s| s.eq_ignore_ascii_case("all")) {
                 None
@@ -1342,5 +1415,22 @@ PDFPLOT title="Wave5 Test"
         let res = preview_script(&proj, 0, script);
         assert_eq!(res.err_count, 0, "{:?}", res.outcomes);
         assert!(res.ok_count >= 5);
+    }
+
+    #[test]
+    fn wave7_commands_run_cleanly() {
+        let proj = crate::sample::sample_project();
+        let script = r#"
+HVACLOAD
+CARBON
+TABCSV
+KECPANEL
+NFPC source_mpa=0.45
+HUNTER
+COBIE
+"#;
+        let res = preview_script(&proj, 0, script);
+        assert_eq!(res.err_count, 0, "{:?}", res.outcomes);
+        assert_eq!(res.ok_count, 7);
     }
 }
