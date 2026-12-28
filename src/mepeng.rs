@@ -258,6 +258,318 @@ pub fn apply_recommended_pipe_sizes(proj: &mut Project, report: &HydronicReport)
 }
 
 // ---------------------------------------------------------------------------
+// 1b. Critical Index Run (TDH & Balancing Valve Recommendations)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BalancingValveRec {
+    pub element_id: u64,
+    pub level: usize,
+    pub sys: PipeSys,
+    pub sys_label: String,
+    pub dn_mm: f32,
+    pub excess_pressure_kpa: f32,
+    pub valve_type: String,
+    pub setting_pct: f32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct IndexRunSummary {
+    pub sys: PipeSys,
+    pub sys_label: String,
+    pub path_ids: Vec<u64>,
+    pub total_length_m: f32,
+    pub friction_loss_pa: f32,
+    pub fitting_loss_pa: f32,
+    pub equipment_loss_pa: f32,
+    pub safety_factor: f32,
+    pub total_drop_kpa: f32,
+    pub required_tdh_m: f32,
+    pub recommended_valve: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CriticalHydronicReport {
+    pub index_runs: Vec<IndexRunSummary>,
+    pub balancing_valves: Vec<BalancingValveRec>,
+    pub max_tdh_m: f32,
+}
+
+fn pipe_sys_label(sys: PipeSys) -> String {
+    match sys {
+        PipeSys::HwSupply => "HW-S".to_string(),
+        PipeSys::HwReturn => "HW-R".to_string(),
+        PipeSys::ColdWater => "CW".to_string(),
+        PipeSys::HotWater => "HOT".to_string(),
+        PipeSys::Sanitary => "SAN".to_string(),
+        PipeSys::Fire => "FP".to_string(),
+    }
+}
+
+fn snap_node_3d(nodes: &mut Vec<[f32; 3]>, pt: [f32; 3], tol_mm: f32) -> usize {
+    let tol2 = tol_mm * tol_mm;
+    for (idx, n) in nodes.iter().enumerate() {
+        let dx = n[0] - pt[0];
+        let dy = n[1] - pt[1];
+        let dz = n[2] - pt[2];
+        if dx * dx + dy * dy + dz * dz <= tol2 {
+            return idx;
+        }
+    }
+    let idx = nodes.len();
+    nodes.push(pt);
+    idx
+}
+
+pub fn analyze_critical_index_runs(
+    proj: &Project,
+    cfg: &HydronicConfig,
+) -> CriticalHydronicReport {
+    use std::collections::{BTreeMap, VecDeque};
+
+    struct PipeEdge {
+        id: u64,
+        level: usize,
+        dn_mm: f32,
+        len_m: f32,
+        friction_pa: f32,
+        u: usize,
+        v: usize,
+    }
+
+    let mut by_sys: BTreeMap<PipeSys, Vec<usize>> = BTreeMap::new();
+    for (idx, e) in proj.elements.iter().enumerate() {
+        if let Some(lvl) = cfg.level {
+            if e.level != lvl {
+                continue;
+            }
+        }
+        if let Kind::Pipe { a, b, sys, .. } = &e.kind {
+            if a.dist(*b) * 0.001 > 1e-4 {
+                by_sys.entry(*sys).or_default().push(idx);
+            }
+        }
+    }
+
+    let mut index_runs = Vec::new();
+    let mut balancing_valves = Vec::new();
+    let mut max_tdh_m = 0.0f32;
+    let safety_factor = 1.15f32;
+
+    for (sys, elem_indices) in by_sys {
+        let mut nodes: Vec<[f32; 3]> = Vec::new();
+        let mut edges: Vec<PipeEdge> = Vec::new();
+
+        for idx in elem_indices {
+            let e = &proj.elements[idx];
+            let Kind::Pipe { a, b, dia, z, .. } = &e.kind else {
+                continue;
+            };
+            let lvl_elev = proj.levels.get(e.level).map(|l| l.elev).unwrap_or(0.0);
+            let zw = lvl_elev + *z;
+            let len_m = a.dist(*b) * 0.001;
+            let mat = material_for_sys(sys, cfg.material);
+            let flow_lpm = if cfg.override_flow_lpm > 0.0 {
+                cfg.override_flow_lpm
+            } else {
+                default_flow_lpm(sys, *dia)
+            };
+            let (_, _, pa_m) = hazen_williams(flow_lpm, *dia, mat.c_factor());
+            let friction_pa = pa_m * len_m;
+            let u = snap_node_3d(&mut nodes, [a.x, a.y, zw], 60.0);
+            let v = snap_node_3d(&mut nodes, [b.x, b.y, zw], 60.0);
+            edges.push(PipeEdge {
+                id: e.id,
+                level: e.level,
+                dn_mm: *dia,
+                len_m,
+                friction_pa,
+                u,
+                v,
+            });
+        }
+
+        if edges.is_empty() {
+            continue;
+        }
+
+        let n_nodes = nodes.len();
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+        for (ei, ed) in edges.iter().enumerate() {
+            adj[ed.u].push(ei);
+            if ed.v != ed.u {
+                adj[ed.v].push(ei);
+            }
+        }
+
+        // Track best critical path and leaf paths across all connected components.
+        let mut visited_node = vec![false; n_nodes];
+        let mut best_path_ids: Vec<u64> = Vec::new();
+        let mut best_len_m = 0.0f32;
+        let mut best_fric_pa = -1.0f32;
+        let mut leaf_records: Vec<(u64, usize, f32, f32)> = Vec::new(); // (last_id, level, dn_mm, fric_pa)
+
+        for start in 0..n_nodes {
+            if visited_node[start] || adj[start].is_empty() {
+                continue;
+            }
+            // Gather component nodes.
+            let mut comp = vec![start];
+            visited_node[start] = true;
+            let mut q = VecDeque::from([start]);
+            while let Some(u) = q.pop_front() {
+                for &ei in &adj[u] {
+                    let ed = &edges[ei];
+                    let nxt = if ed.u == u { ed.v } else { ed.u };
+                    if !visited_node[nxt] {
+                        visited_node[nxt] = true;
+                        comp.push(nxt);
+                        q.push_back(nxt);
+                    }
+                }
+            }
+
+            // Pick root: prefer degree-1 node with largest pipe DN, else widest node.
+            let max_dn_at = |nd: usize| -> f32 {
+                adj[nd].iter().map(|&ei| edges[ei].dn_mm).fold(0.0f32, f32::max)
+            };
+            let root = comp
+                .iter()
+                .copied()
+                .filter(|&nd| adj[nd].len() == 1)
+                .max_by(|&a, &b| max_dn_at(a).total_cmp(&max_dn_at(b)))
+                .or_else(|| comp.iter().copied().max_by(|&a, &b| max_dn_at(a).total_cmp(&max_dn_at(b))))
+                .unwrap_or(start);
+
+            // BFS tree from root to compute cumulative friction loss.
+            let mut parent_edge: Vec<Option<usize>> = vec![None; n_nodes];
+            let mut seen = vec![false; n_nodes];
+            let mut cum_fric = vec![0.0f32; n_nodes];
+            let mut cum_len = vec![0.0f32; n_nodes];
+            let mut bq = VecDeque::from([root]);
+            seen[root] = true;
+            let mut tree_leaves: Vec<usize> = Vec::new();
+
+            while let Some(u) = bq.pop_front() {
+                let mut has_child = false;
+                for &ei in &adj[u] {
+                    let ed = &edges[ei];
+                    let nxt = if ed.u == u { ed.v } else { ed.u };
+                    if !seen[nxt] {
+                        seen[nxt] = true;
+                        has_child = true;
+                        parent_edge[nxt] = Some(ei);
+                        cum_fric[nxt] = cum_fric[u] + ed.friction_pa;
+                        cum_len[nxt] = cum_len[u] + ed.len_m;
+                        bq.push_back(nxt);
+                    }
+                }
+                if !has_child && u != root {
+                    tree_leaves.push(u);
+                }
+            }
+
+            if tree_leaves.is_empty() {
+                tree_leaves.push(root);
+            }
+
+            for leaf in tree_leaves {
+                let mut path_ids = Vec::new();
+                let mut cur = leaf;
+                while let Some(ei) = parent_edge[cur] {
+                    let ed = &edges[ei];
+                    path_ids.push(ed.id);
+                    cur = if ed.u == cur { ed.v } else { ed.u };
+                }
+                path_ids.reverse();
+                if let Some(ei) = parent_edge[leaf] {
+                    let ed = &edges[ei];
+                    leaf_records.push((ed.id, ed.level, ed.dn_mm, cum_fric[leaf]));
+                }
+                if cum_fric[leaf] > best_fric_pa {
+                    best_fric_pa = cum_fric[leaf];
+                    best_len_m = cum_len[leaf];
+                    best_path_ids = path_ids;
+                }
+            }
+        }
+
+        let friction_loss_pa = best_fric_pa.max(0.0);
+        let fitting_loss_pa = friction_loss_pa * 0.35;
+        let equipment_loss_pa = if sys == PipeSys::Sanitary { 0.0 } else { 35_000.0 };
+        let total_drop_pa = (friction_loss_pa + fitting_loss_pa + equipment_loss_pa) * safety_factor;
+        let total_drop_kpa = total_drop_pa * 0.001;
+        let required_tdh_m = total_drop_pa / 9806.65;
+        max_tdh_m = max_tdh_m.max(required_tdh_m);
+
+        let recommended_valve = if sys == PipeSys::Sanitary {
+            "NONE".to_string()
+        } else if total_drop_kpa >= 40.0 {
+            "PICV".to_string()
+        } else if total_drop_kpa >= 15.0 {
+            "BV".to_string()
+        } else {
+            "NONE".to_string()
+        };
+
+        let sys_label = pipe_sys_label(sys);
+        let crit_branch_kpa = (friction_loss_pa + fitting_loss_pa) * 0.001;
+
+        if sys != PipeSys::Sanitary {
+            for (elem_id, level, dn_mm, leaf_fric_pa) in leaf_records {
+                let leaf_kpa = (leaf_fric_pa * 1.35) * 0.001;
+                let excess_kpa = (crit_branch_kpa - leaf_kpa).max(0.0);
+                if excess_kpa >= 40.0 {
+                    let setting_pct = (100.0 * (40.0 / excess_kpa.max(1.0))).clamp(20.0, 90.0);
+                    balancing_valves.push(BalancingValveRec {
+                        element_id: elem_id,
+                        level,
+                        sys,
+                        sys_label: sys_label.clone(),
+                        dn_mm,
+                        excess_pressure_kpa: excess_kpa,
+                        valve_type: "PICV".to_string(),
+                        setting_pct,
+                    });
+                } else if excess_kpa >= 15.0 {
+                    let setting_pct = (100.0 * (1.0 - excess_kpa / 55.0)).clamp(25.0, 95.0);
+                    balancing_valves.push(BalancingValveRec {
+                        element_id: elem_id,
+                        level,
+                        sys,
+                        sys_label: sys_label.clone(),
+                        dn_mm,
+                        excess_pressure_kpa: excess_kpa,
+                        valve_type: "BV".to_string(),
+                        setting_pct,
+                    });
+                }
+            }
+        }
+
+        index_runs.push(IndexRunSummary {
+            sys,
+            sys_label,
+            path_ids: best_path_ids,
+            total_length_m: best_len_m,
+            friction_loss_pa,
+            fitting_loss_pa,
+            equipment_loss_pa,
+            safety_factor,
+            total_drop_kpa,
+            required_tdh_m,
+            recommended_valve,
+        });
+    }
+
+    CriticalHydronicReport {
+        index_runs,
+        balancing_valves,
+        max_tdh_m,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 2. Electrical Cable Tray Analysis
 // ---------------------------------------------------------------------------
 
@@ -1082,5 +1394,60 @@ mod tests {
         let p_op = openings.iter().find(|o| o.service_id == pipe_id).unwrap();
         assert!(p_op.is_round);
         assert!((p_op.width_mm - 200.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn critical_index_run_tdh_and_balancing_valves() {
+        let mut proj = Project::blank();
+        // Long main run + long critical branch + short parallel branch sharing node (10000, 0)
+        proj.add(
+            0,
+            Kind::Pipe {
+                a: p2(0.0, 0.0),
+                b: p2(10_000.0, 0.0),
+                dia: 50.0,
+                z: 2700.0,
+                sys: PipeSys::HwSupply,
+            },
+        );
+        // Critical branch: 80m long -> high friction loss
+        proj.add(
+            0,
+            Kind::Pipe {
+                a: p2(10_000.0, 0.0),
+                b: p2(90_000.0, 0.0),
+                dia: 32.0,
+                z: 2700.0,
+                sys: PipeSys::HwSupply,
+            },
+        );
+        // Short parallel branch: 2m long -> large excess pressure -> BV or PICV
+        let short_branch = proj.add(
+            0,
+            Kind::Pipe {
+                a: p2(10_000.0, 0.0),
+                b: p2(10_000.0, 2_000.0),
+                dia: 32.0,
+                z: 2700.0,
+                sys: PipeSys::HwSupply,
+            },
+        );
+
+        let cfg = HydronicConfig::default();
+        let rep = analyze_critical_index_runs(&proj, &cfg);
+        assert_eq!(rep.index_runs.len(), 1);
+        let run = &rep.index_runs[0];
+        assert!(run.required_tdh_m > 0.0, "expected positive TDH");
+        assert!(rep.max_tdh_m >= run.required_tdh_m);
+        let bv = rep
+            .balancing_valves
+            .iter()
+            .find(|v| v.element_id == short_branch)
+            .expect("expected balancing valve rec on short branch");
+        assert!(
+            bv.valve_type == "BV" || bv.valve_type == "PICV",
+            "unexpected valve type: {}",
+            bv.valve_type
+        );
     }
 }

@@ -206,6 +206,82 @@ impl IfcWriter {
         ));
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn add_mep_pset(
+        &mut self,
+        elem_id: u32,
+        pset_name: &str,
+        system_code: &str,
+        flow_rate: f64,
+        velocity_mps: f64,
+        pressure_drop_pa_per_m: f64,
+        spool_tag: &str,
+        seismic_zone: &str,
+        level_index: usize,
+    ) {
+        let sys_clean = Self::esc(system_code);
+        let spool_clean = Self::esc(spool_tag);
+        let seismic_clean = Self::esc(seismic_zone);
+        let p_ids = [
+            self.push(&format!(
+                "IFCPROPERTYSINGLEVALUE('SystemCode',$,IFCLABEL('{sys_clean}'),$)"
+            )),
+            self.push(&format!(
+                "IFCPROPERTYSINGLEVALUE('FlowRate',$,IFCREAL({flow_rate:.4}),$)"
+            )),
+            self.push(&format!(
+                "IFCPROPERTYSINGLEVALUE('VelocityMps',$,IFCREAL({velocity_mps:.4}),$)"
+            )),
+            self.push(&format!(
+                "IFCPROPERTYSINGLEVALUE('PressureDropPaPerM',$,IFCREAL({pressure_drop_pa_per_m:.4}),$)"
+            )),
+            self.push(&format!(
+                "IFCPROPERTYSINGLEVALUE('SpoolTag',$,IFCLABEL('{spool_clean}'),$)"
+            )),
+            self.push(&format!(
+                "IFCPROPERTYSINGLEVALUE('SeismicZone',$,IFCLABEL('{seismic_clean}'),$)"
+            )),
+            self.push(&format!(
+                "IFCPROPERTYSINGLEVALUE('LevelIndex',$,IFCINTEGER({level_index}),$)"
+            )),
+        ];
+        let p_list = id_list(&p_ids);
+        let gid = ifc_global_id(&format!("pset:{elem_id}:{pset_name}"));
+        let pset_id = self.push(&format!(
+            "IFCPROPERTYSET('{gid}',$,'{pset_name}',$,{p_list})"
+        ));
+        let rel_gid = ifc_global_id(&format!("relpset:{elem_id}:{pset_name}"));
+        self.push(&format!(
+            "IFCRELDEFINESBYPROPERTIES('{rel_gid}',$,$,$,(#{elem_id}),#{pset_id})"
+        ));
+    }
+
+    fn add_port(
+        &mut self,
+        owner: u32,
+        host_elem_id: u32,
+        parent_lp: u32,
+        local_pos: [f32; 3],
+        flow_dir: &str,
+        seed: &str,
+    ) -> u32 {
+        let lp = self.local_placement(
+            Some(parent_lp),
+            local_pos,
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+        );
+        let gid = ifc_global_id(&format!("port:{seed}"));
+        let port_id = self.push(&format!(
+            "IFCDISTRIBUTIONPORT('{gid}',#{owner},'Port',$,$,#{lp},$,$,.{flow_dir}.,$,$)"
+        ));
+        let rel_gid = ifc_global_id(&format!("relport:{seed}"));
+        self.push(&format!(
+            "IFCRELCONNECTSPORTTOELEMENT('{rel_gid}',#{owner},$,$,#{port_id},#{host_elem_id})"
+        ));
+        port_id
+    }
+
     fn finish(self, file_name: &str) -> String {
         let clean = Self::esc(file_name);
         format!(
@@ -336,8 +412,10 @@ pub fn export_ifc4(proj: &Project, project_name: &str) -> String {
     ));
 
     // Elements
+    let mut exported_ports: Vec<(u32, u64, [f32; 3])> = Vec::new();
     for el in &proj.elements {
         let li = el.level.min(storey_ids.len() - 1);
+        let storey_elev = levels[li].elev;
         let parent_lp = storey_places[li];
         let gid = ifc_global_id(&format!("elem:{}", el.id));
         let name = IfcWriter::esc(&el.type_name());
@@ -576,6 +654,111 @@ pub fn export_ifc4(proj: &Project, project_name: &str) -> String {
 
         if let Some(eid) = created {
             storey_elems[li].push(eid);
+
+            // Emit Pset_PlanBOM_MEP engineering & construction properties
+            let (sys_code, flow_rate, vel_mps, dp_pa_m) = match &el.kind {
+                Kind::Duct { sys, .. } => (format!("{sys:?}"), 0.0, 4.5, 0.8),
+                Kind::Pipe { sys, .. } => (format!("{sys:?}"), 0.0, 1.5, 180.0),
+                Kind::Tray { .. } => ("Tray".to_string(), 0.0, 0.0, 0.0),
+                Kind::Terminal { sys, flow, .. } => (format!("{sys:?}"), *flow as f64, 2.5, 0.0),
+                Kind::Equip { et, .. } => (format!("{et:?}"), 0.0, 0.0, 0.0),
+                Kind::Sprinkler { .. } => ("FireSprinkler".to_string(), 80.0, 0.0, 0.0),
+                Kind::Panel { .. } => ("ElecPanel".to_string(), 0.0, 0.0, 0.0),
+                _ => (format!("{:?}", el.cat()), 0.0, 0.0, 0.0),
+            };
+            w.add_mep_pset(
+                eid,
+                "Pset_PlanBOM_MEP",
+                &sys_code,
+                flow_rate,
+                vel_mps,
+                dp_pa_m,
+                &el.mark,
+                "KDS-Zone-I",
+                li,
+            );
+
+            // Emit IfcDistributionPort entities for MEP elements
+            match &el.kind {
+                Kind::Duct { a, b, z, .. }
+                | Kind::Pipe { a, b, z, .. }
+                | Kind::Tray { a, b, z, .. } => {
+                    let pa_local = [a.x, a.y, *z];
+                    let pb_local = [b.x, b.y, *z];
+                    let port_a =
+                        w.add_port(owner, eid, parent_lp, pa_local, "SINK", &format!("{}:A", el.id));
+                    let port_b = w.add_port(
+                        owner,
+                        eid,
+                        parent_lp,
+                        pb_local,
+                        "SOURCE",
+                        &format!("{}:B", el.id),
+                    );
+                    exported_ports.push((port_a, el.id, [a.x, a.y, storey_elev + *z]));
+                    exported_ports.push((port_b, el.id, [b.x, b.y, storey_elev + *z]));
+                }
+                Kind::Terminal { p, z, .. } | Kind::Sprinkler { p, z } => {
+                    let pos = [p.x, p.y, *z];
+                    let pid = w.add_port(
+                        owner,
+                        eid,
+                        parent_lp,
+                        pos,
+                        "SINKANDSOURCE",
+                        &format!("{}:C", el.id),
+                    );
+                    exported_ports.push((pid, el.id, [p.x, p.y, storey_elev + *z]));
+                }
+                Kind::Equip { p, et, .. } => {
+                    let z = et.base();
+                    let pos = [p.x, p.y, z];
+                    let pid = w.add_port(
+                        owner,
+                        eid,
+                        parent_lp,
+                        pos,
+                        "SINKANDSOURCE",
+                        &format!("{}:C", el.id),
+                    );
+                    exported_ports.push((pid, el.id, [p.x, p.y, storey_elev + z]));
+                }
+                Kind::Panel { p, .. } => {
+                    let pos = [p.x, p.y, 200.0];
+                    let pid = w.add_port(
+                        owner,
+                        eid,
+                        parent_lp,
+                        pos,
+                        "SINKANDSOURCE",
+                        &format!("{}:C", el.id),
+                    );
+                    exported_ports.push((pid, el.id, [p.x, p.y, storey_elev + 200.0]));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Emit IFCRELCONNECTSPORTS for port pairs within 50.0 mm 3D snap tolerance
+    const PORT_SNAP_MM: f32 = 50.0;
+    let snap_sq = PORT_SNAP_MM * PORT_SNAP_MM;
+    for i in 0..exported_ports.len() {
+        let (p1_id, host1, c1) = exported_ports[i];
+        for j in (i + 1)..exported_ports.len() {
+            let (p2_id, host2, c2) = exported_ports[j];
+            if host1 == host2 {
+                continue;
+            }
+            let dx = c1[0] - c2[0];
+            let dy = c1[1] - c2[1];
+            let dz = c1[2] - c2[2];
+            if dx * dx + dy * dy + dz * dz <= snap_sq {
+                let rel_gid = ifc_global_id(&format!("connport:{p1_id}:{p2_id}"));
+                w.push(&format!(
+                    "IFCRELCONNECTSPORTS('{rel_gid}',#{owner},$,$,#{p1_id},#{p2_id},$)"
+                ));
+            }
         }
     }
 
@@ -916,6 +1099,93 @@ fn resolve_extrusion(
     None
 }
 
+/// Summary of IFC4 MEP distribution port topology and property sets.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IfcTopologySummary {
+    pub port_count: usize,
+    pub connected_port_pairs: usize,
+    pub pset_count: usize,
+    pub storey_count: usize,
+}
+
+/// Scans STEP entities in an IFC4 text to count ports, connected port pairs, property sets, and storeys.
+pub fn inspect_ifc4_topology(ifc_text: &str) -> IfcTopologySummary {
+    let entities = parse_step_entities(ifc_text);
+    let mut summary = IfcTopologySummary::default();
+    for ent in entities.values() {
+        match ent.name.as_str() {
+            "IFCDISTRIBUTIONPORT" => summary.port_count += 1,
+            "IFCRELCONNECTSPORTS" => summary.connected_port_pairs += 1,
+            "IFCPROPERTYSET" => summary.pset_count += 1,
+            "IFCBUILDINGSTOREY" => summary.storey_count += 1,
+            _ => {}
+        }
+    }
+    summary
+}
+
+/// Imports an IFC file along with its topology/property-set summary.
+pub fn import_ifc_with_topology(ifc_text: &str) -> Result<(Project, IfcTopologySummary), String> {
+    let proj = import_ifc(ifc_text)?;
+    let topo = inspect_ifc4_topology(ifc_text);
+    Ok((proj, topo))
+}
+
+fn extract_mep_psets(entities: &HashMap<u32, StepEntity>) -> HashMap<u32, HashMap<String, String>> {
+    let mut result: HashMap<u32, HashMap<String, String>> = HashMap::new();
+    for ent in entities.values() {
+        if ent.name != "IFCRELDEFINESBYPROPERTIES" {
+            continue;
+        }
+        let args = split_step_args(&ent.args);
+        if args.len() < 6 {
+            continue;
+        }
+        let Some(pset_id) = parse_ref(args[5]) else {
+            continue;
+        };
+        let Some(pset) = entities.get(&pset_id) else {
+            continue;
+        };
+        if pset.name != "IFCPROPERTYSET" {
+            continue;
+        }
+        let pset_args = split_step_args(&pset.args);
+        let pset_name = pset_args.get(2).map(|a| parse_str(a)).unwrap_or_default();
+        if pset_name != "Pset_PlanBOM_MEP" {
+            continue;
+        }
+        let mut props = HashMap::new();
+        for prop_id in parse_ref_list(pset_args.get(4).copied().unwrap_or("")) {
+            let Some(prop) = entities.get(&prop_id) else {
+                continue;
+            };
+            if prop.name != "IFCPROPERTYSINGLEVALUE" {
+                continue;
+            }
+            let pa = split_step_args(&prop.args);
+            let k = pa.first().map(|a| parse_str(a)).unwrap_or_default();
+            let raw_v = pa.get(2).copied().unwrap_or("");
+            let v = if let Some(start) = raw_v.find('(') {
+                if let Some(end) = raw_v.rfind(')') {
+                    raw_v[start + 1..end].trim().trim_matches('\'').to_string()
+                } else {
+                    String::new()
+                }
+            } else {
+                parse_str(raw_v)
+            };
+            if !k.is_empty() {
+                props.insert(k, v);
+            }
+        }
+        for elem_id in parse_ref_list(args[4]) {
+            result.insert(elem_id, props.clone());
+        }
+    }
+    result
+}
+
 /// Imports an `IFC2x3` or `IFC4` (`.ifc`) file text into a PlanBOM `Project`.
 pub fn import_ifc(ifc_text: &str) -> Result<Project, String> {
     let entities = parse_step_entities(ifc_text);
@@ -923,6 +1193,7 @@ pub fn import_ifc(ifc_text: &str) -> Result<Project, String> {
         return Err(t("IFC 데이터 섹션이 비어 있습니다.", "IFC DATA section is empty.").to_string());
     }
 
+    let mep_psets = extract_mep_psets(&entities);
     let scale = detect_length_scale_to_mm(&entities);
 
     // Project name
@@ -1228,11 +1499,40 @@ pub fn import_ifc(ifc_text: &str) -> Result<Project, String> {
             _ => continue,
         };
 
+        let pset = mep_psets.get(&eid);
+        let mark = pset
+            .and_then(|m| m.get("SpoolTag"))
+            .cloned()
+            .unwrap_or_default();
+        let kind = match kind {
+            Kind::Terminal {
+                p,
+                size,
+                flow,
+                z,
+                sys,
+            } => {
+                let restored_flow = pset
+                    .and_then(|m| m.get("FlowRate"))
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .filter(|&v| v > 0.0)
+                    .unwrap_or(flow);
+                Kind::Terminal {
+                    p,
+                    size,
+                    flow: restored_flow,
+                    z,
+                    sys,
+                }
+            }
+            other => other,
+        };
+
         elements.push(Element {
             id: next_id,
             level: li,
             kind,
-            mark: String::new(),
+            mark,
             note: "IFC".into(),
         });
         next_id += 1;
@@ -1625,6 +1925,48 @@ mod tests {
             imported.elements.iter().filter(|e| e.cat() == Cat::Column).count(),
             1
         );
+    }
+
+    #[test]
+    fn ifc4_topology_ports_and_pset_roundtrip() {
+        let mut p = Project::blank();
+        p.name = "TopoTest".into();
+        let id1 = p.new_id();
+        p.elements.push(Element {
+            id: id1,
+            level: 0,
+            kind: Kind::Duct {
+                a: p2(0.0, 0.0),
+                b: p2(3000.0, 0.0),
+                w: 400.0,
+                h: 300.0,
+                z: 2800.0,
+                sys: DuctSys::Supply,
+            },
+            mark: "SP-D1".into(),
+            note: String::new(),
+        });
+        let id2 = p.new_id();
+        p.elements.push(Element {
+            id: id2,
+            level: 0,
+            kind: Kind::Duct {
+                a: p2(3000.0, 0.0),
+                b: p2(6000.0, 0.0),
+                w: 400.0,
+                h: 300.0,
+                z: 2800.0,
+                sys: DuctSys::Supply,
+            },
+            mark: "SP-D2".into(),
+            note: String::new(),
+        });
+        let ifc = export_ifc4(&p, "TopoBldg");
+        let (imported, topo) = import_ifc_with_topology(&ifc).expect("import_ifc_with_topology");
+        assert!(topo.port_count > 0);
+        assert!(topo.connected_port_pairs > 0);
+        assert!(topo.pset_count > 0);
+        assert_eq!(imported.elements.len(), p.elements.len());
     }
 
     #[test]

@@ -69,3 +69,11 @@ cargo build --release
 - **预制管段/消防/抗震算量与 C3R（`src/fabspool.rs`, `src/kestimate.rs`）**：定尺分段、管件、`spool-schedule.csv`、防火阀（FD）与抗震支架单价联动
 - **NWD/IFC Tie-In 与链接碰撞验证**：既有设备避障 Tie-In 自动布线及 Gate 3 链接模型 `0` 碰撞校验
 - **Grade-A 多层自主 BIM（`--auto-bim`）**：`AUTOSIZE DUCT`/桥架压降自动修正、`agent-trace.jsonl` 审计轨迹与单一 `delivery-package.zip` 打包
+
+## Wave 6 施工图、机电工程与 4D/OpenBIM 增强
+
+- **纯 Rust 韩文矢量 PDF 与预制详图（`src/pdfplot.rs`, `src/fabspool.rs`）**：韩文矢量轮廓回退、纵横剖面图、机房放大详图与管段等轴测制作图（`spool_iso`）输出
+- **27 种内置 MCP 工具（`src/mcp.rs`）**：新增 PDF 出图、管段分析、C3R、IFC4/BCF、Tie-In 布线、多层竖井、版本对比与交付 ZIP 共 9 个工具
+- **最不利回路工程计算（`src/mepeng.rs`, `src/airflow.rs`）**：风机静压（ESP）、水泵扬程（TDH）、平衡阀（`BV`/`PICV`）选型推荐与风管 NC 简易噪声评估
+- **IFC4 端口拓扑与版本 VE 增减表（`src/openbim.rs`, `src/revdiff.rs`）**：`IFCDISTRIBUTIONPORT`/`IFCRELCONNECTSPORTS`/`Pset_PlanBOM_MEP` 往返保留及分项造价增减（`delta_krw`）统计
+- **4D 进度与特殊设施预设（`src/kestimate.rs`, `src/autobim.rs`）**：`schedule-4d.csv`（工期、人工、管段提前订货）、`DataCenterN1`/`HospitalClean` 预设与 **13 项＋ZIP** 标准交付包

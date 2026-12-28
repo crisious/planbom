@@ -409,6 +409,159 @@ pub fn export_spool_schedule_csv(proj: &Project) -> String {
     out
 }
 
+/// 3D segment within a fabrication spool isometric view.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpoolIsoSegment {
+    pub start_mm: [f32; 3],
+    pub end_mm: [f32; 3],
+    pub length_mm: f32,
+    pub size_label: String,
+    pub tag: String,
+}
+
+/// Isometric fabrication view model for a single spool or connected run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpoolIsoView {
+    pub spool_id: String,
+    pub level: usize,
+    pub level_name: String,
+    pub system_label: String,
+    pub total_length_mm: f32,
+    pub segments: Vec<SpoolIsoSegment>,
+    pub fittings_summary: Vec<String>,
+    pub joint_type: String,
+}
+
+/// 30-degree isometric projection:
+/// `x_2d = (x - y) * cos(30deg)`, `y_2d = (x + y) * sin(30deg) + z`.
+pub fn project_iso_point(pt_mm: [f32; 3]) -> [f32; 2] {
+    let cos30 = 0.866_025_4_f32;
+    let sin30 = 0.5_f32;
+    let x = pt_mm[0];
+    let y = pt_mm[1];
+    let z = pt_mm[2];
+    [(x - y) * cos30, (x + y) * sin30 + z]
+}
+
+/// Build isometric spool fabrication views from project geometry and a `FabSpoolReport`.
+pub fn build_spool_iso_views(proj: &Project, report: &FabSpoolReport) -> Vec<SpoolIsoView> {
+    let mut views: Vec<SpoolIsoView> = Vec::new();
+    let mut d_idx = 0usize;
+    let mut p_idx = 0usize;
+
+    let mut level_fittings: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for piece in &report.pieces {
+        if piece.kind.contains("엘보")
+            || piece.kind.contains("티")
+            || piece.kind.contains("레듀서")
+            || piece.kind.contains("플랜지")
+            || piece.kind.contains("용접")
+            || piece.kind.contains("방화댐퍼")
+        {
+            level_fittings
+                .entry(piece.level)
+                .or_default()
+                .push(format!("{} {} {}", piece.tag, piece.kind, piece.spec));
+        }
+    }
+
+    for e in &proj.elements {
+        let level_elev = proj.levels.get(e.level).map(|l| l.elev).unwrap_or(0.0);
+        let level_name = proj
+            .levels
+            .get(e.level)
+            .map(|l| l.name.clone())
+            .unwrap_or_else(|| format!("L{}", e.level + 1));
+
+        match &e.kind {
+            Kind::Duct { a, b, w, h, z, sys } => {
+                let len_mm = a.dist(*b);
+                if len_mm <= 1.0 {
+                    continue;
+                }
+                let mut segments = Vec::new();
+                let dir = (*b - *a).norm();
+                let mut cur = 0.0_f32;
+                let mut rem = len_mm;
+                let first_id = format!("SPOOL-D-{:03}", d_idx + 1);
+                while rem > 0.5 {
+                    let seg_len = rem.min(DUCT_STD_LEN_MM);
+                    d_idx += 1;
+                    let p0 = *a + dir * cur;
+                    let p1 = *a + dir * (cur + seg_len);
+                    segments.push(SpoolIsoSegment {
+                        start_mm: [p0.x, p0.y, level_elev + *z],
+                        end_mm: [p1.x, p1.y, level_elev + *z],
+                        length_mm: seg_len,
+                        size_label: format!("{:.0}x{:.0}", w, h),
+                        tag: format!("D-{:03}", d_idx),
+                    });
+                    cur += seg_len;
+                    rem -= seg_len;
+                }
+                let fittings_summary = level_fittings
+                    .get(&e.level)
+                    .cloned()
+                    .unwrap_or_default();
+                views.push(SpoolIsoView {
+                    spool_id: first_id,
+                    level: e.level,
+                    level_name,
+                    system_label: format!("DUCT {}", sys.name()),
+                    total_length_mm: len_mm,
+                    segments,
+                    fittings_summary,
+                    joint_type: "Flange".to_string(),
+                });
+            }
+            Kind::Pipe { a, b, dia, z, sys } => {
+                let len_mm = a.dist(*b);
+                if len_mm <= 1.0 {
+                    continue;
+                }
+                let mut segments = Vec::new();
+                let dir = (*b - *a).norm();
+                let mut cur = 0.0_f32;
+                let mut rem = len_mm;
+                let first_id = format!("SPOOL-P-{:03}", p_idx + 1);
+                let joint_type = if *dia >= 65.0 { "Weld/Flange" } else { "Screw/Union" };
+                while rem > 0.5 {
+                    let seg_len = rem.min(PIPE_STD_LEN_MM);
+                    p_idx += 1;
+                    let p0 = *a + dir * cur;
+                    let p1 = *a + dir * (cur + seg_len);
+                    segments.push(SpoolIsoSegment {
+                        start_mm: [p0.x, p0.y, level_elev + *z],
+                        end_mm: [p1.x, p1.y, level_elev + *z],
+                        length_mm: seg_len,
+                        size_label: format!("{}A", dia.round() as i32),
+                        tag: format!("P-{:03}", p_idx),
+                    });
+                    cur += seg_len;
+                    rem -= seg_len;
+                }
+                let fittings_summary = level_fittings
+                    .get(&e.level)
+                    .cloned()
+                    .unwrap_or_default();
+                views.push(SpoolIsoView {
+                    spool_id: first_id,
+                    level: e.level,
+                    level_name,
+                    system_label: format!("PIPE {}", sys.name()),
+                    total_length_mm: len_mm,
+                    segments,
+                    fittings_summary,
+                    joint_type: joint_type.to_string(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    views
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -570,5 +723,78 @@ mod tests {
         assert!(csv.contains("태그,계통,구분,규격,층,길이mm,수량,단위"));
         assert!(csv.contains("FD-001"));
         assert!(csv.contains("방화댐퍼FD=1"));
+    }
+
+    #[test]
+    fn projects_iso_point_30deg() {
+        let p0 = project_iso_point([0.0, 0.0, 1000.0]);
+        assert!((p0[0] - 0.0).abs() < 1e-3);
+        assert!((p0[1] - 1000.0).abs() < 1e-3);
+
+        let px = project_iso_point([1000.0, 0.0, 0.0]);
+        assert!((px[0] - 866.0254).abs() < 1e-2);
+        assert!((px[1] - 500.0).abs() < 1e-2);
+
+        let py = project_iso_point([0.0, 1000.0, 0.0]);
+        assert!((py[0] + 866.0254).abs() < 1e-2);
+        assert!((py[1] - 500.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn builds_spool_iso_views_with_segments_and_fittings() {
+        let mut proj = Project::blank();
+        let id1 = proj.new_id();
+        proj.elements.push(Element {
+            id: id1,
+            level: 0,
+            kind: Kind::Duct {
+                a: p2(0.0, 0.0),
+                b: p2(3200.0, 0.0),
+                w: 500.0,
+                h: 300.0,
+                z: 2800.0,
+                sys: DuctSys::Supply,
+            },
+            mark: String::new(),
+            note: String::new(),
+        });
+        let id2 = proj.new_id();
+        proj.elements.push(Element {
+            id: id2,
+            level: 0,
+            kind: Kind::Duct {
+                a: p2(3200.0, 0.0),
+                b: p2(3200.0, 2000.0),
+                w: 500.0,
+                h: 300.0,
+                z: 2800.0,
+                sys: DuctSys::Supply,
+            },
+            mark: String::new(),
+            note: String::new(),
+        });
+        let id3 = proj.new_id();
+        proj.elements.push(Element {
+            id: id3,
+            level: 0,
+            kind: Kind::Pipe {
+                a: p2(0.0, 1000.0),
+                b: p2(7500.0, 1000.0),
+                dia: 80.0,
+                z: 2500.0,
+                sys: PipeSys::HwSupply,
+            },
+            mark: String::new(),
+            note: String::new(),
+        });
+
+        let report = analyze_fab_spools(&proj);
+        let views = build_spool_iso_views(&proj, &report);
+        assert_eq!(views.len(), 3);
+        assert_eq!(views[0].segments.len(), 3); // 1500 + 1500 + 200
+        assert_eq!(views[0].joint_type, "Flange");
+        assert!(!views[0].fittings_summary.is_empty());
+        assert_eq!(views[2].segments.len(), 2); // 6000 + 1500
+        assert_eq!(views[2].joint_type, "Weld/Flange");
     }
 }

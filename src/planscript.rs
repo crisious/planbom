@@ -221,6 +221,14 @@ fn parse_u64(s: &str) -> Option<u64> {
     s.trim().parse::<u64>().ok()
 }
 
+fn parse_bool_opt(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 fn parse_pt(s: &str) -> Option<(P2, Option<f32>)> {
     let inner = s.trim().trim_start_matches('(').trim_end_matches(')');
     let parts: Vec<&str> = inner.split(',').collect();
@@ -766,13 +774,42 @@ fn exec_one(
             ))
         }
         "PDFPLOT" => {
-            let mut cfg = crate::pdfplot::PdfPlotConfig::default();
-            if let Some(title) = kv.get("title") {
-                cfg.project_title = title.clone();
+            let has_ext = kv.contains_key("sections")
+                || kv.contains_key("mech_detail")
+                || kv.contains_key("spool_iso")
+                || kv.contains_key("text_mode");
+            if has_ext {
+                let mut opts = crate::pdfplot::PdfPlotExtOptions::default();
+                if let Some(title) = kv.get("title") {
+                    opts.project_name = title.clone();
+                }
+                if let Some(v) = kv.get("sections").and_then(|s| parse_bool_opt(s)) {
+                    opts.include_sections = v;
+                }
+                if let Some(v) = kv.get("mech_detail").and_then(|s| parse_bool_opt(s)) {
+                    opts.include_mech_detail = v;
+                }
+                if let Some(v) = kv.get("spool_iso").and_then(|s| parse_bool_opt(s)) {
+                    opts.include_spool_iso = v;
+                }
+                if let Some(mode) = kv.get("text_mode") {
+                    opts.text_mode = match mode.to_ascii_lowercase().as_str() {
+                        "ascii" | "base14" => crate::pdfplot::PdfTextMode::Base14Ascii,
+                        _ => crate::pdfplot::PdfTextMode::VectorHangulOutline,
+                    };
+                }
+                let bytes = crate::pdfplot::export_project_pdf_ext(proj, &opts);
+                let pages = crate::pdfplot::count_pdf_pages(&bytes);
+                Ok(format!("PDFPLOT generated {pages} pages ({} bytes)", bytes.len()))
+            } else {
+                let mut cfg = crate::pdfplot::PdfPlotConfig::default();
+                if let Some(title) = kv.get("title") {
+                    cfg.project_title = title.clone();
+                }
+                let bytes = crate::pdfplot::export_project_pdf(proj, &cfg);
+                let pages = crate::pdfplot::count_pdf_pages(&bytes);
+                Ok(format!("PDFPLOT generated {pages} pages ({} bytes)", bytes.len()))
             }
-            let bytes = crate::pdfplot::export_project_pdf(proj, &cfg);
-            let pages = crate::pdfplot::count_pdf_pages(&bytes);
-            Ok(format!("PDFPLOT generated {pages} pages ({} bytes)", bytes.len()))
         }
         "EXPORT" => {
             let scope_lv = if pos.first().is_some_and(|s| s.eq_ignore_ascii_case("all")) {
@@ -852,7 +889,35 @@ fn exec_one(
             } else {
                 0
             };
-            Ok(format!("HYDRONICS pipes={} resized={}", rep.rows.len(), changed))
+            if kv.get("index_run").and_then(|s| parse_bool_opt(s)).unwrap_or(false) {
+                let crit = crate::mepeng::analyze_critical_index_runs(proj, &cfg);
+                Ok(format!(
+                    "HYDRONICS pipes={} resized={} max_tdh_m={:.2} bv_picv={}",
+                    rep.rows.len(),
+                    changed,
+                    crit.max_tdh_m,
+                    crit.balancing_valves.len()
+                ))
+            } else {
+                Ok(format!("HYDRONICS pipes={} resized={}", rep.rows.len(), changed))
+            }
+        }
+        "AIRFLOW" => {
+            let esp = kv.get("esp").and_then(|s| parse_bool_opt(s)).unwrap_or(false);
+            if esp {
+                let rep = crate::airflow::analyze_duct_esp_and_nc(proj);
+                Ok(format!(
+                    "AIRFLOW esp_pa={:.1} peak_nc={:.1} nc_warn={}",
+                    rep.required_esp_pa,
+                    rep.peak_nc,
+                    rep.nc_warning_count
+                ))
+            } else {
+                let af = crate::airflow::compute(proj, &crate::airflow::Limits::default());
+                let warn = af.ducts.iter().filter(|d| matches!(d.state, crate::airflow::State::Slow | crate::airflow::State::NoAir)).count();
+                let fail = af.ducts.iter().filter(|d| matches!(d.state, crate::airflow::State::Fast | crate::airflow::State::Lossy)).count();
+                Ok(format!("AIRFLOW ducts={} warn={warn} fail={fail}", af.ducts.len()))
+            }
         }
         "TRAYCHECK" => {
             let cfg = crate::mepeng::TrayConfig::default();

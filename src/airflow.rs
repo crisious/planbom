@@ -716,6 +716,231 @@ impl App {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DuctAcousticRow {
+    pub element_id: u64,
+    pub level: usize,
+    pub width_mm: f32,
+    pub height_mm: f32,
+    pub velocity_mps: f32,
+    pub estimated_nc: f32,
+    pub target_nc: f32,
+    pub over_nc_limit: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DuctEspReport {
+    pub critical_path_ids: Vec<u64>,
+    pub total_length_m: f32,
+    pub straight_friction_pa: f32,
+    pub fitting_dynamic_pa: f32,
+    pub terminal_filter_pa: f32,
+    pub safety_factor: f32,
+    pub required_esp_pa: f32,
+    pub peak_nc: f32,
+    pub nc_warning_count: usize,
+    pub acoustics: Vec<DuctAcousticRow>,
+}
+
+fn snap_node_2d(nodes: &mut Vec<P2>, p: P2, tol_mm: f32) -> usize {
+    for (idx, n) in nodes.iter().enumerate() {
+        if n.dist(p) <= tol_mm {
+            return idx;
+        }
+    }
+    let idx = nodes.len();
+    nodes.push(p);
+    idx
+}
+
+/// Evaluate critical duct path external static pressure (ESP) and airflow noise (NC).
+pub fn analyze_duct_esp_and_nc(proj: &Project) -> DuctEspReport {
+    use std::collections::{BTreeMap, VecDeque};
+
+    let res = compute(proj, &Limits::default());
+    let target_nc = 42.0f32;
+    let safety_factor = 1.10f32;
+    let air_density = 1.204f32;
+    let fitting_zeta = 0.35f32;
+
+    let mut acoustics = Vec::with_capacity(res.ducts.len());
+    let mut peak_nc = 0.0f32;
+    let mut nc_warning_count = 0usize;
+
+    let mut groups: BTreeMap<(usize, DuctSys), Vec<usize>> = BTreeMap::new();
+    for (idx, d) in res.ducts.iter().enumerate() {
+        let v = d.v as f32;
+        let a = (d.w * 0.001).max(0.05);
+        let b = (d.h * 0.001).max(0.05);
+        let d_eq = 1.30 * (a * b).powf(0.625) / (a + b).powf(0.25);
+        let estimated_nc = if v <= 0.05 {
+            0.0
+        } else {
+            (15.0 + 2.75 * v + 2.5 * d_eq.max(0.1).sqrt()).clamp(15.0, 70.0)
+        };
+        let over_nc_limit = estimated_nc > target_nc;
+        if over_nc_limit {
+            nc_warning_count += 1;
+        }
+        peak_nc = peak_nc.max(estimated_nc);
+
+        acoustics.push(DuctAcousticRow {
+            element_id: d.id,
+            level: d.level,
+            width_mm: d.w,
+            height_mm: d.h,
+            velocity_mps: v,
+            estimated_nc,
+            target_nc,
+            over_nc_limit,
+        });
+
+        groups.entry((d.level, d.sys)).or_default().push(idx);
+    }
+
+    let mut best_path_ids = Vec::new();
+    let mut best_len_m = 0.0f32;
+    let mut best_straight_pa = 0.0f32;
+    let mut best_dyn_pa = 0.0f32;
+    let mut best_total_pa = -1.0f32;
+
+    struct DuctEdge {
+        id: u64,
+        w: f32,
+        len_m: f32,
+        straight_pa: f32,
+        dyn_pa: f32,
+        u: usize,
+        v: usize,
+    }
+
+    for indices in groups.values() {
+        let mut nodes: Vec<P2> = Vec::new();
+        let mut edges: Vec<DuctEdge> = Vec::new();
+        for &idx in indices {
+            let d = &res.ducts[idx];
+            let len_m = d.ends.0.dist(d.ends.1) * 0.001;
+            let straight_pa = (d.r as f32) * len_m;
+            let dyn_pa = 0.5 * air_density * (d.v as f32) * (d.v as f32) * fitting_zeta;
+            let u = snap_node_2d(&mut nodes, d.ends.0, 60.0);
+            let v = snap_node_2d(&mut nodes, d.ends.1, 60.0);
+            edges.push(DuctEdge {
+                id: d.id,
+                w: d.w,
+                len_m,
+                straight_pa,
+                dyn_pa,
+                u,
+                v,
+            });
+        }
+        if edges.is_empty() {
+            continue;
+        }
+        let n_nodes = nodes.len();
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+        for (ei, ed) in edges.iter().enumerate() {
+            adj[ed.u].push(ei);
+            if ed.v != ed.u {
+                adj[ed.v].push(ei);
+            }
+        }
+        let mut visited = vec![false; n_nodes];
+        for start in 0..n_nodes {
+            if visited[start] || adj[start].is_empty() {
+                continue;
+            }
+            let mut comp = vec![start];
+            visited[start] = true;
+            let mut q = VecDeque::from([start]);
+            while let Some(u) = q.pop_front() {
+                for &ei in &adj[u] {
+                    let ed = &edges[ei];
+                    let nxt = if ed.u == u { ed.v } else { ed.u };
+                    if !visited[nxt] {
+                        visited[nxt] = true;
+                        comp.push(nxt);
+                        q.push_back(nxt);
+                    }
+                }
+            }
+            let max_w = |nd: usize| adj[nd].iter().map(|&ei| edges[ei].w).fold(0.0f32, f32::max);
+            let root = comp
+                .iter()
+                .copied()
+                .filter(|&nd| adj[nd].len() == 1)
+                .max_by(|&a, &b| max_w(a).total_cmp(&max_w(b)))
+                .or_else(|| comp.iter().copied().max_by(|&a, &b| max_w(a).total_cmp(&max_w(b))))
+                .unwrap_or(start);
+
+            let mut parent_edge: Vec<Option<usize>> = vec![None; n_nodes];
+            let mut seen = vec![false; n_nodes];
+            let mut cum_straight = vec![0.0f32; n_nodes];
+            let mut cum_dyn = vec![0.0f32; n_nodes];
+            let mut cum_len = vec![0.0f32; n_nodes];
+            let mut bq = VecDeque::from([root]);
+            seen[root] = true;
+            let mut leaves = Vec::new();
+            while let Some(u) = bq.pop_front() {
+                let mut has_child = false;
+                for &ei in &adj[u] {
+                    let ed = &edges[ei];
+                    let nxt = if ed.u == u { ed.v } else { ed.u };
+                    if !seen[nxt] {
+                        seen[nxt] = true;
+                        has_child = true;
+                        parent_edge[nxt] = Some(ei);
+                        cum_straight[nxt] = cum_straight[u] + ed.straight_pa;
+                        cum_dyn[nxt] = cum_dyn[u] + ed.dyn_pa;
+                        cum_len[nxt] = cum_len[u] + ed.len_m;
+                        bq.push_back(nxt);
+                    }
+                }
+                if !has_child && u != root {
+                    leaves.push(u);
+                }
+            }
+            if leaves.is_empty() {
+                leaves.push(root);
+            }
+            for leaf in leaves {
+                let total_pa = cum_straight[leaf] + cum_dyn[leaf];
+                if total_pa > best_total_pa {
+                    best_total_pa = total_pa;
+                    best_straight_pa = cum_straight[leaf];
+                    best_dyn_pa = cum_dyn[leaf];
+                    best_len_m = cum_len[leaf];
+                    let mut path = Vec::new();
+                    let mut cur = leaf;
+                    while let Some(ei) = parent_edge[cur] {
+                        let ed = &edges[ei];
+                        path.push(ed.id);
+                        cur = if ed.u == cur { ed.v } else { ed.u };
+                    }
+                    path.reverse();
+                    best_path_ids = path;
+                }
+            }
+        }
+    }
+
+    let terminal_filter_pa = if best_path_ids.is_empty() { 0.0 } else { 70.0 };
+    let required_esp_pa = (best_straight_pa + best_dyn_pa + terminal_filter_pa) * safety_factor;
+
+    DuctEspReport {
+        critical_path_ids: best_path_ids,
+        total_length_m: best_len_m,
+        straight_friction_pa: best_straight_pa,
+        fitting_dynamic_pa: best_dyn_pa,
+        terminal_filter_pa,
+        safety_factor,
+        required_esp_pa,
+        peak_nc,
+        nc_warning_count,
+        acoustics,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -831,5 +1056,28 @@ mod tests {
         assert!(res.systems.iter().all(|s| s.terminals == 100 && (s.flow - 10_000.0).abs() < 0.5 && s.source.as_deref().is_some_and(|n| n.starts_with("AHU-"))));
         assert_eq!(res.ducts.len(), 200 * 101);
         assert!(took < 5.0, "{took} s");
+    }
+
+    #[test]
+    fn duct_esp_and_nc_detects_normal_and_overspeed() {
+        let mut p = Project::blank();
+        let sup = DuctSys::Supply;
+        p.add(0, Kind::Equip { p: p2(-1000.0, 0.0), w: 2000.0, d: 1000.0, h: 1500.0, rot: 0.0, et: EquipType::Ahu, name: "AHU-1".into() });
+        // Overspeed duct: 500x300 (0.15 m2) carrying 6000 m3/h (1.667 m3/s) -> ~11.1 m/s (> 9.5)
+        let fast_duct = p.add(0, Kind::Duct { a: p2(0.0, 0.0), b: p2(10_000.0, 0.0), w: 500.0, h: 300.0, z: 2800.0, sys: sup });
+        // Normal branch duct: 400x300 (0.12 m2) carrying 1800 m3/h (0.5 m3/s) -> ~4.17 m/s
+        let ok_duct = p.add(0, Kind::Duct { a: p2(10_000.0, 0.0), b: p2(15_000.0, 0.0), w: 400.0, h: 300.0, z: 2800.0, sys: sup });
+        p.add(0, Kind::Terminal { p: p2(10_000.0, 0.0), size: 600.0, flow: 4200.0, z: 2700.0, sys: sup });
+        p.add(0, Kind::Terminal { p: p2(15_000.0, 0.0), size: 600.0, flow: 1800.0, z: 2700.0, sys: sup });
+
+        let rep = analyze_duct_esp_and_nc(&p);
+        assert!(rep.required_esp_pa > 0.0, "expected positive ESP");
+        assert!(!rep.critical_path_ids.is_empty());
+
+        let fast_row = rep.acoustics.iter().find(|r| r.element_id == fast_duct).unwrap();
+        assert!(fast_row.over_nc_limit, "expected overspeed duct NC warning, got {}", fast_row.estimated_nc);
+
+        let ok_row = rep.acoustics.iter().find(|r| r.element_id == ok_duct).unwrap();
+        assert!(!ok_row.over_nc_limit, "expected normal duct NC ok, got {}", ok_row.estimated_nc);
     }
 }

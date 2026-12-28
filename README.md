@@ -69,3 +69,11 @@ WebAssembly 기반 단일 웹 파일(`web/PlanBOM.html`)을 다시 패키징하�
 - **스풀/소방/내진 적산 및 C3R(`src/fabspool.rs`, `src/kestimate.rs`)**: 정척 분할·피팅·스풀 번호(`spool-schedule.csv`), 방화댐퍼(FD)·내진 버팀대 일위대가 연동
 - **NWD/IFC Tie-In 및 링크 간섭 검증**: 기존 설비 장애물 회피·Tie-In 자동 라우팅 및 Gate 3 링크 모델 간섭 `0건` 검증
 - **Grade-A 다층 자율 BIM(`--auto-bim`)**: `AUTOSIZE DUCT`/트레이 전압강하 자동 보정, `agent-trace.jsonl` 감사 트레이스 및 단일 `delivery-package.zip` 번들링
+
+## Wave 6 실시설계 도면·엔지니어링·4D/OpenBIM 고도화
+
+- **순수 Rust 한글 벡터 PDF 및 제작도(`src/pdfplot.rs`, `src/fabspool.rs`)**: 한글 벡터 아웃라인 폴백, 종·횡단면도, 기계실 확대도, 스풀 아이소메트릭 제작도(`spool_iso`) 출력
+- **27종 내장 MCP 도구(`src/mcp.rs`)**: 기존 18종에 PDF 플롯·스풀 분석·C3R·IFC4/BCF·Tie-In 라우팅·다층 샤프트·리비전 Diff·납품 ZIP 도구 9종 추가
+- **최불리 경로 엔지니어링(`src/mepeng.rs`, `src/airflow.rs`)**: 팬 정압(ESP)·펌프 양정(TDH), 밸런싱 밸브(`BV`/`PICV`) 추천 및 덕트 NC 간이 소음 평가
+- **IFC4 포트 위상·리비전 VE 증감표(`src/openbim.rs`, `src/revdiff.rs`)**: `IFCDISTRIBUTIONPORT`/`IFCRELCONNECTSPORTS`/`Pset_PlanBOM_MEP` 왕복 보존 및 공종별 공사비 증감(`delta_krw`) 산출
+- **4D 공정·조달 일정 및 특수 시설 프리셋(`src/kestimate.rs`, `src/autobim.rs`)**: `schedule-4d.csv`(총 공종일·투입 인일·스풀 선발주), `DataCenterN1`/`HospitalClean` 프리셋 및 **13종+ZIP** 표준 납품 번들

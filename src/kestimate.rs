@@ -982,6 +982,249 @@ pub fn show_window(
     action
 }
 
+// ---------------------------------------------------------------------------
+// Phase 5: 4D Construction Schedule & Spool Procurement Engine
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ScheduleTask4D {
+    pub task_id: String,
+    pub level: usize,
+    pub level_name: String,
+    pub trade_code: String,
+    pub trade_label: String,
+    pub person_days: f32,
+    pub crew_size: u32,
+    pub duration_days: f32,
+    pub start_day: f32,
+    pub finish_day: f32,
+    pub spool_count: usize,
+    pub procurement_lead_days: u32,
+    pub order_by_day: f32,
+    pub predecessor: Option<String>,
+    pub direct_cost_krw: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Schedule4DReport {
+    pub tasks: Vec<ScheduleTask4D>,
+    pub total_duration_days: f32,
+    pub total_person_days: f32,
+    pub peak_crew_size: u32,
+    pub total_spools: usize,
+}
+
+fn round_half_day(v: f32) -> f32 {
+    ((v * 2.0).round() * 0.5).max(0.5)
+}
+
+/// Build a level-by-level, trade-by-trade 4D schedule linked to labor person-days
+/// and fabrication spool procurement lead times.
+pub fn build_4d_schedule(
+    proj: &Project,
+    est: &KoreanEstimate,
+    spools: &crate::fabspool::FabSpoolReport,
+) -> Schedule4DReport {
+    use std::collections::BTreeSet;
+
+    const STD_LABOR_RATE_KRW: f64 = 240_000.0;
+
+    let mut level_set: BTreeSet<usize> = BTreeSet::new();
+    for e in &proj.elements {
+        level_set.insert(e.level);
+    }
+    if level_set.is_empty() {
+        return Schedule4DReport {
+            tasks: Vec::new(),
+            total_duration_days: 0.0,
+            total_person_days: 0.0,
+            peak_crew_size: 0,
+            total_spools: 0,
+        };
+    }
+
+    // Trade weights and element counts per level:
+    // [0] BWO/sleeve, [1] duct spools, [2] pipe spools, [3] cable tray, [4] fire/seismic/TAB
+    let mut level_trade_counts: BTreeMap<usize, [usize; 5]> = BTreeMap::new();
+    let mut level_trade_spools: BTreeMap<usize, [usize; 5]> = BTreeMap::new();
+    for &lvl in &level_set {
+        level_trade_counts.insert(lvl, [0; 5]);
+        level_trade_spools.insert(lvl, [0; 5]);
+    }
+
+    for e in &proj.elements {
+        let counts = level_trade_counts.entry(e.level).or_insert([0; 5]);
+        match &e.kind {
+            Kind::Wall { .. } | Kind::Column { .. } => counts[0] += 1,
+            Kind::Duct { .. } => counts[1] += 1,
+            Kind::Pipe { .. } => counts[2] += 1,
+            Kind::Tray { .. } | Kind::Light { .. } | Kind::Panel { .. } => counts[3] += 1,
+            Kind::Sprinkler { .. } | Kind::Equip { .. } | Kind::Terminal { .. } => counts[4] += 1,
+            _ => counts[0] += 1,
+        }
+    }
+
+    for p in &spools.pieces {
+        let sp = level_trade_spools.entry(p.level).or_insert([0; 5]);
+        let qty = p.qty.round().max(1.0) as usize;
+        if p.kind.contains("덕트") {
+            sp[1] += qty;
+        } else if p.kind.contains("배관") {
+            sp[2] += qty;
+        } else if p.kind.contains("방화") || p.kind.contains("내진") {
+            sp[4] += qty;
+        }
+    }
+
+    let total_elems: usize = level_trade_counts
+        .values()
+        .map(|arr| arr.iter().sum::<usize>())
+        .sum::<usize>()
+        .max(1);
+
+    let total_direct_labor = est.summary.direct_labor.max(0.0);
+    let total_direct_cost =
+        (est.summary.direct_material + est.summary.direct_labor + est.summary.direct_expense)
+            .max(0.0);
+
+    let trade_defs: [(&str, &str, u32, u32); 5] = [
+        ("T1-BWO", "1. BWO/슬리브 먹매김", 2, 0),
+        ("T2-DCT", "2. 공조 덕트 스풀 설치", 4, 7),
+        ("T3-PIP", "3. 기계/위생 배관 스풀 설치", 4, 10),
+        ("T4-TR", "4. 전기 케이블 트레이 포설", 3, 5),
+        ("T5-FSP", "5. 소방/내진 버팀대 및 시운전(TAB)", 3, 14),
+    ];
+
+    let mut tasks: Vec<ScheduleTask4D> = Vec::new();
+    let mut prev_level_finish: [f32; 5] = [0.0; 5];
+    let mut total_person_days = 0.0f32;
+    let mut total_spools = 0usize;
+
+    for &lvl in &level_set {
+        let level_name = proj
+            .levels
+            .get(lvl)
+            .map(|l| l.name.clone())
+            .unwrap_or_else(|| format!("L{}", lvl + 1));
+        let counts = level_trade_counts.get(&lvl).copied().unwrap_or([0; 5]);
+        let sp_counts = level_trade_spools.get(&lvl).copied().unwrap_or([0; 5]);
+
+        let mut prev_task_id: Option<String> = None;
+        let mut prev_task_finish: f32 = 0.0;
+
+        for (ti, &(code, label, crew_size, base_lead)) in trade_defs.iter().enumerate() {
+            let elem_cnt = counts[ti];
+            let spool_cnt = sp_counts[ti];
+            if elem_cnt == 0 && spool_cnt == 0 {
+                continue;
+            }
+
+            let share = (elem_cnt as f64) / (total_elems as f64);
+            let trade_labor_krw = total_direct_labor * share;
+            let raw_pd = (trade_labor_krw / STD_LABOR_RATE_KRW) as f32;
+            let person_days = round_half_day(raw_pd);
+            let duration_days = round_half_day(person_days / crew_size.max(1) as f32);
+
+            let start_day = prev_task_finish.max(prev_level_finish[ti]);
+            let finish_day = start_day + duration_days;
+
+            let procurement_lead_days = if spool_cnt > 0 { base_lead } else { 0 };
+            let order_by_day = (start_day - procurement_lead_days as f32).max(0.0);
+            let direct_cost_krw = (total_direct_cost * share).round() as i64;
+
+            let task_id = format!("L{}-{}", lvl + 1, code);
+            tasks.push(ScheduleTask4D {
+                task_id: task_id.clone(),
+                level: lvl,
+                level_name: level_name.clone(),
+                trade_code: code.to_string(),
+                trade_label: label.to_string(),
+                person_days,
+                crew_size,
+                duration_days,
+                start_day,
+                finish_day,
+                spool_count: spool_cnt,
+                procurement_lead_days,
+                order_by_day,
+                predecessor: prev_task_id.clone(),
+                direct_cost_krw,
+            });
+
+            total_person_days += person_days;
+            total_spools += spool_cnt;
+            prev_level_finish[ti] = finish_day;
+            prev_task_finish = finish_day;
+            prev_task_id = Some(task_id);
+        }
+    }
+
+    let total_duration_days = tasks
+        .iter()
+        .map(|t| t.finish_day)
+        .fold(0.0f32, f32::max);
+
+    let max_day = total_duration_days.ceil() as i32;
+    let mut peak_crew_size = 0u32;
+    for d in 0..max_day {
+        let day_f = d as f32 + 0.25;
+        let crew: u32 = tasks
+            .iter()
+            .filter(|t| t.start_day <= day_f && day_f < t.finish_day)
+            .map(|t| t.crew_size)
+            .sum();
+        if crew > peak_crew_size {
+            peak_crew_size = crew;
+        }
+    }
+
+    Schedule4DReport {
+        tasks,
+        total_duration_days,
+        total_person_days,
+        peak_crew_size,
+        total_spools,
+    }
+}
+
+/// Convenience wrapper that builds the 4D schedule using default estimate config
+/// and `crate::fabspool::analyze_fab_spools(proj)`.
+pub fn build_project_4d_schedule(proj: &Project) -> Schedule4DReport {
+    let est = compute_korean_estimate(proj, &EstimateConfig::default());
+    let spools = crate::fabspool::analyze_fab_spools(proj);
+    build_4d_schedule(proj, &est, &spools)
+}
+
+/// Export the 4D schedule report as UTF-8 (no-BOM) CSV.
+pub fn export_4d_schedule_csv(report: &Schedule4DReport) -> String {
+    let mut out = String::new();
+    out.push_str(
+        "task_id,level,level_name,trade_code,trade_label,person_days,crew_size,duration_days,start_day,finish_day,spool_count,procurement_lead_days,order_by_day,predecessor,direct_cost_krw\n",
+    );
+    for t in &report.tasks {
+        let pred = t.predecessor.as_deref().unwrap_or("");
+        out.push_str(&format!(
+            "{},{},{},{},{},{:.1},{},{:.1},{:.1},{:.1},{},{},{:.1},{},{}\n",
+            t.task_id,
+            t.level,
+            t.level_name,
+            t.trade_code,
+            t.trade_label,
+            t.person_days,
+            t.crew_size,
+            t.duration_days,
+            t.start_day,
+            t.finish_day,
+            t.spool_count,
+            t.procurement_lead_days,
+            t.order_by_day,
+            pred,
+            t.direct_cost_krw
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1120,5 +1363,66 @@ mod tests {
         assert!(xml.contains("F-FD-001"));
         assert!(xml.contains("M-SB-T01"));
         assert!(xml.contains("M-SB-L01"));
+    }
+
+    #[test]
+    fn builds_single_and_multilevel_4d_schedule_and_csv() {
+        let single = sample_project();
+        let r1 = build_project_4d_schedule(&single);
+        assert!(!r1.tasks.is_empty());
+        assert!(r1.total_duration_days > 0.0);
+        assert!(r1.total_person_days > 0.0);
+        assert!(r1.peak_crew_size > 0);
+        for task in &r1.tasks {
+            assert!(task.finish_day >= task.start_day);
+            assert!(task.order_by_day >= 0.0);
+        }
+
+        let mut multi = sample_project();
+        let id_l2_duct = multi.new_id();
+        multi.elements.push(Element {
+            id: id_l2_duct,
+            level: 1,
+            kind: Kind::Duct {
+                a: p2(1000.0, 3000.0),
+                b: p2(7000.0, 3000.0),
+                w: 500.0,
+                h: 300.0,
+                z: 3000.0,
+                sys: DuctSys::Supply,
+            },
+            mark: String::new(),
+            note: String::new(),
+        });
+        let id_l2_pipe = multi.new_id();
+        multi.elements.push(Element {
+            id: id_l2_pipe,
+            level: 1,
+            kind: Kind::Pipe {
+                a: p2(1000.0, 4500.0),
+                b: p2(9000.0, 4500.0),
+                dia: 50.0,
+                z: 3000.0,
+                sys: PipeSys::HwSupply,
+            },
+            mark: String::new(),
+            note: String::new(),
+        });
+
+        let r2 = build_project_4d_schedule(&multi);
+        assert!(r2.tasks.iter().any(|t| t.level == 0));
+        assert!(r2.tasks.iter().any(|t| t.level == 1));
+        assert!(r2.total_duration_days >= r1.total_duration_days);
+        for task in &r2.tasks {
+            assert!(task.finish_day >= task.start_day);
+        }
+
+        let csv = export_4d_schedule_csv(&r2);
+        let mut lines = csv.lines();
+        assert_eq!(
+            lines.next().unwrap_or(""),
+            "task_id,level,level_name,trade_code,trade_label,person_days,crew_size,duration_days,start_day,finish_day,spool_count,procurement_lead_days,order_by_day,predecessor,direct_cost_krw"
+        );
+        assert_eq!(lines.count(), r2.tasks.len());
     }
 }

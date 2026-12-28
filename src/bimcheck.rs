@@ -646,7 +646,14 @@ fn eval_gate4_duct(proj: &Project, cfg: &BimCheckConfig) -> GateScore {
         }
     }
 
-    let summary = format!("덕트 {}건 검토 완료, 초과 {}건", res.ducts.len(), over_count);
+    let esp = airflow::analyze_duct_esp_and_nc(proj);
+    let summary = format!(
+        "덕트 {}건 검토 완료, 초과 {}건 (ESP {:.1}Pa, 최대 NC {:.1})",
+        res.ducts.len(),
+        over_count,
+        esp.required_esp_pa,
+        esp.peak_nc
+    );
     make_gate(BimGateId::DuctAirflow, defects, penalty, summary)
 }
 
@@ -705,11 +712,14 @@ fn eval_gate5_hydronics(proj: &Project, cfg: &BimCheckConfig) -> GateScore {
         }
     }
 
+    let crit = mepeng::analyze_critical_index_runs(proj, &hcfg);
     let summary = format!(
-        "배관 {}건 검토 (주의 {} / 초과 {})",
+        "배관 {}건 검토 (주의 {} / 초과 {}, 최대 TDH {:.2}mAq, BV/PICV {}개)",
         report.rows.len(),
         report.warn_count,
-        report.over_count
+        report.over_count,
+        crit.max_tdh_m,
+        crit.balancing_valves.len()
     );
     make_gate(BimGateId::HydronicPiping, defects, penalty, summary)
 }

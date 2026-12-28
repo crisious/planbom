@@ -115,6 +115,178 @@ pub fn export_project_pdf(proj: &Project, cfg: &PdfPlotConfig) -> Vec<u8> {
     doc.build()
 }
 
+/// Text rendering mode for PDF vector output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PdfTextMode {
+    Base14Ascii,
+    VectorHangulOutline,
+}
+
+/// Cutting plane axis for cross-section sheets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SectionAxis {
+    LongitudinalX,
+    TransverseY,
+}
+
+/// Extended options for full construction-set PDF export (sections, mech detail, spool ISO, Hangul outlines).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PdfPlotExtOptions {
+    pub project_name: String,
+    pub include_sections: bool,
+    pub include_mech_detail: bool,
+    pub include_spool_iso: bool,
+    pub max_spool_sheets: usize,
+    pub text_mode: PdfTextMode,
+}
+
+impl Default for PdfPlotExtOptions {
+    fn default() -> Self {
+        Self {
+            project_name: "기계설비 시공도".to_string(),
+            include_sections: true,
+            include_mech_detail: true,
+            include_spool_iso: true,
+            max_spool_sheets: 4,
+            text_mode: PdfTextMode::VectorHangulOutline,
+        }
+    }
+}
+
+/// Export extended multi-page vector PDF including Hangul vector outlines,
+/// longitudinal/transverse sections, mechanical room detail, and spool isometric sheets.
+pub fn export_project_pdf_ext(proj: &Project, opts: &PdfPlotExtOptions) -> Vec<u8> {
+    let cfg = PdfPlotConfig {
+        paper: PaperSize::A3Landscape,
+        scale_denom: 100,
+        project_title: opts.project_name.clone(),
+        include_riser_diagram: true,
+        include_schedule_sheet: true,
+    };
+    let (pw, ph) = cfg.paper.size_pt();
+    let mut doc = PdfDoc::new();
+
+    let total_plan_sheets = proj.levels.len().max(1);
+    let section_sheets = if opts.include_sections { 2 } else { 0 };
+    let mech_sheets = if opts.include_mech_detail { 1 } else { 0 };
+
+    let spool_report = if opts.include_spool_iso {
+        Some(crate::fabspool::analyze_fab_spools(proj))
+    } else {
+        None
+    };
+    let spool_views = spool_report
+        .as_ref()
+        .map(|r| crate::fabspool::build_spool_iso_views(proj, r))
+        .unwrap_or_default();
+    let spools_per_sheet = 4usize;
+    let spool_sheets = if opts.include_spool_iso && !spool_views.is_empty() && opts.max_spool_sheets > 0 {
+        spool_views.len().div_ceil(spools_per_sheet).min(opts.max_spool_sheets)
+    } else {
+        0
+    };
+
+    let total_sheets = total_plan_sheets
+        + usize::from(cfg.include_riser_diagram)
+        + usize::from(cfg.include_schedule_sheet)
+        + section_sheets
+        + mech_sheets
+        + spool_sheets;
+
+    // 1..L: Floor plan sheets
+    for li in 0..total_plan_sheets {
+        let level_name = proj
+            .levels
+            .get(li)
+            .map(|l| safe_label(&l.name, &format!("LEVEL {}", li + 1)))
+            .unwrap_or_else(|| format!("LEVEL {}", li + 1));
+        let level_elev = proj.levels.get(li).map(|l| l.elev).unwrap_or(0.0);
+        let mut s = PdfStream::new();
+        draw_plan_sheet(
+            &mut s,
+            proj,
+            &cfg,
+            li,
+            &level_name,
+            level_elev,
+            li + 1,
+            total_sheets,
+            pw,
+            ph,
+        );
+        if opts.text_mode == PdfTextMode::VectorHangulOutline {
+            draw_hangul_sheet_banner(&mut s, &opts.project_name, &format!("{} 평면도", level_name), pw, ph);
+        }
+        doc.add_page(pw, ph, s.finish());
+    }
+
+    let mut next_sheet = total_plan_sheets + 1;
+
+    // Riser diagram
+    if cfg.include_riser_diagram {
+        let mut s = PdfStream::new();
+        draw_riser_sheet(&mut s, proj, &cfg, next_sheet, total_sheets, pw, ph);
+        if opts.text_mode == PdfTextMode::VectorHangulOutline {
+            draw_hangul_sheet_banner(&mut s, &opts.project_name, "계통 입상도", pw, ph);
+        }
+        doc.add_page(pw, ph, s.finish());
+        next_sheet += 1;
+    }
+
+    // Schedule & legend
+    if cfg.include_schedule_sheet {
+        let mut s = PdfStream::new();
+        draw_schedule_sheet(&mut s, proj, &cfg, next_sheet, total_sheets, pw, ph);
+        if opts.text_mode == PdfTextMode::VectorHangulOutline {
+            draw_hangul_sheet_banner(&mut s, &opts.project_name, "물량표 및 범례", pw, ph);
+        }
+        doc.add_page(pw, ph, s.finish());
+        next_sheet += 1;
+    }
+
+    // Section sheets (LongitudinalX & TransverseY)
+    if opts.include_sections {
+        for axis in [SectionAxis::LongitudinalX, SectionAxis::TransverseY] {
+            let mut s = PdfStream::new();
+            draw_section_sheet(&mut s, proj, &cfg, opts, axis, next_sheet, total_sheets, pw, ph);
+            doc.add_page(pw, ph, s.finish());
+            next_sheet += 1;
+        }
+    }
+
+    // Mechanical room / core detail sheet
+    if opts.include_mech_detail {
+        let mut s = PdfStream::new();
+        draw_mech_detail_sheet(&mut s, proj, &cfg, opts, next_sheet, total_sheets, pw, ph);
+        doc.add_page(pw, ph, s.finish());
+        next_sheet += 1;
+    }
+
+    // Spool isometric fabrication sheets
+    if spool_sheets > 0 {
+        for si in 0..spool_sheets {
+            let start = si * spools_per_sheet;
+            let end = (start + spools_per_sheet).min(spool_views.len());
+            let mut s = PdfStream::new();
+            draw_spool_iso_sheet(
+                &mut s,
+                &cfg,
+                opts,
+                &spool_views[start..end],
+                si + 1,
+                next_sheet,
+                total_sheets,
+                pw,
+                ph,
+            );
+            doc.add_page(pw, ph, s.finish());
+            next_sheet += 1;
+        }
+    }
+
+    doc.build()
+}
+
 /// Count `/Type /Page` entries in a PDF byte slice (excluding `/Type /Pages`).
 pub fn count_pdf_pages(pdf_bytes: &[u8]) -> usize {
     let text = String::from_utf8_lossy(pdf_bytes);
@@ -1060,6 +1232,894 @@ fn summarize_element(e: &Element) -> (&'static str, String, f64) {
 }
 
 // ---------------------------------------------------------------------------
+// Pure-Rust TrueType (NanumGothic) Hangul vector outline renderer
+// ---------------------------------------------------------------------------
+
+static NANUM_GOTHIC_TTF: &[u8] = include_bytes!("../assets/fonts/NanumGothic-Regular.ttf");
+
+struct TtfFont<'a> {
+    data: &'a [u8],
+    units_per_em: u16,
+    index_to_loc_format: i16,
+    num_glyphs: u16,
+    num_hmetrics: u16,
+    cmap_off: usize,
+    loca_off: usize,
+    glyf_off: usize,
+    hmtx_off: usize,
+}
+
+impl<'a> TtfFont<'a> {
+    fn parse(data: &'a [u8]) -> Option<Self> {
+        if data.len() < 12 {
+            return None;
+        }
+        let num_tables = read_u16(data, 4)? as usize;
+        let mut head_off = 0usize;
+        let mut hhea_off = 0usize;
+        let mut maxp_off = 0usize;
+        let mut cmap_off = 0usize;
+        let mut loca_off = 0usize;
+        let mut glyf_off = 0usize;
+        let mut hmtx_off = 0usize;
+
+        for i in 0..num_tables {
+            let rec = 12 + i * 16;
+            if rec + 16 > data.len() {
+                return None;
+            }
+            let tag = &data[rec..rec + 4];
+            let off = read_u32(data, rec + 8)? as usize;
+            match tag {
+                b"head" => head_off = off,
+                b"hhea" => hhea_off = off,
+                b"maxp" => maxp_off = off,
+                b"cmap" => cmap_off = off,
+                b"loca" => loca_off = off,
+                b"glyf" => glyf_off = off,
+                b"hmtx" => hmtx_off = off,
+                _ => {}
+            }
+        }
+        if head_off == 0 || hhea_off == 0 || maxp_off == 0 || cmap_off == 0 || loca_off == 0 || glyf_off == 0 || hmtx_off == 0 {
+            return None;
+        }
+
+        let units_per_em = read_u16(data, head_off + 18)?;
+        if units_per_em == 0 {
+            return None;
+        }
+        let index_to_loc_format = read_i16(data, head_off + 50)?;
+        let num_hmetrics = read_u16(data, hhea_off + 34)?;
+        let num_glyphs = read_u16(data, maxp_off + 4)?;
+
+        Some(Self {
+            data,
+            units_per_em,
+            index_to_loc_format,
+            num_glyphs,
+            num_hmetrics,
+            cmap_off,
+            loca_off,
+            glyf_off,
+            hmtx_off,
+        })
+    }
+
+    fn glyph_id(&self, ch: char) -> Option<u16> {
+        let cp = ch as u32;
+        let num_tables = read_u16(self.data, self.cmap_off + 2)? as usize;
+        let mut best_off: Option<(usize, u16)> = None;
+        for i in 0..num_tables {
+            let rec = self.cmap_off + 4 + i * 8;
+            let plat = read_u16(self.data, rec)?;
+            let enc = read_u16(self.data, rec + 2)?;
+            let rel = read_u32(self.data, rec + 4)? as usize;
+            let sub_off = self.cmap_off + rel;
+            let fmt = read_u16(self.data, sub_off)?;
+            if fmt == 12 && (plat == 3 || plat == 0) {
+                best_off = Some((sub_off, 12));
+                break;
+            }
+            if fmt == 4 && ((plat == 3 && enc == 1) || plat == 0) && best_off.is_none() {
+                best_off = Some((sub_off, 4));
+            }
+        }
+        let (sub_off, fmt) = best_off?;
+        if fmt == 12 {
+            let num_groups = read_u32(self.data, sub_off + 12)? as usize;
+            for g in 0..num_groups {
+                let rec = sub_off + 16 + g * 12;
+                let start_c = read_u32(self.data, rec)?;
+                let end_c = read_u32(self.data, rec + 4)?;
+                if cp >= start_c && cp <= end_c {
+                    let start_g = read_u32(self.data, rec + 8)?;
+                    return Some((start_g + (cp - start_c)) as u16);
+                }
+            }
+            None
+        } else {
+            if cp > 0xFFFF {
+                return None;
+            }
+            let c = cp as u16;
+            let seg_count_x2 = read_u16(self.data, sub_off + 6)? as usize;
+            let seg_count = seg_count_x2 / 2;
+            let end_base = sub_off + 14;
+            let start_base = end_base + seg_count_x2 + 2;
+            let delta_base = start_base + seg_count_x2;
+            let range_base = delta_base + seg_count_x2;
+            for i in 0..seg_count {
+                let end_c = read_u16(self.data, end_base + i * 2)?;
+                if c <= end_c {
+                    let start_c = read_u16(self.data, start_base + i * 2)?;
+                    if c < start_c {
+                        return None;
+                    }
+                    let id_delta = read_i16(self.data, delta_base + i * 2)?;
+                    let range_off = read_u16(self.data, range_base + i * 2)? as usize;
+                    if range_off == 0 {
+                        return Some((c as i32 + id_delta as i32) as u16);
+                    }
+                    let ptr = range_base + i * 2 + range_off + ((c - start_c) as usize) * 2;
+                    let gid = read_u16(self.data, ptr)?;
+                    if gid == 0 {
+                        return None;
+                    }
+                    return Some((gid as i32 + id_delta as i32) as u16);
+                }
+            }
+            None
+        }
+    }
+
+    fn advance_width(&self, gid: u16) -> u16 {
+        let idx = (gid as usize).min(self.num_hmetrics.saturating_sub(1) as usize);
+        read_u16(self.data, self.hmtx_off + idx * 4).unwrap_or(self.units_per_em / 2)
+    }
+
+    fn glyph_range(&self, gid: u16) -> Option<(usize, usize)> {
+        if gid >= self.num_glyphs {
+            return None;
+        }
+        let (a, b) = if self.index_to_loc_format == 0 {
+            let o1 = (read_u16(self.data, self.loca_off + (gid as usize) * 2)? as usize) * 2;
+            let o2 = (read_u16(self.data, self.loca_off + (gid as usize + 1) * 2)? as usize) * 2;
+            (o1, o2)
+        } else {
+            let o1 = read_u32(self.data, self.loca_off + (gid as usize) * 4)? as usize;
+            let o2 = read_u32(self.data, self.loca_off + (gid as usize + 1) * 4)? as usize;
+            (o1, o2)
+        };
+        if b <= a || self.glyf_off + b > self.data.len() {
+            return None;
+        }
+        Some((self.glyf_off + a, self.glyf_off + b))
+    }
+
+    /// Emit PDF vector path commands (`m`, `l`, `c`, `h`) for a glyph with affine transform.
+    fn emit_glyph_path(
+        &self,
+        s: &mut PdfStream,
+        gid: u16,
+        scale: f64,
+        ox: f64,
+        oy: f64,
+        depth: u8,
+    ) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        let Some((g_start, g_end)) = self.glyph_range(gid) else {
+            return false;
+        };
+        if g_end - g_start < 10 {
+            return false;
+        }
+        let num_contours = read_i16(self.data, g_start).unwrap_or(0);
+        if num_contours >= 0 {
+            self.emit_simple_glyph(s, g_start, num_contours as usize, scale, ox, oy)
+        } else {
+            self.emit_compound_glyph(s, g_start + 10, scale, ox, oy, depth + 1)
+        }
+    }
+
+    fn emit_simple_glyph(
+        &self,
+        s: &mut PdfStream,
+        g_start: usize,
+        num_contours: usize,
+        scale: f64,
+        ox: f64,
+        oy: f64,
+    ) -> bool {
+        if num_contours == 0 {
+            return false;
+        }
+        let mut end_pts = Vec::with_capacity(num_contours);
+        let mut pos = g_start + 10;
+        for _ in 0..num_contours {
+            let Some(ep) = read_u16(self.data, pos) else {
+                return false;
+            };
+            end_pts.push(ep as usize);
+            pos += 2;
+        }
+        let num_pts = end_pts.last().copied().unwrap_or(0) + 1;
+        let Some(instr_len) = read_u16(self.data, pos) else {
+            return false;
+        };
+        pos += 2 + instr_len as usize;
+
+        let mut flags = Vec::with_capacity(num_pts);
+        while flags.len() < num_pts {
+            let Some(&fl) = self.data.get(pos) else {
+                return false;
+            };
+            pos += 1;
+            flags.push(fl);
+            if fl & 0x08 != 0 {
+                let Some(&rep) = self.data.get(pos) else {
+                    return false;
+                };
+                pos += 1;
+                for _ in 0..rep {
+                    if flags.len() < num_pts {
+                        flags.push(fl);
+                    }
+                }
+            }
+        }
+
+        let mut xs = Vec::with_capacity(num_pts);
+        let mut cur_x = 0i32;
+        for &fl in &flags {
+            let dx = if fl & 0x02 != 0 {
+                let Some(&b) = self.data.get(pos) else {
+                    return false;
+                };
+                pos += 1;
+                if fl & 0x10 != 0 { b as i32 } else { -(b as i32) }
+            } else if fl & 0x10 != 0 {
+                0
+            } else {
+                let Some(d) = read_i16(self.data, pos) else {
+                    return false;
+                };
+                pos += 2;
+                d as i32
+            };
+            cur_x += dx;
+            xs.push(cur_x as f64);
+        }
+
+        let mut ys = Vec::with_capacity(num_pts);
+        let mut cur_y = 0i32;
+        for &fl in &flags {
+            let dy = if fl & 0x04 != 0 {
+                let Some(&b) = self.data.get(pos) else {
+                    return false;
+                };
+                pos += 1;
+                if fl & 0x20 != 0 { b as i32 } else { -(b as i32) }
+            } else if fl & 0x20 != 0 {
+                0
+            } else {
+                let Some(d) = read_i16(self.data, pos) else {
+                    return false;
+                };
+                pos += 2;
+                d as i32
+            };
+            cur_y += dy;
+            ys.push(cur_y as f64);
+        }
+
+        let mut start = 0usize;
+        let mut emitted = false;
+        for &end in &end_pts {
+            if end < start || end >= num_pts {
+                break;
+            }
+            let count = end - start + 1;
+            if count < 2 {
+                start = end + 1;
+                continue;
+            }
+            let pt = |i: usize| -> (f64, f64, bool) {
+                let idx = start + (i % count);
+                (ox + xs[idx] * scale, oy + ys[idx] * scale, flags[idx] & 0x01 != 0)
+            };
+
+            let p0 = pt(0);
+            let p_last = pt(count - 1);
+            let (mut cur, start_idx) = if p0.2 {
+                ((p0.0, p0.1), 1usize)
+            } else if p_last.2 {
+                ((p_last.0, p_last.1), 0usize)
+            } else {
+                (((p0.0 + p_last.0) * 0.5, (p0.1 + p_last.1) * 0.5), 0usize)
+            };
+            let _ = writeln!(s.buf, "{:.2} {:.2} m", cur.0, cur.1);
+            let first = cur;
+
+            let mut i = start_idx;
+            let mut visited = 0usize;
+            while visited < count {
+                let p = pt(i);
+                if p.2 {
+                    let _ = writeln!(s.buf, "{:.2} {:.2} l", p.0, p.1);
+                    cur = (p.0, p.1);
+                    i += 1;
+                    visited += 1;
+                } else {
+                    let p_next = pt(i + 1);
+                    let end_pt = if p_next.2 {
+                        i += 2;
+                        visited += 2;
+                        (p_next.0, p_next.1)
+                    } else {
+                        i += 1;
+                        visited += 1;
+                        ((p.0 + p_next.0) * 0.5, (p.1 + p_next.1) * 0.5)
+                    };
+                    // Quadratic Bezier (cur, p, end_pt) -> Cubic Bezier for PDF `c`
+                    let c1x = cur.0 + (2.0 / 3.0) * (p.0 - cur.0);
+                    let c1y = cur.1 + (2.0 / 3.0) * (p.1 - cur.1);
+                    let c2x = end_pt.0 + (2.0 / 3.0) * (p.0 - end_pt.0);
+                    let c2y = end_pt.1 + (2.0 / 3.0) * (p.1 - end_pt.1);
+                    let _ = writeln!(
+                        s.buf,
+                        "{c1x:.2} {c1y:.2} {c2x:.2} {c2y:.2} {:.2} {:.2} c",
+                        end_pt.0, end_pt.1
+                    );
+                    cur = end_pt;
+                }
+            }
+            let _ = (cur, first);
+            s.buf.push_str("h\n");
+            emitted = true;
+            start = end + 1;
+        }
+        emitted
+    }
+
+    fn emit_compound_glyph(
+        &self,
+        s: &mut PdfStream,
+        mut pos: usize,
+        scale: f64,
+        ox: f64,
+        oy: f64,
+        depth: u8,
+    ) -> bool {
+        let mut emitted = false;
+        loop {
+            let (Some(flags), Some(gid)) = (read_u16(self.data, pos), read_u16(self.data, pos + 2)) else {
+                break;
+            };
+            pos += 4;
+            let (dx, dy) = if flags & 0x0001 != 0 {
+                let (Some(a1), Some(a2)) = (read_i16(self.data, pos), read_i16(self.data, pos + 2)) else {
+                    break;
+                };
+                pos += 4;
+                (a1 as f64, a2 as f64)
+            } else {
+                let (Some(&a1), Some(&a2)) = (self.data.get(pos), self.data.get(pos + 1)) else {
+                    break;
+                };
+                pos += 2;
+                (a1 as i8 as f64, a2 as i8 as f64)
+            };
+            if flags & 0x0008 != 0 {
+                pos += 2;
+            } else if flags & 0x0040 != 0 {
+                pos += 4;
+            } else if flags & 0x0080 != 0 {
+                pos += 8;
+            }
+            if flags & 0x0002 != 0 {
+                emitted |= self.emit_glyph_path(s, gid, scale, ox + dx * scale, oy + dy * scale, depth);
+            } else {
+                emitted |= self.emit_glyph_path(s, gid, scale, ox, oy, depth);
+            }
+            if flags & 0x0020 == 0 {
+                break;
+            }
+        }
+        emitted
+    }
+}
+
+fn read_u16(d: &[u8], off: usize) -> Option<u16> {
+    let b = d.get(off..off + 2)?;
+    Some(u16::from_be_bytes([b[0], b[1]]))
+}
+
+fn read_i16(d: &[u8], off: usize) -> Option<i16> {
+    read_u16(d, off).map(|v| v as i16)
+}
+
+fn read_u32(d: &[u8], off: usize) -> Option<u32> {
+    let b = d.get(off..off + 4)?;
+    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// Draw text using embedded NanumGothic vector outlines for Hangul/non-ASCII,
+/// and Base-14 Helvetica for pure ASCII strings. Never panics on missing glyphs.
+fn draw_hangul_text(
+    s: &mut PdfStream,
+    x: f64,
+    y: f64,
+    size_pt: f64,
+    text: &str,
+    mode: PdfTextMode,
+) {
+    if mode == PdfTextMode::Base14Ascii || text.is_ascii() {
+        s.text(x, y, size_pt, "F1", text);
+        return;
+    }
+    let Some(font) = TtfFont::parse(NANUM_GOTHIC_TTF) else {
+        s.text(x, y, size_pt, "F1", &safe_label(text, "TEXT"));
+        return;
+    };
+    let scale = size_pt / font.units_per_em as f64;
+    let mut pen_x = x;
+    let mut drew_any = false;
+    for ch in text.chars() {
+        if ch == ' ' {
+            pen_x += size_pt * 0.35;
+            continue;
+        }
+        if let Some(gid) = font.glyph_id(ch) {
+            if font.emit_glyph_path(s, gid, scale, pen_x, y, 0) {
+                s.buf.push_str("f\n");
+                drew_any = true;
+            }
+            pen_x += font.advance_width(gid) as f64 * scale;
+        } else {
+            // Safe geometric fallback box for unsupported glyph
+            let w = size_pt * 0.65;
+            let _ = writeln!(s.buf, "{pen_x:.2} {y:.2} {w:.2} {:.2} re S", size_pt * 0.8);
+            pen_x += w + size_pt * 0.1;
+        }
+    }
+    if !drew_any {
+        s.text(x, y, size_pt, "F1", &safe_label(text, "TEXT"));
+    }
+}
+
+/// Overlay a crisp vector Hangul project & sheet header banner at top-left of a sheet.
+fn draw_hangul_sheet_banner(
+    s: &mut PdfStream,
+    project_name: &str,
+    sheet_label: &str,
+    _pw: f64,
+    ph: f64,
+) {
+    let margin = 10.0 * MM_TO_PT;
+    let inner = 3.0 * MM_TO_PT;
+    let bx = margin + inner + 10.0;
+    let by = ph - margin - inner - 18.0;
+    s.fill_rgb(0.08, 0.12, 0.20);
+    draw_hangul_text(
+        s,
+        bx,
+        by,
+        10.0,
+        &format!("{project_name} - {sheet_label}"),
+        PdfTextMode::VectorHangulOutline,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Extended Sheet 1: Longitudinal / Transverse Section Sheet
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn draw_section_sheet(
+    s: &mut PdfStream,
+    proj: &Project,
+    cfg: &PdfPlotConfig,
+    opts: &PdfPlotExtOptions,
+    axis: SectionAxis,
+    sheet_no: usize,
+    total_sheets: usize,
+    pw: f64,
+    ph: f64,
+) {
+    let title = match axis {
+        SectionAxis::LongitudinalX => "LONGITUDINAL SECTION (X-Z)",
+        SectionAxis::TransverseY => "TRANSVERSE SECTION (Y-Z)",
+    };
+    let ko_title = match axis {
+        SectionAxis::LongitudinalX => "종단면도 (X-Z)",
+        SectionAxis::TransverseY => "횡단면도 (Y-Z)",
+    };
+    let (vp_l, vp_b, vp_r, vp_t) =
+        draw_sheet_frame(s, cfg, title, "1:100", sheet_no, total_sheets, pw, ph);
+    if opts.text_mode == PdfTextMode::VectorHangulOutline {
+        draw_hangul_sheet_banner(s, &opts.project_name, ko_title, pw, ph);
+    }
+
+    let (lo, hi) = proj
+        .bounds(None)
+        .unwrap_or((p2(0.0, 0.0), p2(12_000.0, 8_000.0)));
+    let (span_lo, span_hi) = match axis {
+        SectionAxis::LongitudinalX => (lo.x as f64, hi.x as f64),
+        SectionAxis::TransverseY => (lo.y as f64, hi.y as f64),
+    };
+    let span_w = (span_hi - span_lo).max(4000.0) + 2000.0;
+    let max_z = proj
+        .levels
+        .iter()
+        .map(|l| l.elev as f64)
+        .fold(0.0_f64, f64::max)
+        + 4500.0;
+
+    let vp_w = (vp_r - vp_l - 80.0).max(100.0);
+    let vp_h = (vp_t - vp_b - 60.0).max(100.0);
+    let sc = (vp_w / span_w).min(vp_h / max_z);
+    let ox = vp_l + 60.0;
+    let oy = vp_b + 30.0;
+    let map = |u: f64, z: f64| -> (f64, f64) { (ox + (u - span_lo + 1000.0) * sc, oy + z * sc) };
+
+    // Level datum lines & slabs
+    for (li, lv) in proj.levels.iter().enumerate() {
+        let z = lv.elev as f64;
+        let (x0, y0) = map(span_lo - 500.0, z);
+        let (x1, _) = map(span_hi + 500.0, z);
+        s.save();
+        s.stroke_rgb(0.55, 0.58, 0.65);
+        s.line_width(0.5);
+        s.dash(5.0, 3.0);
+        s.line(x0, y0, x1, y0);
+        s.solid();
+        s.restore();
+
+        // Slab thickness bar
+        s.fill_rgb(0.84, 0.86, 0.89);
+        s.stroke_rgb(0.25, 0.28, 0.34);
+        s.line_width(0.6);
+        let slab_h = (200.0 * sc).max(2.5);
+        s.rect_fill_stroke(x0, y0 - slab_h, x1 - x0, slab_h);
+
+        s.fill_rgb(0.12, 0.14, 0.18);
+        let lbl = safe_label(&lv.name, &format!("L{}", li + 1));
+        s.text(vp_l + 6.0, y0 + 2.0, 6.8, "F1", &lbl);
+        s.text(vp_l + 6.0, y0 - 7.5, 6.0, "F2", &format!("FL+{:.0}", lv.elev));
+    }
+
+    // Elements projected onto section plane
+    for e in &proj.elements {
+        let lv_z = proj.levels.get(e.level).map(|l| l.elev as f64).unwrap_or(0.0);
+        let pick_u = |p: P2| -> f64 {
+            match axis {
+                SectionAxis::LongitudinalX => p.x as f64,
+                SectionAxis::TransverseY => p.y as f64,
+            }
+        };
+        match &e.kind {
+            Kind::Wall { a, b, h, .. } => {
+                let ua = pick_u(*a);
+                let ub = pick_u(*b);
+                let p0 = map(ua.min(ub), lv_z);
+                let p1 = map(ua.max(ub), lv_z + *h as f64);
+                let w = (p1.0 - p0.0).max(2.5);
+                s.stroke_rgb(0.25, 0.27, 0.32);
+                s.line_width(0.8);
+                s.rect_stroke(p0.0, p0.1, w, (p1.1 - p0.1).max(3.0));
+            }
+            Kind::Duct { a, b, h, z, sys, .. } => {
+                let (r, g, bl) = duct_rgb(*sys);
+                let ua = pick_u(*a);
+                let ub = pick_u(*b);
+                let p0 = map(ua.min(ub), lv_z + *z as f64);
+                let p1 = map(ua.max(ub), lv_z + *z as f64 + *h as f64);
+                s.stroke_rgb(r, g, bl);
+                s.line_width(1.1);
+                s.rect_stroke(p0.0, p0.1, (p1.0 - p0.0).max(4.0), (p1.1 - p0.1).max(3.0));
+                s.fill_rgb(r, g, bl);
+                s.text(p0.0 + 2.0, p1.1 + 2.0, 5.2, "F2", &format!("{} BOP+{:.0}", duct_code(*sys), z));
+            }
+            Kind::Pipe { a, b, dia, z, sys } => {
+                let (r, g, bl) = pipe_rgb(*sys);
+                let ua = pick_u(*a);
+                let ub = pick_u(*b);
+                let p0 = map(ua.min(ub), lv_z + *z as f64);
+                let p1 = map(ua.max(ub), lv_z + *z as f64);
+                s.stroke_rgb(r, g, bl);
+                s.line_width(1.2);
+                s.line(p0.0, p0.1, p1.0.max(p0.0 + 3.0), p1.1);
+                s.fill_rgb(r, g, bl);
+                s.text(p0.0 + 2.0, p0.1 + 2.5, 5.0, "F2", &format!("{} DN{:.0} CL+{:.0}", pipe_code(*sys), dia, z));
+            }
+            Kind::Tray { a, b, h, z, .. } => {
+                let ua = pick_u(*a);
+                let ub = pick_u(*b);
+                let p0 = map(ua.min(ub), lv_z + *z as f64);
+                let p1 = map(ua.max(ub), lv_z + *z as f64 + *h as f64);
+                s.stroke_rgb(0.45, 0.35, 0.12);
+                s.line_width(0.9);
+                s.rect_stroke(p0.0, p0.1, (p1.0 - p0.0).max(4.0), (p1.1 - p0.1).max(2.0));
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extended Sheet 2: Mechanical Room / Core Enlarged Detail Sheet
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn draw_mech_detail_sheet(
+    s: &mut PdfStream,
+    proj: &Project,
+    cfg: &PdfPlotConfig,
+    opts: &PdfPlotExtOptions,
+    sheet_no: usize,
+    total_sheets: usize,
+    pw: f64,
+    ph: f64,
+) {
+    let equips: Vec<&Element> = proj
+        .elements
+        .iter()
+        .filter(|e| matches!(e.kind, Kind::Equip { .. } | Kind::Panel { .. }))
+        .collect();
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for e in &equips {
+        match &e.kind {
+            Kind::Equip { p, w, d, .. } | Kind::Panel { p, w, d, .. } => {
+                min_x = min_x.min((p.x - w * 0.5) as f64);
+                max_x = max_x.max((p.x + w * 0.5) as f64);
+                min_y = min_y.min((p.y - d * 0.5) as f64);
+                max_y = max_y.max((p.y + d * 0.5) as f64);
+            }
+            _ => {}
+        }
+    }
+    if min_x > max_x {
+        let (lo, hi) = proj
+            .bounds(Some(0))
+            .unwrap_or((p2(0.0, 0.0), p2(6000.0, 4000.0)));
+        let cx = (lo.x + hi.x) as f64 * 0.5;
+        let cy = (lo.y + hi.y) as f64 * 0.5;
+        min_x = cx - 2500.0;
+        max_x = cx + 2500.0;
+        min_y = cy - 2000.0;
+        max_y = cy + 2000.0;
+    }
+    let pad = 1200.0;
+    let model_w = (max_x - min_x + 2.0 * pad).max(3000.0);
+    let model_h = (max_y - min_y + 2.0 * pad).max(2500.0);
+    let scale_label = if model_w <= 6000.0 { "1:25" } else { "1:50" };
+
+    let (vp_l, vp_b, vp_r, vp_t) = draw_sheet_frame(
+        s,
+        cfg,
+        "MECHANICAL ROOM / CORE DETAIL",
+        scale_label,
+        sheet_no,
+        total_sheets,
+        pw,
+        ph,
+    );
+    if opts.text_mode == PdfTextMode::VectorHangulOutline {
+        draw_hangul_sheet_banner(s, &opts.project_name, "기계실 확대 상세도", pw, ph);
+    }
+
+    let vp_w = (vp_r - vp_l - 40.0).max(100.0);
+    let vp_h = (vp_t - vp_b - 40.0).max(100.0);
+    let sc = (vp_w / model_w).min(vp_h / model_h);
+    let cx = (min_x + max_x) * 0.5;
+    let cy = (min_y + max_y) * 0.5;
+    let vp_cx = (vp_l + vp_r) * 0.5;
+    let vp_cy = (vp_b + vp_t) * 0.5;
+    let to_pt = |p: P2| -> (f64, f64) {
+        (vp_cx + (p.x as f64 - cx) * sc, vp_cy + (p.y as f64 - cy) * sc)
+    };
+
+    // Draw zoomed bounding box & clearance dimensions
+    let b0 = to_pt(p2(min_x as f32, min_y as f32));
+    let b1 = to_pt(p2(max_x as f32, max_y as f32));
+    s.save();
+    s.stroke_rgb(0.45, 0.48, 0.55);
+    s.line_width(0.5);
+    s.dash(4.0, 2.5);
+    s.rect_stroke(b0.0, b0.1, b1.0 - b0.0, b1.1 - b0.1);
+    s.solid();
+    s.restore();
+    s.fill_rgb(0.20, 0.24, 0.30);
+    s.text(b0.0, b0.1 - 10.0, 6.2, "F2", &format!("ZONE {:.0} x {:.0} mm", max_x - min_x, max_y - min_y));
+
+    for e in &proj.elements {
+        match &e.kind {
+            Kind::Equip { p, w, d, rot, et, name, .. } => {
+                let pts: Vec<(f64, f64)> = rect_corners(*p, *w, *d, *rot).iter().map(|c| to_pt(*c)).collect();
+                s.fill_rgb(0.90, 0.93, 0.98);
+                s.stroke_rgb(0.14, 0.22, 0.42);
+                s.line_width(1.3);
+                s.poly_stroke(&pts, true);
+                let c = to_pt(*p);
+                let lbl = safe_label(name, et.prefix());
+                s.fill_rgb(0.10, 0.16, 0.32);
+                s.text(c.0 - 12.0, c.1 + 2.0, 6.8, "F1", &lbl);
+                s.text(c.0 - 16.0, c.1 - 7.0, 5.5, "F2", &format!("{:.0}x{:.0} mm", w, d));
+            }
+            Kind::Panel { p, w, d, rot, name, .. } => {
+                let pts: Vec<(f64, f64)> = rect_corners(*p, *w, *d, *rot).iter().map(|c| to_pt(*c)).collect();
+                s.stroke_rgb(0.75, 0.45, 0.05);
+                s.line_width(1.2);
+                s.poly_stroke(&pts, true);
+                let c = to_pt(*p);
+                s.fill_rgb(0.75, 0.45, 0.05);
+                s.text(c.0 - 10.0, c.1, 6.0, "F1", &safe_label(name, "PNL"));
+            }
+            Kind::Pipe { a, b, dia, sys, .. } => {
+                let (r, g, bl) = pipe_rgb(*sys);
+                let pa = to_pt(*a);
+                let pb = to_pt(*b);
+                s.stroke_rgb(r, g, bl);
+                s.line_width(1.2);
+                s.line(pa.0, pa.1, pb.0, pb.1);
+                let _ = dia;
+            }
+            Kind::Duct { a, b, w, sys, .. } => {
+                let (r, g, bl) = duct_rgb(*sys);
+                let pts: Vec<(f64, f64)> = band(*a, *b, *w, 0.0, 0.0).iter().map(|c| to_pt(*c)).collect();
+                s.stroke_rgb(r, g, bl);
+                s.line_width(1.0);
+                s.poly_stroke(&pts, true);
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extended Sheet 3: Spool Isometric Fabrication Sheet
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn draw_spool_iso_sheet(
+    s: &mut PdfStream,
+    cfg: &PdfPlotConfig,
+    opts: &PdfPlotExtOptions,
+    views: &[crate::fabspool::SpoolIsoView],
+    spool_sheet_idx: usize,
+    sheet_no: usize,
+    total_sheets: usize,
+    pw: f64,
+    ph: f64,
+) {
+    let title = format!("SPOOL ISOMETRIC FABRICATION #{spool_sheet_idx:02}");
+    let (vp_l, vp_b, vp_r, vp_t) =
+        draw_sheet_frame(s, cfg, &title, "NTS", sheet_no, total_sheets, pw, ph);
+    if opts.text_mode == PdfTextMode::VectorHangulOutline {
+        draw_hangul_sheet_banner(
+            s,
+            &opts.project_name,
+            &format!("스풀 아이소 제작도 #{spool_sheet_idx:02}"),
+            pw,
+            ph,
+        );
+    }
+
+    let bom_h = 92.0;
+    let draw_b = vp_b + bom_h + 10.0;
+    let draw_h = (vp_t - draw_b).max(120.0);
+    let draw_w = (vp_r - vp_l).max(200.0);
+
+    let cols = 2usize;
+    let rows = 2usize;
+    let cell_w = draw_w / cols as f64;
+    let cell_h = draw_h / rows as f64;
+
+    for (idx, view) in views.iter().take(4).enumerate() {
+        let col = idx % cols;
+        let row = idx / cols;
+        let cx0 = vp_l + col as f64 * cell_w + 6.0;
+        let cy0 = vp_t - (row + 1) as f64 * cell_h + 6.0;
+        let cw = cell_w - 12.0;
+        let ch = cell_h - 12.0;
+
+        s.stroke_rgb(0.65, 0.70, 0.78);
+        s.line_width(0.6);
+        s.rect_stroke(cx0, cy0, cw, ch);
+
+        s.fill_rgb(0.10, 0.14, 0.22);
+        s.text(
+            cx0 + 6.0,
+            cy0 + ch - 12.0,
+            7.2,
+            "F1",
+            &format!("{}  [{}]", view.spool_id, view.joint_type),
+        );
+        s.text(
+            cx0 + 6.0,
+            cy0 + ch - 22.0,
+            6.0,
+            "F2",
+            &format!("L={:.0}mm  SEGS={}", view.total_length_mm, view.segments.len()),
+        );
+
+        // Compute 2D isometric bounds for this spool
+        let mut pts2: Vec<([f32; 2], [f32; 2])> = Vec::with_capacity(view.segments.len());
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for seg in &view.segments {
+            let p0 = crate::fabspool::project_iso_point(seg.start_mm);
+            let p1 = crate::fabspool::project_iso_point(seg.end_mm);
+            min_x = min_x.min(p0[0]).min(p1[0]);
+            max_x = max_x.max(p0[0]).max(p1[0]);
+            min_y = min_y.min(p0[1]).min(p1[1]);
+            max_y = max_y.max(p0[1]).max(p1[1]);
+            pts2.push((p0, p1));
+        }
+        let span_x = (max_x - min_x).max(100.0) as f64;
+        let span_y = (max_y - min_y).max(100.0) as f64;
+        let sc = ((cw - 48.0) / span_x).min((ch - 52.0) / span_y).max(0.001);
+        let mid_x = (min_x + max_x) as f64 * 0.5;
+        let mid_y = (min_y + max_y) as f64 * 0.5;
+        let vcx = cx0 + cw * 0.5;
+        let vcy = cy0 + (ch - 22.0) * 0.5;
+
+        for (si, (p0, p1)) in pts2.iter().enumerate() {
+            let x0 = vcx + (p0[0] as f64 - mid_x) * sc;
+            let y0 = vcy + (p0[1] as f64 - mid_y) * sc;
+            let x1 = vcx + (p1[0] as f64 - mid_x) * sc;
+            let y1 = vcy + (p1[1] as f64 - mid_y) * sc;
+            s.stroke_rgb(0.12, 0.34, 0.72);
+            s.line_width(2.0);
+            s.line(x0, y0, x1, y1);
+            s.circle_stroke(x0, y0, 2.2);
+            s.circle_stroke(x1, y1, 2.2);
+            if let Some(seg) = view.segments.get(si) {
+                s.fill_rgb(0.12, 0.22, 0.45);
+                s.text(
+                    (x0 + x1) * 0.5,
+                    (y0 + y1) * 0.5 + 4.0,
+                    5.2,
+                    "F2",
+                    &format!("{} {} {:.0}mm", seg.tag, seg.size_label, seg.length_mm),
+                );
+            }
+        }
+    }
+
+    // Bottom Cut & Fitting BOM table
+    let bx = vp_l + 6.0;
+    let bw = draw_w - 12.0;
+    let row_h = 14.0;
+    let mut y = vp_b + bom_h;
+    s.fill_rgb(0.16, 0.22, 0.30);
+    s.rect_fill(bx, y - row_h, bw, row_h);
+    s.fill_rgb(1.0, 1.0, 1.0);
+    s.text(bx + 6.0, y - 10.0, 6.8, "F1", "SPOOL ID");
+    s.text(bx + bw * 0.18, y - 10.0, 6.8, "F1", "TOTAL LEN (mm)");
+    s.text(bx + bw * 0.36, y - 10.0, 6.8, "F1", "SEGS");
+    s.text(bx + bw * 0.46, y - 10.0, 6.8, "F1", "JOINT");
+    s.text(bx + bw * 0.62, y - 10.0, 6.8, "F1", "FITTINGS");
+    y -= row_h;
+
+    for view in views.iter().take(4) {
+        s.stroke_rgb(0.75, 0.78, 0.84);
+        s.line_width(0.4);
+        s.rect_stroke(bx, y - row_h, bw, row_h);
+        s.fill_rgb(0.12, 0.14, 0.18);
+        s.text(bx + 6.0, y - 10.0, 6.2, "F2", &view.spool_id);
+        s.text(bx + bw * 0.18, y - 10.0, 6.2, "F2", &format!("{:.0}", view.total_length_mm));
+        s.text(bx + bw * 0.36, y - 10.0, 6.2, "F2", &view.segments.len().to_string());
+        s.text(bx + bw * 0.46, y - 10.0, 6.2, "F2", &view.joint_type);
+        let fit_cnt = format!("{} EA", view.fittings_summary.len());
+        s.text(bx + bw * 0.62, y - 10.0, 6.2, "F2", &fit_cnt);
+        y -= row_h;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
@@ -1131,5 +2191,35 @@ mod tests {
         let a1_txt = String::from_utf8_lossy(&a1);
         assert!(a3_txt.contains("/MediaBox [0 0 1190.55 841.89]"));
         assert!(a1_txt.contains("/MediaBox [0 0 2383.94 1683.78]"));
+    }
+
+    #[test]
+    fn ext_pdf_adds_sections_mech_detail_and_spool_iso_with_hangul_outlines() {
+        let proj = sample_project();
+        let base_pages = count_pdf_pages(&export_project_pdf(&proj, &PdfPlotConfig::default()));
+        let opts = PdfPlotExtOptions {
+            project_name: "테스트 기계설비 프로젝트".to_string(),
+            include_sections: true,
+            include_mech_detail: true,
+            include_spool_iso: true,
+            max_spool_sheets: 4,
+            text_mode: PdfTextMode::VectorHangulOutline,
+        };
+        let bytes = export_project_pdf_ext(&proj, &opts);
+        let text = String::from_utf8_lossy(&bytes);
+
+        assert!(text.starts_with("%PDF-1.4\n"), "missing PDF 1.4 header");
+        assert!(text.contains("xref\n"), "missing xref table");
+        assert!(text.trim_end().ends_with("%%EOF"), "missing %%EOF footer");
+
+        let ext_pages = count_pdf_pages(&bytes);
+        assert!(ext_pages >= base_pages + 4, "expected >= {} pages, got {}", base_pages + 4, ext_pages);
+
+        // Verify Hangul vector outlines emitted filled vector paths (m/l/h/f)
+        assert!(text.contains("\nh\nf\n"), "expected vector Hangul outline fill operators");
+        assert!(text.contains(r"LONGITUDINAL SECTION \(X-Z\)"));
+        assert!(text.contains(r"TRANSVERSE SECTION \(Y-Z\)"));
+        assert!(text.contains("MECHANICAL ROOM / CORE DETAIL"));
+        assert!(text.contains("SPOOL ISOMETRIC FABRICATION #01"));
     }
 }

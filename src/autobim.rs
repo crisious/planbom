@@ -45,13 +45,17 @@ pub enum BriefPreset {
     OfficeStandard,
     PlantCleanroom,
     RemodelUnderlay,
+    DataCenterN1,
+    HospitalClean,
 }
 
 impl BriefPreset {
-    pub const ALL: [BriefPreset; 3] = [
+    pub const ALL: [BriefPreset; 5] = [
         BriefPreset::OfficeStandard,
         BriefPreset::PlantCleanroom,
         BriefPreset::RemodelUnderlay,
+        BriefPreset::DataCenterN1,
+        BriefPreset::HospitalClean,
     ];
 
     pub fn label(self) -> &'static str {
@@ -59,6 +63,8 @@ impl BriefPreset {
             BriefPreset::OfficeStandard => t("오피스 층 설비 표준안", "Office Floor Standard"),
             BriefPreset::PlantCleanroom => t("기계실/클린룸 플랜트", "Plant / Cleanroom"),
             BriefPreset::RemodelUnderlay => t("DWG/PNG 리모델링 연동", "DWG/PNG Remodel Link"),
+            BriefPreset::DataCenterN1 => t("데이터센터 N+1 공조 표준안", "Data Center N+1 Cooling"),
+            BriefPreset::HospitalClean => t("병원 음압/클린 병동 표준안", "Hospital Clean Ward"),
         }
     }
 }
@@ -199,6 +205,58 @@ impl BimProgramBrief {
                 underlay_path: Some("underlay/floor.dxf".to_string()),
                 raster_png_path: Some("underlay/plan.png".to_string()),
                 ref_ifc_path: Some("ref/existing.ifc".to_string()),
+                external_obstacles: Vec::new(),
+                levels: 1,
+                tie_ins: Vec::new(),
+                ref_obstacles: Vec::new(),
+            },
+            BriefPreset::DataCenterN1 => Self {
+                project_name: "DataCenter-N1-MEP".to_string(),
+                natural_text: "데이터센터 N+1 공조 표준안 30m x 18m, 3x2 고발열 서버실 이중화 급배기/냉수 계통 및 대용량 트레이".to_string(),
+                level: 0,
+                width_mm: 30_000.0,
+                depth_mm: 18_000.0,
+                floor_height_mm: 4_500.0,
+                rooms_x: 3,
+                rooms_y: 2,
+                corridor_mm: 2_600.0,
+                terminal_spacing_mm: 3_600.0,
+                cfm_per_terminal: 650.0,
+                include_duct: true,
+                include_pipe: true,
+                include_tray: true,
+                include_sleeves: true,
+                budget_krw: Some(450_000_000.0),
+                target_score: 95.0,
+                underlay_path: None,
+                raster_png_path: None,
+                ref_ifc_path: None,
+                external_obstacles: Vec::new(),
+                levels: 1,
+                tie_ins: Vec::new(),
+                ref_obstacles: Vec::new(),
+            },
+            BriefPreset::HospitalClean => Self {
+                project_name: "Hospital-Clean-Ward".to_string(),
+                natural_text: "병원 음압/클린 병동 표준안 24m x 16m, 3x2 병동 구획, 청정 급배기/위생배관 구배/방화구획 반영".to_string(),
+                level: 0,
+                width_mm: 24_000.0,
+                depth_mm: 16_000.0,
+                floor_height_mm: 4_000.0,
+                rooms_x: 3,
+                rooms_y: 2,
+                corridor_mm: 2_400.0,
+                terminal_spacing_mm: 3_400.0,
+                cfm_per_terminal: 550.0,
+                include_duct: true,
+                include_pipe: true,
+                include_tray: true,
+                include_sleeves: true,
+                budget_krw: Some(320_000_000.0),
+                target_score: 95.0,
+                underlay_path: None,
+                raster_png_path: None,
+                ref_ifc_path: None,
                 external_obstacles: Vec::new(),
                 levels: 1,
                 tie_ins: Vec::new(),
@@ -1825,12 +1883,14 @@ pub fn build_delivery_package_with_trace(
     let plan_png = render_plan_png(proj, 640, 420);
     let iso_png = render_iso3d_png(proj, 640, 420);
 
-    let pdf_cfg = pdfplot::PdfPlotConfig {
-        project_title: project_name.to_string(),
-        ..pdfplot::PdfPlotConfig::default()
+    let pdf_opts = pdfplot::PdfPlotExtOptions {
+        project_name: project_name.to_string(),
+        ..pdfplot::PdfPlotExtOptions::default()
     };
-    let drawings_pdf = pdfplot::export_project_pdf(proj, &pdf_cfg);
+    let drawings_pdf = pdfplot::export_project_pdf_ext(proj, &pdf_opts);
     let spool_csv = fabspool::export_spool_schedule_csv(proj);
+    let sched_4d = kestimate::build_project_4d_schedule(proj);
+    let sched_4d_csv = kestimate::export_4d_schedule_csv(&sched_4d);
     let trace_jsonl = if trace_events.is_empty() {
         agent_trace_to_jsonl(&[AgentTraceEvent {
             stage: "DeliveryPackage".to_string(),
@@ -1867,6 +1927,7 @@ pub fn build_delivery_package_with_trace(
             ("bim-verification-report.md".to_string(), report_md.into_bytes()),
             ("drawings.pdf".to_string(), drawings_pdf),
             ("spool-schedule.csv".to_string(), spool_csv.into_bytes()),
+            ("schedule-4d.csv".to_string(), sched_4d_csv.into_bytes()),
             ("agent-trace.jsonl".to_string(), trace_jsonl.into_bytes()),
         ],
         scorecard: card.clone(),
@@ -2230,6 +2291,41 @@ pub fn show_window(
                     });
 
                 ui.add_space(6.0);
+                let sched_4d = kestimate::build_project_4d_schedule(&res.project);
+                ui.strong(t("4D 공정", "4D Schedule"));
+                ui.label(
+                    RichText::new(format!(
+                        "총 기간: {:.1}일 / 투입 인일: {:.1} / 최대 인원: {}명 / 선발주 스풀: {}건",
+                        sched_4d.total_duration_days,
+                        sched_4d.total_person_days,
+                        sched_4d.peak_crew_size,
+                        sched_4d.total_spools
+                    ))
+                    .color(theme::TEXT_DIM),
+                );
+                egui::ScrollArea::vertical()
+                    .id_salt("autobim_4d_scroll")
+                    .max_height(120.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("autobim_4d_grid")
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.strong(t("공정명", "Task"));
+                                ui.strong(t("공종", "Trade"));
+                                ui.strong(t("기간(일)", "Days"));
+                                ui.strong(t("인원", "Crew"));
+                                ui.end_row();
+                                for task in sched_4d.tasks.iter().take(12) {
+                                    ui.label(&task.task_id);
+                                    ui.label(&task.trade_label);
+                                    ui.label(format!("{:.1}", task.duration_days));
+                                    ui.label(format!("{}", task.crew_size));
+                                    ui.end_row();
+                                }
+                            });
+                    });
+
+                ui.add_space(6.0);
                 ui.strong(t("반복 회차 로그", "Iteration Log"));
                 egui::ScrollArea::vertical()
                     .max_height(150.0)
@@ -2410,6 +2506,7 @@ mod tests {
             "bim-verification-report.md",
             "drawings.pdf",
             "spool-schedule.csv",
+            "schedule-4d.csv",
             "agent-trace.jsonl",
         ];
         assert_eq!(pkg.files.len(), expected.len());

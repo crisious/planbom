@@ -838,6 +838,144 @@ pub fn compare_projects(old_proj: &Project, new_proj: &Project) -> RevisionDiffR
     }
 }
 
+/// Per-trade VE cost delta derived from Korean estimating (`kestimate`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TradeVeDelta {
+    pub trade: String,
+    pub old_krw: i64,
+    pub new_krw: i64,
+    pub delta_krw: i64,
+    pub delta_pct: f64,
+}
+
+/// VE revision comparison report with element IDs for 3D viewport highlighting and KRW cost deltas.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RevisionVeReport {
+    pub added_count: usize,
+    pub removed_count: usize,
+    pub modified_count: usize,
+    pub added_ids: Vec<u64>,
+    pub removed_ids: Vec<u64>,
+    pub modified_ids: Vec<u64>,
+    pub highlight_3d_ids: Vec<u64>,
+    pub old_total_krw: i64,
+    pub new_total_krw: i64,
+    pub delta_krw: i64,
+    pub delta_pct: f64,
+    pub trade_deltas: Vec<TradeVeDelta>,
+}
+
+/// Compare two `Project` revisions using `compare_projects` and `kestimate::compute_korean_estimate`.
+pub fn compare_projects_ve(old_proj: &Project, new_proj: &Project) -> RevisionVeReport {
+    let diff = compare_projects(old_proj, new_proj);
+    let mut added_ids = Vec::new();
+    let mut removed_ids = Vec::new();
+    let mut modified_ids = Vec::new();
+    for d in &diff.diffs {
+        match d.kind {
+            DiffKind::Added => added_ids.push(d.id),
+            DiffKind::Removed => removed_ids.push(d.id),
+            DiffKind::Modified => modified_ids.push(d.id),
+            DiffKind::Unchanged => {}
+        }
+    }
+    let mut highlight_3d_ids = Vec::with_capacity(added_ids.len() + modified_ids.len());
+    highlight_3d_ids.extend_from_slice(&added_ids);
+    highlight_3d_ids.extend_from_slice(&modified_ids);
+    highlight_3d_ids.sort_unstable();
+    highlight_3d_ids.dedup();
+
+    let cfg = crate::kestimate::EstimateConfig::default();
+    let old_est = crate::kestimate::compute_korean_estimate(old_proj, &cfg);
+    let new_est = crate::kestimate::compute_korean_estimate(new_proj, &cfg);
+
+    let old_total_krw = old_est.summary.grand_total.round() as i64;
+    let new_total_krw = new_est.summary.grand_total.round() as i64;
+    let delta_krw = new_total_krw - old_total_krw;
+    let delta_pct = if old_total_krw == 0 {
+        if new_total_krw == 0 {
+            0.0
+        } else {
+            100.0
+        }
+    } else {
+        (delta_krw as f64 / old_total_krw as f64) * 100.0
+    };
+
+    let mut trades: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+    for line in &old_est.lines {
+        let entry = trades.entry(line.category.clone()).or_insert((0, 0));
+        entry.0 += line.total_amt.round() as i64;
+    }
+    for line in &new_est.lines {
+        let entry = trades.entry(line.category.clone()).or_insert((0, 0));
+        entry.1 += line.total_amt.round() as i64;
+    }
+    let trade_deltas = trades
+        .into_iter()
+        .map(|(trade, (old_krw, new_krw))| {
+            let d_krw = new_krw - old_krw;
+            let d_pct = if old_krw == 0 {
+                if new_krw == 0 {
+                    0.0
+                } else {
+                    100.0
+                }
+            } else {
+                (d_krw as f64 / old_krw as f64) * 100.0
+            };
+            TradeVeDelta {
+                trade,
+                old_krw,
+                new_krw,
+                delta_krw: d_krw,
+                delta_pct: d_pct,
+            }
+        })
+        .collect();
+
+    RevisionVeReport {
+        added_count: added_ids.len(),
+        removed_count: removed_ids.len(),
+        modified_count: modified_ids.len(),
+        added_ids,
+        removed_ids,
+        modified_ids,
+        highlight_3d_ids,
+        old_total_krw,
+        new_total_krw,
+        delta_krw,
+        delta_pct,
+        trade_deltas,
+    }
+}
+
+/// Format a `RevisionVeReport` as a NanumGothic-safe Markdown table.
+pub fn format_revision_ve_markdown(report: &RevisionVeReport) -> String {
+    let mut out = String::new();
+    out.push_str("# 리비전 VE 공사비 증감 보고서\n\n");
+    out.push_str(&format!(
+        "- 추가: {}개 / 삭제: {}개 / 변경: {}개 (3D 강조 대상: {}개)\n",
+        report.added_count,
+        report.removed_count,
+        report.modified_count,
+        report.highlight_3d_ids.len()
+    ));
+    out.push_str(&format!(
+        "- 총공사비(VAT 포함): {}원 -> {}원 (증감: {:+}원, {:+.1}%)\n\n",
+        report.old_total_krw, report.new_total_krw, report.delta_krw, report.delta_pct
+    ));
+    out.push_str("| 공종 | 변경전(원) | 변경후(원) | 증감(원) | 증감률(%) |\n");
+    out.push_str("| --- | ---: | ---: | ---: | ---: |\n");
+    for td in &report.trade_deltas {
+        out.push_str(&format!(
+            "| {} | {} | {} | {:+} | {:+.1}% |\n",
+            td.trade, td.old_krw, td.new_krw, td.delta_krw, td.delta_pct
+        ));
+    }
+    out
+}
+
 /// Export a VE revision diff report as a UTF-8 (with BOM) CSV document.
 pub fn export_revision_diff_csv(rep: &RevisionDiffReport) -> String {
     let esc = |s: &str| {
@@ -1172,5 +1310,57 @@ mod tests {
         assert!(csv.contains("추가"));
         assert!(csv.contains("변경"));
         assert!(csv.contains("삭제"));
+    }
+
+    #[test]
+    fn revision_ve_cost_delta_and_markdown() {
+        let mut old_p = Project::blank();
+        old_p.name = "RevA".into();
+        let id_duct = old_p.new_id();
+        old_p.elements.push(Element {
+            id: id_duct,
+            level: 0,
+            kind: Kind::Duct {
+                a: p2(0.0, 1000.0),
+                b: p2(4000.0, 1000.0),
+                w: 300.0,
+                h: 250.0,
+                z: 2800.0,
+                sys: DuctSys::Supply,
+            },
+            mark: "D1".into(),
+            note: String::new(),
+        });
+
+        let mut new_p = old_p.clone();
+        new_p.name = "RevB".into();
+        if let Kind::Duct { w, h, .. } = &mut new_p.elements[0].kind {
+            *w = 600.0;
+            *h = 400.0;
+        }
+        let id_pipe = new_p.new_id();
+        new_p.elements.push(Element {
+            id: id_pipe,
+            level: 0,
+            kind: Kind::Pipe {
+                a: p2(0.0, 2000.0),
+                b: p2(3000.0, 2000.0),
+                dia: 80.0,
+                z: 2600.0,
+                sys: PipeSys::ColdWater,
+            },
+            mark: "P1".into(),
+            note: String::new(),
+        });
+
+        let ve = compare_projects_ve(&old_p, &new_p);
+        assert_ne!(ve.delta_krw, 0);
+        assert!(!ve.highlight_3d_ids.is_empty());
+        assert_eq!(ve.added_count, 1);
+        assert_eq!(ve.modified_count, 1);
+
+        let md = format_revision_ve_markdown(&ve);
+        assert!(md.contains("리비전 VE 공사비 증감 보고서"));
+        assert!(md.contains("| 공종 |"));
     }
 }

@@ -69,3 +69,11 @@ Steps for repackaging the single-file WebAssembly web edition (`web/PlanBOM.html
 - **Spool / Fire / Seismic Takeoff & C3R (`src/fabspool.rs`, `src/kestimate.rs`)**: Standard-length cut splitting, fittings, `spool-schedule.csv`, fire dampers (FD), and seismic bracing unit prices
 - **NWD/IFC Tie-In & Link Clash Verification**: Obstacle-avoiding Tie-In auto-routing against reference models and Gate 3 zero-link-clash validation
 - **Grade-A Multi-Level Autonomous BIM (`--auto-bim`)**: Automated `AUTOSIZE DUCT`/tray voltage-drop remediation, `agent-trace.jsonl` audit trace, and single `delivery-package.zip` bundling
+
+## Wave 6 Construction Drawings, Engineering & 4D/OpenBIM Enhancements
+
+- **Pure-Rust Korean Vector PDF & Fabrication Sheets (`src/pdfplot.rs`, `src/fabspool.rs`)**: Korean vector outline fallback, section/elevation views, mechanical room details, and spool isometric sheets (`spool_iso`)
+- **27 Built-in MCP Tools (`src/mcp.rs`)**: Adds 9 tools for PDF plotting, spool analysis, C3R XML, IFC4/BCF, Tie-In routing, multi-story shafts, revision diffs, and delivery ZIP bundling
+- **Critical Index Run Engineering (`src/mepeng.rs`, `src/airflow.rs`)**: Automatic ESP/TDH sizing, balancing valve (`BV`/`PICV`) recommendations, and duct NC acoustic checks
+- **IFC4 Port Topology & Revision VE Diff (`src/openbim.rs`, `src/revdiff.rs`)**: `IFCDISTRIBUTIONPORT`, `IFCRELCONNECTSPORTS`, and `Pset_PlanBOM_MEP` round-trip plus VE cost delta (`delta_krw`) reporting
+- **4D Schedule & Specialty Presets (`src/kestimate.rs`, `src/autobim.rs`)**: `schedule-4d.csv` (durations, person-days, spool lead times), `DataCenterN1`/`HospitalClean` presets, and the **13-file + ZIP** delivery bundle

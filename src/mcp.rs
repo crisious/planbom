@@ -36,6 +36,13 @@ const SANDBOX_READ_ONLY_TOOLS: &[&str] = &[
     "export_pdf_drawings",
     "get_fab_spool_schedule",
     "export_delivery_zip_info",
+    "export_pdf_plot",
+    "analyze_fab_spools",
+    "export_kestimate_c3r",
+    "export_openbim_ifc4",
+    "export_openbim_bcf",
+    "diff_revisions",
+    "build_delivery_zip",
 ];
 
 const SANDBOX_WRITE_TOOLS: &[&str] = &[
@@ -44,6 +51,7 @@ const SANDBOX_WRITE_TOOLS: &[&str] = &[
     "run_auto_bim_macro",
     "run_autonomous_bim",
     "route_tie_in",
+    "create_multi_story_shaft",
     "undo",
     "redo",
 ];
@@ -346,9 +354,131 @@ impl McpServer {
                 let clearance_mm = args.get("clearance_mm").and_then(|v| v.as_f64()).unwrap_or(100.0) as f32;
                 let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("TIE-IN-1").to_string();
                 let target = crate::autoroute::TieInPoint { name, kind, level, x_mm, y_mm, elev_mm, size_mm };
+                self.snapshot();
                 let created = crate::autoroute::route_tie_in(&mut self.proj, &target, &[], clearance_mm)
                     .map_err(|e| (-32000, e))?;
                 Ok(json!({ "created_segments": created }))
+            }
+            "create_multi_story_shaft" => {
+                let levels = args.get("levels").and_then(|v| v.as_u64()).unwrap_or(self.proj.levels.len().max(1) as u64) as usize;
+                let shaft_x_mm = args.get("shaft_x_mm").and_then(|v| v.as_f64()).unwrap_or(2000.0) as f32;
+                let shaft_y_mm = args.get("shaft_y_mm").and_then(|v| v.as_f64()).unwrap_or(2000.0) as f32;
+                self.snapshot();
+                let msg = crate::autobim::macro_multi_story_shaft(&mut self.proj, levels, shaft_x_mm, shaft_y_mm)
+                    .map_err(|e| (-32000, e))?;
+                Ok(json!({ "ok": true, "message": msg, "levels": levels, "element_count": self.proj.elements.len() }))
+            }
+            "export_pdf_plot" => {
+                let mut opts = crate::pdfplot::PdfPlotExtOptions::default();
+                if let Some(name) = args.get("project_name").and_then(|v| v.as_str()) {
+                    opts.project_name = name.to_string();
+                }
+                if let Some(v) = args.get("include_sections").and_then(|v| v.as_bool()) {
+                    opts.include_sections = v;
+                }
+                if let Some(v) = args.get("include_mech_detail").and_then(|v| v.as_bool()) {
+                    opts.include_mech_detail = v;
+                }
+                if let Some(v) = args.get("include_spool_iso").and_then(|v| v.as_bool()) {
+                    opts.include_spool_iso = v;
+                }
+                if let Some(mode) = args.get("text_mode").and_then(|v| v.as_str()) {
+                    opts.text_mode = match mode.to_ascii_lowercase().as_str() {
+                        "ascii" | "base14" => crate::pdfplot::PdfTextMode::Base14Ascii,
+                        _ => crate::pdfplot::PdfTextMode::VectorHangulOutline,
+                    };
+                }
+                let bytes = crate::pdfplot::export_project_pdf_ext(&self.proj, &opts);
+                let pages = crate::pdfplot::count_pdf_pages(&bytes);
+                Ok(json!({
+                    "pages": pages,
+                    "bytes": bytes.len(),
+                    "pdf_base64": base64_encode(&bytes)
+                }))
+            }
+            "analyze_fab_spools" => {
+                let report = crate::fabspool::analyze_fab_spools(&self.proj);
+                let iso_views = crate::fabspool::build_spool_iso_views(&self.proj, &report);
+                let csv = crate::fabspool::export_spool_schedule_csv(&self.proj);
+                Ok(json!({
+                    "duct_spools": report.duct_spools,
+                    "pipe_spools": report.pipe_spools,
+                    "fittings_count": report.fittings_count,
+                    "fire_dampers_fd": report.fire_dampers_fd,
+                    "seismic_braces_transverse": report.seismic_braces_transverse,
+                    "seismic_braces_longitudinal": report.seismic_braces_longitudinal,
+                    "iso_view_count": iso_views.len(),
+                    "csv": csv
+                }))
+            }
+            "export_kestimate_c3r" => {
+                let cfg = crate::kestimate::EstimateConfig::default();
+                let est = crate::kestimate::compute_korean_estimate(&self.proj, &cfg);
+                let name = args.get("project_name").and_then(|v| v.as_str()).unwrap_or(&self.proj.name);
+                let c3r_xml = crate::kestimate::export_c3r_xml(&est, name);
+                let sched = crate::kestimate::build_project_4d_schedule(&self.proj);
+                Ok(json!({
+                    "lines": est.lines.len(),
+                    "direct_material": est.summary.direct_material,
+                    "direct_labor": est.summary.direct_labor,
+                    "direct_expense": est.summary.direct_expense,
+                    "grand_total": est.summary.grand_total,
+                    "c3r_xml": c3r_xml,
+                    "schedule_4d": {
+                        "total_duration_days": sched.total_duration_days,
+                        "total_person_days": sched.total_person_days,
+                        "peak_crew_size": sched.peak_crew_size,
+                        "total_spools": sched.total_spools,
+                        "task_count": sched.tasks.len()
+                    }
+                }))
+            }
+            "export_openbim_ifc4" => {
+                let name = args.get("project_name").and_then(|v| v.as_str()).unwrap_or(&self.proj.name);
+                let ifc = crate::openbim::export_ifc4(&self.proj, name);
+                let topo = crate::openbim::inspect_ifc4_topology(&ifc);
+                Ok(json!({
+                    "ifc4": ifc,
+                    "bytes": ifc.len(),
+                    "topology": topo
+                }))
+            }
+            "export_openbim_bcf" => {
+                let bytes = crate::openbim::export_bcf_zip(&[]);
+                Ok(json!({
+                    "issue_count": 0,
+                    "bytes": bytes.len(),
+                    "bcfzip_base64": base64_encode(&bytes)
+                }))
+            }
+            "diff_revisions" => {
+                let old_json = args.get("old_planbom_json").and_then(|v| v.as_str())
+                    .ok_or((-32602, "Missing 'old_planbom_json' string".into()))?;
+                let old_proj: Project = serde_json::from_str(old_json)
+                    .map_err(|e| (-32602, format!("Invalid 'old_planbom_json': {e}")))?;
+                let rep = crate::revdiff::compare_projects_ve(&old_proj, &self.proj);
+                let markdown = crate::revdiff::format_revision_ve_markdown(&rep);
+                Ok(json!({
+                    "delta_krw": rep.delta_krw,
+                    "delta_pct": rep.delta_pct,
+                    "trade_deltas": rep.trade_deltas,
+                    "highlight_3d_ids": rep.highlight_3d_ids,
+                    "markdown": markdown
+                }))
+            }
+            "build_delivery_zip" => {
+                let name = args.get("project_name").and_then(|v| v.as_str()).unwrap_or(&self.proj.name);
+                let cfg = crate::bimcheck::BimCheckConfig::default();
+                let card = crate::bimcheck::evaluate_bim_gates(&self.proj, &cfg);
+                let pkg = crate::autobim::build_delivery_package(&self.proj, name, &card, "MCP delivery zip");
+                let zip_bytes = crate::autobim::build_delivery_zip(&pkg);
+                let entries: Vec<&str> = pkg.files.iter().map(|(n, _)| n.as_str()).collect();
+                Ok(json!({
+                    "file_count": pkg.files.len(),
+                    "zip_bytes": zip_bytes.len(),
+                    "entries": entries,
+                    "zip_base64": base64_encode(&zip_bytes)
+                }))
             }
             "export_delivery_zip_info" => {
                 let name = args.get("project_name").and_then(|v| v.as_str()).unwrap_or(&self.proj.name);
@@ -851,6 +981,93 @@ fn tools_list() -> Value {
                         "offline_mode": { "type": "boolean" }
                     }
                 }
+            },
+            {
+                "name": "export_pdf_plot",
+                "description": "Export extended multi-page vector PDF (sections, mech detail, spool ISO, Hangul outlines) as base64.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "project_name": { "type": "string" },
+                        "include_sections": { "type": "boolean" },
+                        "include_mech_detail": { "type": "boolean" },
+                        "include_spool_iso": { "type": "boolean" },
+                        "text_mode": { "type": "string", "enum": ["outline", "ascii"] }
+                    }
+                }
+            },
+            {
+                "name": "analyze_fab_spools",
+                "description": "Analyze fabrication spools, fittings, fire dampers, seismic braces, ISO views, and CSV schedule.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "export_kestimate_c3r",
+                "description": "Export Korean 3-part cost estimate summary, PPS C3R XML, and 4D construction schedule summary.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "project_name": { "type": "string" } }
+                }
+            },
+            {
+                "name": "export_openbim_ifc4",
+                "description": "Export IFC4 STEP string and topology statistics (ports, connections, property sets).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "project_name": { "type": "string" } }
+                }
+            },
+            {
+                "name": "export_openbim_bcf",
+                "description": "Export BCF issue archive (.bcfzip) as base64 with issue count.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "diff_revisions",
+                "description": "Compare an older PlanBOM JSON against the current project and return VE cost deltas and markdown.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["old_planbom_json"],
+                    "properties": { "old_planbom_json": { "type": "string" } }
+                }
+            },
+            {
+                "name": "build_delivery_zip",
+                "description": "Build the standard PlanBOM delivery-package.zip and return base64 bytes and entry list.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "project_name": { "type": "string" } }
+                }
+            },
+            {
+                "name": "route_tie_in",
+                "description": "Route a brownfield tie-in connection (duct, pipe, or tray) with undo snapshot.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["x_mm", "y_mm"],
+                    "properties": {
+                        "name": { "type": "string" },
+                        "kind": { "type": "string", "enum": ["duct", "pipe", "tray"] },
+                        "level": { "type": "integer" },
+                        "x_mm": { "type": "number" },
+                        "y_mm": { "type": "number" },
+                        "elev_mm": { "type": "number" },
+                        "size_mm": { "type": "number" },
+                        "clearance_mm": { "type": "number" }
+                    }
+                }
+            },
+            {
+                "name": "create_multi_story_shaft",
+                "description": "Generate a vertically aligned multi-story MEP shaft across levels with undo snapshot.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "levels": { "type": "integer" },
+                        "shaft_x_mm": { "type": "number" },
+                        "shaft_y_mm": { "type": "number" }
+                    }
+                }
             }
         ]
     })
@@ -1273,5 +1490,51 @@ mod tests {
         assert!(spool["csv_bytes"].as_u64().unwrap() > 0);
         let zip_info = srv.call_tool("export_delivery_zip_info", &json!({})).unwrap();
         assert!(zip_info["zip_bytes"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn wave6_mcp_27_tools_and_sandbox() {
+        let list = tools_list();
+        assert_eq!(list["tools"].as_array().unwrap().len(), 27);
+
+        let mut ro = McpServer::new_sandbox(crate::sample::sample_project(), false);
+        assert!(ro.is_tool_allowed("export_pdf_plot"));
+        assert!(ro.is_tool_allowed("analyze_fab_spools"));
+        assert!(ro.is_tool_allowed("export_kestimate_c3r"));
+        assert!(ro.is_tool_allowed("export_openbim_ifc4"));
+        assert!(ro.is_tool_allowed("export_openbim_bcf"));
+        assert!(ro.is_tool_allowed("diff_revisions"));
+        assert!(ro.is_tool_allowed("build_delivery_zip"));
+        assert!(!ro.is_tool_allowed("route_tie_in"));
+        assert!(!ro.is_tool_allowed("create_multi_story_shaft"));
+        assert!(ro.call_tool("create_multi_story_shaft", &json!({})).is_err());
+
+        let pdf = ro.call_tool("export_pdf_plot", &json!({ "text_mode": "ascii" })).unwrap();
+        assert!(pdf["pages"].as_u64().unwrap() >= 1);
+        assert!(!pdf["pdf_base64"].as_str().unwrap().is_empty());
+
+        let spools = ro.call_tool("analyze_fab_spools", &json!({})).unwrap();
+        assert!(spools.get("iso_view_count").is_some());
+
+        let c3r = ro.call_tool("export_kestimate_c3r", &json!({})).unwrap();
+        assert!(c3r["c3r_xml"].as_str().unwrap().contains("<"));
+        assert!(c3r.get("schedule_4d").is_some());
+
+        let ifc = ro.call_tool("export_openbim_ifc4", &json!({})).unwrap();
+        assert!(ifc["bytes"].as_u64().unwrap() > 0);
+
+        let bcf = ro.call_tool("export_openbim_bcf", &json!({})).unwrap();
+        assert!(bcf["bytes"].as_u64().unwrap() > 0);
+
+        let old_json = serde_json::to_string(&ro.proj).unwrap();
+        let diff = ro.call_tool("diff_revisions", &json!({ "old_planbom_json": old_json })).unwrap();
+        assert_eq!(diff["delta_krw"].as_i64().unwrap(), 0);
+
+        let zip = ro.call_tool("build_delivery_zip", &json!({})).unwrap();
+        assert!(zip["file_count"].as_u64().unwrap() >= 12);
+
+        let mut rw = McpServer::new_sandbox(crate::sample::sample_project(), true);
+        let shaft = rw.call_tool("create_multi_story_shaft", &json!({ "levels": 2 })).unwrap();
+        assert_eq!(shaft["ok"].as_bool(), Some(true));
     }
 }
