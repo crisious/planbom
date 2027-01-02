@@ -6,7 +6,7 @@
 
 一款可并排对照平面图与 3D 视图绘制墙体、风管、管道及电气设备，并直接依据所绘模型生成物料清单（BOM）、辅材与造价汇总的设计辅助软件。同时支持无需安装、浏览器直接打开的单文件 HTML 网页版与基于 Direct3D 12 的 Windows 原生桌面版。
 
-[快速运行](#快速运行) · [设计与算量流程](#设计与算量流程) · [从源码构建](#从源码构建) · [项目结构与许可证](#项目结构与许可证)
+[快速运行](#快速运行) · [设计与算量流程](#设计与算量流程) · [从源码构建](#从源码构建) · [在另一台电脑上继续开发](#在另一台电脑上继续开发) · [项目结构与许可证](#项目结构与许可证)
 
 ![PlanBOM 运行界面。顶部为功能区菜单，下方左侧为属性与项目浏览器面板，中间为 3D 等轴测设备视图，右侧为一层 HVAC 平面图。](docs/screenshot.png)
 
@@ -41,7 +41,7 @@
 
 ## 从源码构建
 
-在已安装 [Rust](https://rustup.rs) 工具链（Edition 2021）的环境中，于仓库根目录执行编译：
+需要 Git、[Rust](https://rustup.rs) 工具链（Edition 2021，已在 1.100.1 上确认）和 MSVC C++ 生成工具（Visual Studio 2022 Build Tools 的“使用 C++ 的桌面开发”工作负载）。只有重新生成网页版时，还需要 `wasm32-unknown-unknown` 目标和 `wasm-bindgen-cli 0.2.130`。于仓库根目录执行编译：
 
 ```powershell
 cargo build --release
@@ -50,11 +50,33 @@ cargo build --release
 
 重新打包基于 WebAssembly 的单文件网页版（`web/PlanBOM.html`）的步骤详见 [`web/README.md`](web/README.md)。
 
+## 在另一台电脑上继续开发
+
+从获取到测试（预期：主体测试 1,454 通过 / 0 失败 / 26 忽略，命令行测试 10 通过，NWD 测试 33 通过）：
+
+```powershell
+git clone https://github.com/crisious/planbom.git
+cd planbom
+rustup target add wasm32-unknown-unknown
+cargo build --release
+cargo test
+powershell -ExecutionPolicy Bypass -File scripts\get-nwd-samples.ps1
+$env:NWD_FILES = "$PWD\nwd-samples\files-downloaded-12.txt"
+cargo test nwd:: -- --include-ignored
+```
+
+- 准备工作、预期结果与耗时、代码地图、必须遵守的规则、已确定的设计决定、剩余工作：[`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)（韩语）
+- 计划与过去的记录：[`docs/plans/README.md`](docs/plans/README.md)（韩语）
+- 当前状态：`2380cc4`（2027-01-02）修复了 Wave 7 检查发现的 93 个问题。桌面版和网页版构建警告为 0。50 层自动设计仍因 10 处管道碰撞而不合格，电气与消防的基准值尚未与原文核对。
+
 ## 项目结构与许可证
 
-- [`src/`](src/)：`eframe` / `egui` 功能区界面、2D 平面与 3D 等轴测渲染器、DWG/DXF 解析器、基于规则及 Claude 联动的 BOM 算量引擎
+- [`src/`](src/)：`eframe` / `egui` 功能区界面、2D 平面与 3D 等轴测渲染器、DWG/DXF 解析器、基于规则的 BOM 算量引擎及可选的 AI 草稿（Claude、Codex、Antigravity CLI 或 Anthropic API）
 - [`web/`](web/)：内嵌 WebAssembly 包的离线单文件网页版（[`web/PlanBOM.html`](web/PlanBOM.html)）及网页打包脚本
 - [`assets/fonts/`](assets/fonts/)：用于韩/英界面切换（`한/EN`）与图纸标注的 NanumGothic 字体 — 依据 SIL Open Font License 1.1（[`assets/fonts/OFL.txt`](assets/fonts/OFL.txt)）随项目一同分发。
+- [`docs/`](docs/)：开发指南（[`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)）、计划与过去的记录（[`docs/plans/`](docs/plans/)）、参考规格（[`docs/reference/`](docs/reference/)）、NWD 样例清单与测试结果（[`docs/nwd-samples/`](docs/nwd-samples/)）、README 图片
+- [`scripts/`](scripts/)：下载公开 NWD 样例并核对指纹的 `get-nwd-samples.ps1`，独立于程序检查 IFC 的 `ifc_check.py`（Python 3）
+- [`tests/`](tests/)：启动可执行文件进行确认的命令行测试
 
 ## Wave 4 自主 BIM 设计与验证功能
 

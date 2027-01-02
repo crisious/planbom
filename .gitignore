@@ -6,3 +6,5 @@
 /examples/*.nwd
 /examples/*.nwc
 /examples/*.nwf
+# public NWD samples downloaded by scripts\get-nwd-samples.ps1 (not committed)
+/nwd-samples/

@@ -6,7 +6,7 @@
 
 평면도와 3D 뷰를 나란히 보며 벽체·덕트·배관·전장 설비를 그리면, 그린 모델에서 곧바로 물량표(BOM)와 부자재·금액 집계를 뽑아 주는 설계 보조 프로그램입니다. 설치 없이 브라우저에서 바로 여는 단일 HTML 웹판과 Direct3D 12 기반 Windows 네이티브 앱을 모두 지원합니다.
 
-[바로 실행하기](#바로-실행하기) · [설계 및 산출 흐름](#설계-및-산출-흐름) · [직접 빌드](#직접-빌드) · [구성 및 라이선스](#구성-및-라이선스)
+[바로 실행하기](#바로-실행하기) · [설계 및 산출 흐름](#설계-및-산출-흐름) · [직접 빌드](#직접-빌드) · [다른 PC에서 이어서 작업하기](#다른-pc에서-이어서-작업하기) · [구성 및 라이선스](#구성-및-라이선스)
 
 ![PlanBOM 실행 화면. 상단 리본 메뉴 아래 좌측 속성·탐색기 패널, 중앙 3D 등각 설비 뷰, 우측 1층 HVAC 평면 도면이 나란히 배치되어 있습니다.](docs/screenshot.png)
 
@@ -41,7 +41,7 @@
 
 ## 직접 빌드
 
-[Rust](https://rustup.rs) 툴체인(Edition 2021)이 설치된 환경에서 저장소 루트 기준으로 빌드합니다.
+준비물은 Git, [Rust](https://rustup.rs) 툴체인(Edition 2021, 1.100.1에서 확인), MSVC C++ 빌드 도구(Visual Studio 2022 Build Tools의 C++ 데스크톱 개발 워크로드)입니다. 웹판을 다시 만들 때만 `wasm32-unknown-unknown` 대상과 `wasm-bindgen-cli 0.2.130`이 더 필요합니다. 저장소 루트 기준으로 빌드합니다.
 
 ```powershell
 cargo build --release
@@ -50,11 +50,33 @@ cargo build --release
 
 WebAssembly 기반 단일 웹 파일(`web/PlanBOM.html`)을 다시 패키징하는 절차는 [`web/README.md`](web/README.md)에 정리되어 있습니다.
 
+## 다른 PC에서 이어서 작업하기
+
+받기부터 시험까지(기대값: 본체 시험 1,454 통과 / 0 실패 / 26 무시, 명령줄 시험 10 통과, NWD 시험 33 통과):
+
+```powershell
+git clone https://github.com/crisious/planbom.git
+cd planbom
+rustup target add wasm32-unknown-unknown
+cargo build --release
+cargo test
+powershell -ExecutionPolicy Bypass -File scripts\get-nwd-samples.ps1
+$env:NWD_FILES = "$PWD\nwd-samples\files-downloaded-12.txt"
+cargo test nwd:: -- --include-ignored
+```
+
+- 준비물, 기대값과 걸리는 시간, 코드 지도, 지켜야 할 규칙, 정해진 설계 결정, 남은 일: [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)
+- 계획과 지난 기록: [`docs/plans/README.md`](docs/plans/README.md)
+- 지금 상태: `2380cc4`(2027-01-02)에서 Wave 7 점검 문제 93건을 고쳤습니다. 데스크톱과 웹 빌드 경고는 0입니다. 50층 자동 설계는 배관 간섭 10곳으로 아직 미달이고, 전기·소방 기준값은 원문과 대조하지 않았습니다.
+
 ## 구성 및 라이선스
 
-- [`src/`](src/): `eframe` / `egui` 리본 인터페이스, 2D 평면·3D 등각 렌더러, DWG/DXF 파서, 규칙 기반 및 Claude 연동 BOM 산출 엔진
+- [`src/`](src/): `eframe` / `egui` 리본 인터페이스, 2D 평면·3D 등각 렌더러, DWG/DXF 파서, 규칙 기반 BOM 산출 엔진과 선택적 AI 초안(Claude·Codex·Antigravity CLI 또는 Anthropic API)
 - [`web/`](web/): WebAssembly 번들을 내장한 오프라인 단일 실행 파일([`web/PlanBOM.html`](web/PlanBOM.html))과 웹 패키징 스크립트
 - [`assets/fonts/`](assets/fonts/): 한/영 UI 전환(`한/EN`) 및 도면 표기용 나눔고딕(NanumGothic) 글꼴 — SIL Open Font License 1.1([`assets/fonts/OFL.txt`](assets/fonts/OFL.txt))에 따라 함께 배포합니다.
+- [`docs/`](docs/): 개발 안내([`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)), 계획과 지난 기록([`docs/plans/`](docs/plans/)), 참고 명세([`docs/reference/`](docs/reference/)), NWD 샘플 목록과 시험 결과([`docs/nwd-samples/`](docs/nwd-samples/)), README 그림
+- [`scripts/`](scripts/): 공개 NWD 샘플을 받아 지문을 확인하는 `get-nwd-samples.ps1`, 제품과 따로 IFC를 검사하는 `ifc_check.py`(Python 3)
+- [`tests/`](tests/): 실행 파일을 띄워 확인하는 명령줄 시험
 
 ## Wave 4 자율 BIM 설계·검증 기능
 

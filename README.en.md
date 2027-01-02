@@ -6,7 +6,7 @@
 
 A design assistant that lets you draft walls, ducts, piping, and electrical equipment with synchronized 2D plan and 3D isometric views, then instantly generate a Bill of Materials (BOM) with accessories and cost summaries straight from the model. Supports both a zero-install single-file HTML web edition and a Direct3D 12 Windows native app.
 
-[Quick Start](#quick-start) · [Design & BOM Workflow](#design-and-bom-workflow) · [Building from Source](#building-from-source) · [Structure & License](#structure-and-license)
+[Quick Start](#quick-start) · [Design & BOM Workflow](#design-and-bom-workflow) · [Building from Source](#building-from-source) · [Continuing on Another PC](#continuing-on-another-pc) · [Structure & License](#structure-and-license)
 
 ![PlanBOM workspace showing the top ribbon toolbar, left properties and project browser panel, center 3D isometric MEP view, and right 1F HVAC floor plan side by side.](docs/screenshot.png)
 
@@ -41,7 +41,7 @@ Rule drafts always run locally. The separate AI draft button identifies the sele
 
 ## Building from Source
 
-Build from the repository root with the [Rust](https://rustup.rs) toolchain (Edition 2021):
+You need Git, the [Rust](https://rustup.rs) toolchain (Edition 2021, checked with 1.100.1) and the MSVC C++ build tools (the C++ desktop development workload of Visual Studio 2022 Build Tools). Only for rebuilding the web edition you also need the `wasm32-unknown-unknown` target and `wasm-bindgen-cli 0.2.130`. Build from the repository root:
 
 ```powershell
 cargo build --release
@@ -50,11 +50,33 @@ cargo build --release
 
 Steps for repackaging the single-file WebAssembly web edition (`web/PlanBOM.html`) are documented in [`web/README.md`](web/README.md).
 
+## Continuing on Another PC
+
+From cloning to testing (expected: program tests 1,454 passed / 0 failed / 26 ignored, command-line tests 10 passed, NWD tests 33 passed):
+
+```powershell
+git clone https://github.com/crisious/planbom.git
+cd planbom
+rustup target add wasm32-unknown-unknown
+cargo build --release
+cargo test
+powershell -ExecutionPolicy Bypass -File scripts\get-nwd-samples.ps1
+$env:NWD_FILES = "$PWD\nwd-samples\files-downloaded-12.txt"
+cargo test nwd:: -- --include-ignored
+```
+
+- Prerequisites, expected results and times, code map, rules to keep, settled design decisions and remaining work: [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) (Korean)
+- Plans and past records: [`docs/plans/README.md`](docs/plans/README.md) (Korean)
+- Current state: `2380cc4` (2027-01-02) fixed the 93 problems found in the Wave 7 review. Desktop and web builds have 0 warnings. The 50-storey automatic design still fails with 10 pipe clashes, and the electrical and fire-protection table values have not been checked against the source texts.
+
 ## Structure and License
 
-- [`src/`](src/): `eframe` / `egui` ribbon UI, 2D plan and 3D isometric renderers, DWG/DXF parser, and rule-based + Claude-assisted BOM takeoff engine
+- [`src/`](src/): `eframe` / `egui` ribbon UI, 2D plan and 3D isometric renderers, DWG/DXF parser, and rule-based BOM takeoff engine with an optional AI draft (Claude, Codex or Antigravity CLI, or the Anthropic API)
 - [`web/`](web/): Offline single-file bundle embedding WebAssembly ([`web/PlanBOM.html`](web/PlanBOM.html)) and web packaging scripts
 - [`assets/fonts/`](assets/fonts/): NanumGothic font for Korean/English UI toggle (`한/EN`) and drawing annotations — distributed under the SIL Open Font License 1.1 ([`assets/fonts/OFL.txt`](assets/fonts/OFL.txt)).
+- [`docs/`](docs/): development guide ([`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)), plans and past records ([`docs/plans/`](docs/plans/)), reference specs ([`docs/reference/`](docs/reference/)), NWD sample list and test results ([`docs/nwd-samples/`](docs/nwd-samples/)), README pictures
+- [`scripts/`](scripts/): `get-nwd-samples.ps1` downloads the public NWD samples and checks their fingerprints; `ifc_check.py` (Python 3) checks IFC files independently of the program
+- [`tests/`](tests/): command-line tests that start the program
 
 ## Wave 4 Autonomous BIM Design & Verification
 

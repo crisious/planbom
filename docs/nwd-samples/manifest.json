@@ -1,0 +1,128 @@
+[
+  {
+    "file": "GateHouse.nwd",
+    "size_bytes": 571422,
+    "sha256": "ede85d6fa175184b4e6de6b08b3f7be093bdfa4daa66576702958fb97fd96d79",
+    "header": "#LcUStream-V1.1 binary double release C lichunk-008",
+    "source_url": "https://raw.githubusercontent.com/Autodesk-Forge/models.autodesk.io/master/samples/GateHouse.nwd",
+    "license": "Autodesk Forge sample",
+    "characteristics": "Autodesk official GateHouse architectural/structural sample"
+  },
+  {
+    "file": "forge-test.nwd",
+    "size_bytes": 3333133,
+    "sha256": "3b4b041354ddb91bffd43bcac41e4be3d229c75a88344f8ecb0321f1fe52ff1b",
+    "header": "#LcUStream-V1.1 binary double release C lichunk-008",
+    "source_url": "https://raw.githubusercontent.com/Autodesk-Forge/forge-api-dotnet-client/master/Sample/test.nwd",
+    "license": "MIT / Autodesk Forge .NET SDK sample",
+    "characteristics": "Revit interior/architectural federated NWD"
+  },
+  {
+    "file": "Chair.nwd",
+    "size_bytes": 73563,
+    "sha256": "dc57e48b36e6132f1a10402567ac48c542df66fc303bcad2fca1d06c78b38a9d",
+    "header": "#LcUStream-V1.1 binary double release C lichunk-008",
+    "source_url": "https://raw.githubusercontent.com/Autodesk-Forge/models.autodesk.io/master/samples/Chair.nwd",
+    "license": "Autodesk Forge sample",
+    "characteristics": "Small single-object furniture sample"
+  },
+  {
+    "file": "BCCCH_BIM_Coordination_Model_251024.nwd",
+    "size_bytes": 25675348,
+    "sha256": "0e2b3a9e93f2c8b670f3eb6de85a0170cf6d44fb6f526a53af25d842260ebb59",
+    "header": "#LcUStream-V1.1 binary double release C lichunk-008",
+    "source_url": "https://raw.githubusercontent.com/flywave/go-nwd/main/nwd/testdata/BCCCH_BIM%20Coordination%20Model_251024.nwd",
+    "license": "Public GitHub testdata (flywave/go-nwd)",
+    "characteristics": "Medium BIM coordination federated model (~25.7 MB)"
+  },
+  {
+    "file": "bleachers-three-row.nwd",
+    "size_bytes": 40412,
+    "sha256": "34075ed59e56956697a7726c7bb96af12d1fea22cca62e6e47e0227a043b8785",
+    "header": "#LcUStream-V1.1 binary double release C lichunk-008",
+    "source_url": "https://raw.githubusercontent.com/andrewprograms/nwdle/main/tests/fixtures/bleachers-three-row.nwd",
+    "license": "MIT (andrewprograms/nwdle)",
+    "characteristics": "Three-row bleachers structure fixture"
+  },
+  {
+    "file": "elevator-cabin.nwd",
+    "size_bytes": 12309,
+    "sha256": "bb395be43d41a11c76b154633bb5f17e59ee5d2aacc153367d3163aed38a1bc5",
+    "header": "#LcUStream-V1.1 binary double release C lichunk-008",
+    "source_url": "https://raw.githubusercontent.com/andrewprograms/nwdle/main/tests/fixtures/elevator-cabin.nwd",
+    "license": "MIT (andrewprograms/nwdle)",
+    "characteristics": "Elevator cabin fixture"
+  },
+  {
+    "file": "escalator.nwd",
+    "size_bytes": 187687,
+    "sha256": "eb7a7ba8bfac9d2d7139bbab84c21763b074d5dd306ca3d9875981d9a9a2c4ee",
+    "header": "#LcUStream-V1.1 binary double release C lichunk-008",
+    "source_url": "https://raw.githubusercontent.com/andrewprograms/nwdle/main/tests/fixtures/escalator.nwd",
+    "license": "MIT (andrewprograms/nwdle)",
+    "characteristics": "Escalator mechanical fixture"
+  },
+  {
+    "file": "pallet-racking-bay.nwd",
+    "size_bytes": 20540,
+    "sha256": "e9c26a9a2fb4cdd24902f22dac029a5d79fd217eb1520d82c2c26f1bff643c30",
+    "header": "#LcUStream-V1.1 binary double release C lichunk-008",
+    "source_url": "https://raw.githubusercontent.com/andrewprograms/nwdle/main/tests/fixtures/pallet-racking-bay.nwd",
+    "license": "MIT (andrewprograms/nwdle)",
+    "characteristics": "Industrial pallet racking bay fixture"
+  },
+  {
+    "file": "pergola-3x4m.nwd",
+    "size_bytes": 13549,
+    "sha256": "6bc3d7d172ca72be778348de3156b2a1fd719346f06110bb7610f475a9a4d011",
+    "header": "#LcUStream-V1.1 binary double release C lichunk-008",
+    "source_url": "https://raw.githubusercontent.com/andrewprograms/nwdle/main/tests/fixtures/pergola-3x4m.nwd",
+    "license": "MIT (andrewprograms/nwdle)",
+    "characteristics": "3x4m pergola structure fixture"
+  },
+  {
+    "file": "rooftop-hvac-unit.nwd",
+    "size_bytes": 79852,
+    "sha256": "05162d8542f781fce67cfa4a5fdfa85e194dcc85f5430e849fb23b8c86bfa6c0",
+    "header": "#LcUStream-V1.1 binary double release C lichunk-008",
+    "source_url": "https://raw.githubusercontent.com/andrewprograms/nwdle/main/tests/fixtures/rooftop-hvac-unit.nwd",
+    "license": "MIT (andrewprograms/nwdle)",
+    "characteristics": "MEP rooftop HVAC unit fixture"
+  },
+  {
+    "file": "shipping-container-20ft.nwd",
+    "size_bytes": 42748,
+    "sha256": "ae6940501e2631bcc32f023774ed9401159d5fb7c444aed0b09537b2bf63cd95",
+    "header": "#LcUStream-V1.1 binary double release C lichunk-008",
+    "source_url": "https://raw.githubusercontent.com/andrewprograms/nwdle/main/tests/fixtures/shipping-container-20ft.nwd",
+    "license": "MIT (andrewprograms/nwdle)",
+    "characteristics": "20ft shipping container fixture"
+  },
+  {
+    "file": "spiral-stair.nwd",
+    "size_bytes": 139725,
+    "sha256": "aab94dc46722fdbe304fb64b23cec80d859ba9abfee19e07bffcd01a581bbca2",
+    "header": "#LcUStream-V1.1 binary double release C lichunk-008",
+    "source_url": "https://raw.githubusercontent.com/andrewprograms/nwdle/main/tests/fixtures/spiral-stair.nwd",
+    "license": "MIT (andrewprograms/nwdle)",
+    "characteristics": "Spiral stair architectural fixture"
+  },
+  {
+    "file": "exist_3d_Model.nwd",
+    "size_bytes": 482897772,
+    "sha256": "13da88b7c41908d5201d6fc0f74c4a8c8bf1ff9007e39cf85b3df337f7b654ed",
+    "header": "#LcUStream-V1.1 binary double release C lichunk-008",
+    "source_url": "local: examples/exist_3d_Model.nwd",
+    "license": "Local workspace example",
+    "characteristics": "Large existing 3D model (~482.9 MB)"
+  },
+  {
+    "file": "new_3d_model.nwd",
+    "size_bytes": 162350980,
+    "sha256": "e38ecdd43f70f1fbac2532a76659cdfbe8b299e910e52dec3a050a4389bc0f99",
+    "header": "#LcUStream-V1.1 binary double release C lichunk-008",
+    "source_url": "local: examples/new_3d_model.nwd",
+    "license": "Local workspace example",
+    "characteristics": "Large new 3D model (~162.4 MB)"
+  }
+]
