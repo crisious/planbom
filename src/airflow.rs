@@ -10,6 +10,9 @@ use crate::theme;
 use eframe::egui::{self, Align2, Color32, RichText, Stroke};
 use std::collections::HashMap;
 
+mod network;
+pub(crate) use network::max_flow_cut;
+
 /// What the ducts are held to.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Limits {
@@ -40,6 +43,10 @@ pub enum State {
     Slow,
     /// No diffuser beyond it
     NoAir,
+    /// Several feasible flow splits. Neither a measured zero nor a sizing target.
+    Undetermined,
+    /// There is demand in this network but no source is connected to it.
+    Unfed,
 }
 
 impl State {
@@ -50,6 +57,8 @@ impl State {
             State::Lossy => t("마찰 초과", "Too much friction"),
             State::Slow => t("크기 여유 (줄일 수 있음)", "Oversized"),
             State::NoAir => t("풍량 없음", "No airflow"),
+            State::Undetermined => t("분담 미정", "Split unknown"),
+            State::Unfed => t("공급원 없음", "No source"),
         }
     }
 
@@ -58,7 +67,7 @@ impl State {
             State::Ok => Color32::from_rgb(0x1E, 0x8E, 0x3E),
             State::Fast | State::Lossy => Color32::from_rgb(0xD0, 0x2A, 0x2A),
             State::Slow => Color32::from_rgb(0xC0, 0x80, 0x00),
-            State::NoAir => Color32::from_rgb(0x80, 0x80, 0x88),
+            State::NoAir | State::Undetermined | State::Unfed => Color32::from_rgb(0x80, 0x80, 0x88),
         }
     }
 
@@ -70,6 +79,9 @@ impl State {
 /// The air through a duct.
 #[derive(Clone, Debug)]
 pub struct DuctFlow {
+    pub trace_state: State,
+    pub source: &'static str,
+    pub conflict: Option<String>,
     pub id: u64,
     pub level: usize,
     /// Its ends, to draw it without looking it up
@@ -77,7 +89,7 @@ pub struct DuctFlow {
     pub sys: DuctSys,
     pub w: f32,
     pub h: f32,
-    /// m³/h at its upstream end
+    /// Design demand, not delivered flow for an unfed system. NaN if the split is unknown.
     pub flow: f64,
     /// m/s
     pub v: f64,
@@ -86,6 +98,53 @@ pub struct DuctFlow {
     pub state: State,
     /// Width and height that would do
     pub suggest: Option<(f32, f32)>,
+}
+
+impl DuctFlow {
+    pub fn basis(&self) -> String {
+        let mut line=if self.source=="Q 태그" {format!("Q 태그, 경로 미확인 ({})",self.trace_state.name())}
+            else if self.source.is_empty() {"풍량 없음".into()} else {self.source.into()};
+        if let Some(s)=&self.conflict {line.push_str(" / ");line.push_str(s);}
+        line
+    }
+    pub fn measured(&self) -> bool {
+        !matches!(self.state, State::Undetermined | State::Unfed)
+    }
+
+    fn unmeasured(&mut self, state: State) {
+        self.flow = f64::NAN;
+        self.v = f64::NAN;
+        self.r = f64::NAN;
+        self.suggest = None;
+        self.state = state;
+    }
+
+    fn set_flow(&mut self, q: f64, lim: &Limits) {
+        let (w, h) = (self.w, self.h);
+        let (v, r) = (velocity(q, w as f64, h as f64), friction(q, w as f64, h as f64));
+        let mut state = if q <= 0.0 {
+            State::NoAir
+        } else if v > lim.v_max {
+            State::Fast
+        } else if r > lim.r_max {
+            State::Lossy
+        } else if v < lim.v_min {
+            State::Slow
+        } else {
+            State::Ok
+        };
+        let mut suggest = state.needs_change().then(|| suggest(q, h, lim)).filter(|s| *s != (w, h));
+        if state == State::Slow && suggest.is_none_or(|(sw, sh)| sw * sh >= w * h) {
+            // nothing smaller will do: it is as small as it gets
+            state = State::Ok;
+            suggest = None;
+        }
+        self.flow = q;
+        self.v = v;
+        self.r = r;
+        self.state = state;
+        self.suggest = suggest;
+    }
 }
 
 /// A duct system: ducts that are joined, with what feeds them.
@@ -100,6 +159,8 @@ pub struct System {
     pub flow: f64,
     pub ducts: usize,
     pub problems: usize,
+    /// Network demand and sources are reported once, not by local root.
+    network: bool,
 }
 
 /// What the check found.
@@ -107,6 +168,9 @@ pub struct System {
 pub struct Result {
     pub ducts: Vec<DuctFlow>,
     pub systems: Vec<System>,
+    pub bounds: Vec<network::Bound>,
+    /// Existing single-source sizing convention, not an observed operating point.
+    pub parallel_design: bool,
     /// Diffusers and grilles that no duct reaches
     pub loose: Vec<u64>,
 }
@@ -188,6 +252,7 @@ impl Nodes {
 /// Work out the air in every duct of the project.
 pub fn compute(proj: &Project, lim: &Limits) -> Result {
     let mut out = Result::default();
+    let mut network = network::Network::default();
     // ducts, diffusers and equipment by level and system
     let mut groups: std::collections::BTreeMap<(usize, DuctSys), (Vec<usize>, Vec<usize>)> = Default::default();
     let mut equip: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -198,6 +263,26 @@ pub fn compute(proj: &Project, lim: &Limits) -> Result {
             // what moves air: air handlers, fan coils, fans, and parts drawn by the user
             Kind::Equip { et: EquipType::Ahu | EquipType::Fcu | EquipType::Fan | EquipType::Custom(_), .. } => equip.entry(e.level).or_default().push(i),
             _ => {}
+        }
+    }
+    // duct risers (2e 2): the air the source storey sends through its stub to the
+    // other storeys, and the stubs that feed the other storeys
+    let mut riser_air: HashMap<(usize, DuctSys), Vec<(P2, f64)>> = HashMap::new();
+    let mut riser_feed: HashMap<(usize, DuctSys), Vec<(P2, String)>> = HashMap::new();
+    // 2g 3.5: the air that passes through each stub of a riser fed from a known storey
+    let mut riser_pass: HashMap<u64, f64> = HashMap::new();
+    if proj.elements.iter().any(|e| matches!(e.kind, Kind::Duct { .. }) && e.note.starts_with("RISER ")) {
+        for g in crate::mepnet::riser_groups(proj) {
+            let (crate::mepnet::RunClass::Duct(sys), crate::mepnet::Flow::From(src)) = (g.class, g.flow) else { continue };
+            out.parallel_design |= g.stubs.iter().filter(|s| s.level == src).count() > 1;
+            for s in &g.stubs {
+                riser_pass.insert(s.id, s.carried as f64);
+                if s.level == src {
+                    riser_air.entry((s.level, sys)).or_default().push((s.at, s.carried as f64));
+                } else {
+                    riser_feed.entry((s.level, sys)).or_default().push((s.at, format!("입상 #{}", s.id)));
+                }
+            }
         }
     }
     // the equipment of each level, with a grid to find it by
@@ -289,6 +374,26 @@ pub fn compute(proj: &Project, lim: &Limits) -> Result {
             *air.entry(node).or_default() += *flow as f64;
             at_node.push((node, el(ti).id));
         }
+        // Record actual demands before adding the single-source tree's virtual loads.
+        let base = network.add_nodes(nodes.pts.len());
+        for (&node, &q) in &air {
+            network.terminal(base + node as usize, q);
+        }
+        for (gi, &i) in ducts.iter().enumerate() {
+            let (a, b,..) = size(i);
+            if el(i).note.starts_with("RISER ") {
+                if let Some(p) = crate::mepnet::outer_end(el(i), a, b) {
+                    network.outlet(el(i).id, base + cuts[gi][usize::from(p == b)].1 as usize);
+                }
+            }
+        }
+        // what the riser carries to the other storeys leaves at the source storey's stub
+        for (p, q) in riser_air.get(&(level, sys)).into_iter().flatten() {
+            let node = nodes.at(*p);
+            if cuts.iter().any(|c| c.first().map(|x| x.1) == Some(node) || c.last().map(|x| x.1) == Some(node)) {
+                *air.entry(node).or_default() += *q;
+            }
+        }
         // the pieces between the cuts
         let mut edges: Vec<(u32, u32, usize)> = vec![];
         for (gi, c) in cuts.iter_mut().enumerate() {
@@ -302,6 +407,8 @@ pub fn compute(proj: &Project, lim: &Limits) -> Result {
         let n = nodes.pts.len();
         let mut adj: Vec<Vec<usize>> = vec![vec![]; n];
         for (k, e) in edges.iter().enumerate() {
+            let (_, _, w, h) = size(ducts[e.2]);
+            network.section(base + e.0 as usize, base + e.1 as usize, Some(out.ducts.len() + e.2), (w, h), lim);
             adj[e.0 as usize].push(k);
             adj[e.1 as usize].push(k);
         }
@@ -334,9 +441,19 @@ pub fn compute(proj: &Project, lim: &Limits) -> Result {
                             Kind::Equip { name, .. } if !name.is_empty() => name.clone(),
                             _ => e.describe(),
                         };
+                        if let Kind::Equip { et, .. } = &e.kind {
+                            network.source(sys, e.id, et, base + *node as usize);
+                        }
                         source.entry(*node).or_insert(label);
                     }
                 }
+            }
+        }
+        // a storey fed through a riser: its stub is where the air comes from
+        for (p, label) in riser_feed.get(&(level, sys)).into_iter().flatten() {
+            let node = nodes.at(*p);
+            if node < n as u32 && !adj[node as usize].is_empty() {
+                source.entry(node).or_insert_with(|| label.clone());
             }
         }
         // each joined part from its start
@@ -361,6 +478,12 @@ pub fn compute(proj: &Project, lim: &Limits) -> Result {
                         members.push(v);
                     }
                 }
+            }
+            // Count actual horizontal pieces before including AHU ports and
+            // vertical connections. A connected component is cyclic iff
+            // it has at least as many edges as vertices.
+            if members.iter().map(|&u| adj[u].len()).sum::<usize>() >= 2 * members.len() {
+                network.horizontal_cycle(base + s);
             }
             // its start: at a source; else an open end (no diffuser), the widest; else the widest
             let pick = |cands: Vec<usize>| cands.into_iter().max_by(|x, y| widest(*x).total_cmp(&widest(*y)));
@@ -399,7 +522,7 @@ pub fn compute(proj: &Project, lim: &Limits) -> Result {
             let mut in_part: Vec<usize> = edges.iter().filter(|e| part[e.0 as usize] == parts).map(|e| e.2).collect();
             in_part.sort_unstable();
             in_part.dedup();
-            out.systems.push(System { level, sys, source: source.get(&(root as u32)).cloned(), terminals, flow: beyond.get(&root).copied().unwrap_or(0.0), ducts: in_part.len(), problems: 0 });
+            out.systems.push(System { level, sys, source: source.get(&(root as u32)).cloned(), terminals, flow: beyond.get(&root).copied().unwrap_or(0.0), ducts: in_part.len(), problems: 0, network: false });
             parts += 1;
         }
         // each duct: the most air along it
@@ -412,31 +535,19 @@ pub fn compute(proj: &Project, lim: &Limits) -> Result {
         let first_system = out.systems.len() - parts;
         for (gi, &i) in ducts.iter().enumerate() {
             let (a, b, w, h) = size(i);
-            let q = most[gi];
-            let (v, r) = (velocity(q, w as f64, h as f64), friction(q, w as f64, h as f64));
-            let mut state = if q <= 0.0 {
-                State::NoAir
-            } else if v > lim.v_max {
-                State::Fast
-            } else if r > lim.r_max {
-                State::Lossy
-            } else if v < lim.v_min {
-                State::Slow
-            } else {
-                State::Ok
-            };
-            let mut suggest = state.needs_change().then(|| suggest(q, h, lim)).filter(|s| *s != (w, h));
-            if state == State::Slow && suggest.is_none_or(|(sw, sh)| sw * sh >= w * h) {
-                // nothing smaller will do: it is as small as it gets
-                state = State::Ok;
-                suggest = None;
-            }
-            if state.needs_change() && its_part[gi] != usize::MAX {
+            // 2g 3.5: a riser stub carries the air passing through it to other storeys
+            let q = riser_pass.get(&el(i).id).copied().unwrap_or(most[gi]);
+            let mut d = DuctFlow { trace_state: State::NoAir, source:"", conflict:None, id: el(i).id, level, ends: (a, b), sys, w, h, flow: q, v: 0.0, r: 0.0, state: State::NoAir, suggest: None };
+            d.set_flow(q, lim);
+            network.row(first_system.saturating_add(its_part[gi]));
+            if d.state.needs_change() && its_part[gi] != usize::MAX {
                 out.systems[first_system + its_part[gi]].problems += 1;
             }
-            out.ducts.push(DuctFlow { id: el(i).id, level, ends: (a, b), sys, w, h, flow: q, v, r, state, suggest });
+            out.ducts.push(d);
         }
     }
+    network.assess(proj, lim, &mut out);
+    design::apply_air(proj, &mut out, lim);
     out
 }
 
@@ -513,12 +624,12 @@ impl App {
         let res = self.airflow();
         let esc = |s: String| if s.contains(',') || s.contains('"') { format!("\"{}\"", s.replace('"', "\"\"")) } else { s };
         let mut out = String::from("\u{FEFF}");
-        out += &[t("레벨", "Level"), t("시스템", "System"), t("크기", "Size"), t("풍량 (m³/h)", "Airflow (m³/h)"), t("풍속 (m/s)", "Velocity (m/s)"), t("마찰 손실 (Pa/m)", "Friction (Pa/m)"), t("판정", "Result"), t("추천 크기", "Suggested size")].join(",");
+        out += &[t("레벨", "Level"), t("시스템", "System"), t("크기", "Size"), t("풍량 (m³/h)", "Airflow (m³/h)"), t("풍속 (m/s)", "Velocity (m/s)"), t("마찰 손실 (Pa/m)", "Friction (Pa/m)"), t("판정", "Result"), t("추천 크기", "Suggested size"), t("설계 근거", "Design basis")].join(",");
         out.push('\n');
         for d in &res.ducts {
             let level = self.proj.levels.get(d.level).map(|l| l.name.clone()).unwrap_or_default();
             let sug = d.suggest.map(|(w, h)| format!("{w:.0}x{h:.0}")).unwrap_or_default();
-            out += &[esc(level), d.sys.name().to_string(), format!("{:.0}x{:.0}", d.w, d.h), format!("{:.0}", d.flow), format!("{:.2}", d.v), format!("{:.2}", d.r), d.state.name().to_string(), sug].join(",");
+            out += &[esc(level), d.sys.name().to_string(), format!("{:.0}x{:.0}", d.w, d.h), if !d.source.is_empty() { format!("{:.0}", d.flow) } else { String::new() }, if !d.source.is_empty() { format!("{:.2}", d.v) } else { String::new() }, if !d.source.is_empty() { format!("{:.2}", d.r) } else { String::new() }, d.state.name().to_string(), sug, esc(d.basis())].join(",");
             out.push('\n');
         }
         out
@@ -576,9 +687,15 @@ impl App {
                 return;
             }
             // the systems that carry air; those without diffusers are only counted
-            let with_air: Vec<&System> = res.systems.iter().filter(|s| s.terminals > 0).collect();
-            let dry = res.systems.len() - with_air.len();
+            if res.parallel_design {
+                ui.label(t("단일 공급원의 병렬 입상은 설계용 분담 가정값입니다.", "Parallel risers on one source use an assumed design split."));
+            }
+            let with_air: Vec<&System> = res.systems.iter().filter(|s| !s.network && (s.terminals > 0 || s.flow > 0.0)).collect();
+            let dry = res.systems.iter().filter(|s| !s.network && s.terminals == 0 && s.flow == 0.0).count();
             egui::ScrollArea::vertical().id_salt("air_systems").max_height(130.0).auto_shrink([false, true]).show(ui, |ui| {
+                for bound in &res.bounds {
+                    ui.label(RichText::new(bound.description()).color(if bound.short() { State::Fast.colour() } else { theme::TEXT_DIM }));
+                }
                 for s in &with_air {
                     let level = self.proj.levels.get(s.level).map(|l| l.name.as_str()).unwrap_or("");
                     let from = s.source.clone().unwrap_or_else(|| t("공조기·팬에 이어지지 않음", "no air handler or fan").into());
@@ -614,8 +731,8 @@ impl App {
                     save = true;
                 }
             });
-            let all_rows = res.ducts.iter().filter(|d| !self.air.only_problems || d.state.needs_change() || d.state == State::NoAir).count();
-            let rows: Vec<&DuctFlow> = res.ducts.iter().filter(|d| !self.air.only_problems || d.state.needs_change() || d.state == State::NoAir).take(ROWS).collect();
+            let all_rows = res.ducts.iter().filter(|d| !self.air.only_problems || d.state.needs_change() || d.state == State::NoAir || !d.measured()).count();
+            let rows: Vec<&DuctFlow> = res.ducts.iter().filter(|d| !self.air.only_problems || d.state.needs_change() || d.state == State::NoAir || !d.measured()).take(ROWS).collect();
             if all_rows > ROWS {
                 ui.label(RichText::new(if is_english() { format!("The list shows the first {ROWS} of {all_rows}; the CSV has them all.") } else { format!("목록에는 {all_rows}개 중 앞의 {ROWS}개만 보입니다. CSV에는 모두 들어갑니다.") }).color(theme::TEXT_DIM));
             }
@@ -636,10 +753,14 @@ impl App {
                         }
                         ui.label(d.sys.name());
                         ui.label(format!("{:.0}×{:.0}", d.w, d.h));
-                        ui.label(crate::schedule::won(d.flow));
-                        ui.label(format!("{:.1}", d.v));
-                        ui.label(format!("{:.2}", d.r));
-                        ui.label(RichText::new(d.state.name()).color(d.state.colour()));
+                        if !d.source.is_empty() {
+                            ui.label(crate::schedule::won(d.flow));
+                            ui.label(format!("{:.1}", d.v));
+                            ui.label(format!("{:.2}", d.r));
+                        } else {
+                            for _ in 0..3 { ui.label("—"); }
+                        }
+                        ui.label(RichText::new(d.state.name()).color(d.state.colour())).on_hover_text(d.basis());
                         match d.suggest {
                             Some((w, h)) => {
                                 ui.label(format!("{w:.0}×{h:.0}"));
@@ -701,7 +822,7 @@ impl App {
             if sa.distance(sb) < 90.0 {
                 continue;
             }
-            let text = if d.flow > 0.0 { format!("{} m³/h · {:.1} m/s", crate::schedule::won(d.flow), d.v) } else { t("풍량 없음", "no air").to_string() };
+            let text = if !d.measured() { d.state.name().to_string() } else if d.flow > 0.0 { format!("{} m³/h · {:.1} m/s", crate::schedule::won(d.flow), d.v) } else { t("풍량 없음", "no air").to_string() };
             let mid = sa + (sb - sa) * 0.5;
             let c = if d.state == State::Ok { Color32::from_rgb(0x20, 0x40, 0x90) } else { d.state.colour() };
             let g = painter.layout_no_wrap(text, theme::font(10.5), c);
@@ -730,45 +851,61 @@ pub struct DuctAcousticRow {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DuctEspReport {
+    #[serde(default)] pub paths:Vec<EspPath>,
+    #[serde(default)]
+    pub basis:Vec<String>,
     pub critical_path_ids: Vec<u64>,
     pub total_length_m: f32,
     pub straight_friction_pa: f32,
     pub fitting_dynamic_pa: f32,
     pub terminal_filter_pa: f32,
     pub safety_factor: f32,
-    pub required_esp_pa: f32,
+    pub required_esp_pa: Option<f32>,
     pub peak_nc: f32,
     pub nc_warning_count: usize,
     pub acoustics: Vec<DuctAcousticRow>,
+    #[serde(default)]
+    pub unassessed: usize,
 }
 
-fn snap_node_2d(nodes: &mut Vec<P2>, p: P2, tol_mm: f32) -> usize {
-    for (idx, n) in nodes.iter().enumerate() {
-        if n.dist(p) <= tol_mm {
-            return idx;
-        }
-    }
-    let idx = nodes.len();
-    nodes.push(p);
-    idx
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+pub struct EspPath {
+    pub system: String,
+    pub terminal: u64,
+    pub ids: Vec<u64>,
+    pub length_m: f32,
+    pub straight_pa: f32,
+    pub fittings: usize,
+    pub fitting_pa: f32,
 }
+/// Fixed terminal and filter loss added to the critical path (Pa). Assumed, not from the model.
+pub const ESP_TERMINAL_FILTER_PA: f32 = 70.0;
+/// Local loss coefficient applied per fitting on the critical path. Assumed.
+pub const ESP_FITTING_ZETA: f32 = 0.35;
+/// Safety factor applied to the ESP sum. Assumed.
+pub const ESP_SAFETY_FACTOR: f32 = 1.10;
 
 /// Evaluate critical duct path external static pressure (ESP) and airflow noise (NC).
 pub fn analyze_duct_esp_and_nc(proj: &Project) -> DuctEspReport {
-    use std::collections::{BTreeMap, VecDeque};
+    esp_for(proj,&compute(proj, &Limits::default()))
+}
 
-    let res = compute(proj, &Limits::default());
+pub fn esp_for(proj: &Project, res: &Result) -> DuctEspReport {
+    use std::collections::{BTreeMap, BTreeSet};
+
     let target_nc = 42.0f32;
-    let safety_factor = 1.10f32;
+    let safety_factor = ESP_SAFETY_FACTOR;
     let air_density = 1.204f32;
-    let fitting_zeta = 0.35f32;
+    let fitting_zeta = ESP_FITTING_ZETA;
 
     let mut acoustics = Vec::with_capacity(res.ducts.len());
     let mut peak_nc = 0.0f32;
     let mut nc_warning_count = 0usize;
 
-    let mut groups: BTreeMap<(usize, DuctSys), Vec<usize>> = BTreeMap::new();
-    for (idx, d) in res.ducts.iter().enumerate() {
+    for d in &res.ducts {
+        if !d.measured() || d.flow <= 0.0 {
+            continue;
+        }
         let v = d.v as f32;
         let a = (d.w * 0.001).max(0.05);
         let b = (d.h * 0.001).max(0.05);
@@ -794,140 +931,151 @@ pub fn analyze_duct_esp_and_nc(proj: &Project) -> DuctEspReport {
             target_nc,
             over_nc_limit,
         });
-
-        groups.entry((d.level, d.sys)).or_default().push(idx);
     }
-
-    let mut best_path_ids = Vec::new();
-    let mut best_len_m = 0.0f32;
-    let mut best_straight_pa = 0.0f32;
-    let mut best_dyn_pa = 0.0f32;
-    let mut best_total_pa = -1.0f32;
-
-    struct DuctEdge {
-        id: u64,
-        w: f32,
-        len_m: f32,
-        straight_pa: f32,
-        dyn_pa: f32,
-        u: usize,
-        v: usize,
-    }
-
-    for indices in groups.values() {
-        let mut nodes: Vec<P2> = Vec::new();
-        let mut edges: Vec<DuctEdge> = Vec::new();
-        for &idx in indices {
-            let d = &res.ducts[idx];
-            let len_m = d.ends.0.dist(d.ends.1) * 0.001;
-            let straight_pa = (d.r as f32) * len_m;
-            let dyn_pa = 0.5 * air_density * (d.v as f32) * (d.v as f32) * fitting_zeta;
-            let u = snap_node_2d(&mut nodes, d.ends.0, 60.0);
-            let v = snap_node_2d(&mut nodes, d.ends.1, 60.0);
-            edges.push(DuctEdge {
-                id: d.id,
-                w: d.w,
-                len_m,
-                straight_pa,
-                dyn_pa,
-                u,
-                v,
-            });
-        }
-        if edges.is_empty() {
+    let mut paths = vec![];
+    let mut basis=vec![format!("말단/필터 {ESP_TERMINAL_FILTER_PA} Pa 고정, 이음쇠 국부손실계수 {fitting_zeta}, 여유율 {safety_factor:.2} 가정. NC 간이식, 기준 NC {target_nc}"),lim_basis(&Limits::default())];
+    let mut incomplete = false;
+    let mut disconnected_tag = false;
+    let by_id: BTreeMap<_, _> = res.ducts.iter().map(|d| (d.id, d)).collect();
+    for sys in DuctSys::ALL {
+        if !res.ducts.iter().any(|d| d.sys == sys) {
             continue;
         }
-        let n_nodes = nodes.len();
-        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
-        for (ei, ed) in edges.iter().enumerate() {
-            adj[ed.u].push(ei);
-            if ed.v != ed.u {
-                adj[ed.v].push(ei);
+        let g = crate::mepnet::pipe_graph(proj, crate::mepnet::RunClass::Duct(sys));
+        let mut roots: BTreeSet<_> = proj
+            .elements
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    Kind::Equip {
+                        et: EquipType::Ahu | EquipType::Fcu | EquipType::Fan,
+                        ..
+                    }
+                )
+            })
+            .flat_map(|e| g.device_nodes(e.id))
+            .collect();
+        let mut ends: BTreeMap<u64, f64> = proj
+            .elements
+            .iter()
+            .filter_map(|e| match e.kind {
+                Kind::Terminal { sys: s, flow, .. } if s == sys && flow > 0. => Some((e.id, flow as f64)),
+                _ => None,
+            })
+            .collect();
+        let single = roots.is_empty()
+            && ends.is_empty()
+            && g.edges.len() == 1
+            && by_id.get(&g.edges[0].id).is_some_and(|d| d.source == "Q 태그");
+        if single {
+            disconnected_tag = true;
+            roots.insert(g.edges[0].ends[0]);
+            ends.insert(g.edges[0].id, by_id[&g.edges[0].id].flow);
+            basis.push("단일 Q 태그 직관 가정, AHU와 말단 경로 미확인, 계통 정압 아님".into());
+        }
+        if roots.is_empty() {
+            roots.extend(&g.sources);
+            roots.extend(&g.outlets)
+        }
+        let trace = g.trace(&roots, &ends);
+        if trace.cyclic || trace.shared_source || ends.is_empty() || !single && trace.reached.len() != ends.len() {
+            basis.push(format!("{} 말단 미연결 또는 분담 미확인", sys.name()));
+            incomplete = true;
+            continue;
+        }
+        let walk = g.walk(roots);
+        let mut best: Option<EspPath> = None;
+        for (id, q) in ends {
+            let Some(mut i) = (if single {
+                Some(g.edges[0].ends[1])
+            } else {
+                g.device_nodes(id).find(|&i| walk.origin[i].is_some())
+            }) else {
+                incomplete = true;
+                continue;
+            };
+            let mut path = EspPath {
+                system: sys.name().into(),
+                terminal: id,
+                ..Default::default()
+            };
+            while let Some((j, k)) = walk.parent[i] {
+                let e = &g.edges[k];
+                let flow = if single { q } else { trace.downstream[k] };
+                if flow <= 0. || !by_id.get(&e.id).is_some_and(|d| d.measured() && d.flow > 0.) {
+                    incomplete = true;
+                    break;
+                }
+                let m = e.len_mm / 1000.;
+                path.length_m += m;
+                path.straight_pa += friction(flow, e.w as f64, e.h as f64) as f32 * m;
+                if let Some((_, _, red)) = g.fitting(j) {
+                    let v = velocity(flow, e.w as f64, e.h as f64) as f32;
+                    // 07h: a corner drop is billed as elbow + tee (07a). A path that runs on along
+                    // the other horizontal leg passes both (2); a path that goes down the drop
+                    // only takes the tee branch (1), and no through-run reducer.
+                    // 07i: the same at a tee or cross that is not a corner drop: a path that
+                    // goes down its drop takes the branch (1), not the reducer of the through
+                    // run. A path along the through run counts as before.
+                    let n = match g.corner_drop_fittings(j) {
+                        Some(_) if !e.vertical => 2,
+                        Some(_) => 1,
+                        None if e.vertical && g.adj[j].len() >= 3 => 1,
+                        None => 1 + usize::from(red.is_some()),
+                    };
+                    path.fittings += n;
+                    path.fitting_pa += n as f32 * fitting_zeta * air_density * 0.5 * v * v;
+                }
+                if path.ids.last() != Some(&e.id) {
+                    path.ids.push(e.id)
+                }
+                i = j
+            }
+            path.ids.reverse();
+            if !path.ids.is_empty()
+                && best
+                    .as_ref()
+                    .is_none_or(|x| x.straight_pa + x.fitting_pa < path.straight_pa + path.fitting_pa)
+            {
+                best = Some(path)
             }
         }
-        let mut visited = vec![false; n_nodes];
-        for start in 0..n_nodes {
-            if visited[start] || adj[start].is_empty() {
-                continue;
-            }
-            let mut comp = vec![start];
-            visited[start] = true;
-            let mut q = VecDeque::from([start]);
-            while let Some(u) = q.pop_front() {
-                for &ei in &adj[u] {
-                    let ed = &edges[ei];
-                    let nxt = if ed.u == u { ed.v } else { ed.u };
-                    if !visited[nxt] {
-                        visited[nxt] = true;
-                        comp.push(nxt);
-                        q.push_back(nxt);
-                    }
-                }
-            }
-            let max_w = |nd: usize| adj[nd].iter().map(|&ei| edges[ei].w).fold(0.0f32, f32::max);
-            let root = comp
-                .iter()
-                .copied()
-                .filter(|&nd| adj[nd].len() == 1)
-                .max_by(|&a, &b| max_w(a).total_cmp(&max_w(b)))
-                .or_else(|| comp.iter().copied().max_by(|&a, &b| max_w(a).total_cmp(&max_w(b))))
-                .unwrap_or(start);
-
-            let mut parent_edge: Vec<Option<usize>> = vec![None; n_nodes];
-            let mut seen = vec![false; n_nodes];
-            let mut cum_straight = vec![0.0f32; n_nodes];
-            let mut cum_dyn = vec![0.0f32; n_nodes];
-            let mut cum_len = vec![0.0f32; n_nodes];
-            let mut bq = VecDeque::from([root]);
-            seen[root] = true;
-            let mut leaves = Vec::new();
-            while let Some(u) = bq.pop_front() {
-                let mut has_child = false;
-                for &ei in &adj[u] {
-                    let ed = &edges[ei];
-                    let nxt = if ed.u == u { ed.v } else { ed.u };
-                    if !seen[nxt] {
-                        seen[nxt] = true;
-                        has_child = true;
-                        parent_edge[nxt] = Some(ei);
-                        cum_straight[nxt] = cum_straight[u] + ed.straight_pa;
-                        cum_dyn[nxt] = cum_dyn[u] + ed.dyn_pa;
-                        cum_len[nxt] = cum_len[u] + ed.len_m;
-                        bq.push_back(nxt);
-                    }
-                }
-                if !has_child && u != root {
-                    leaves.push(u);
-                }
-            }
-            if leaves.is_empty() {
-                leaves.push(root);
-            }
-            for leaf in leaves {
-                let total_pa = cum_straight[leaf] + cum_dyn[leaf];
-                if total_pa > best_total_pa {
-                    best_total_pa = total_pa;
-                    best_straight_pa = cum_straight[leaf];
-                    best_dyn_pa = cum_dyn[leaf];
-                    best_len_m = cum_len[leaf];
-                    let mut path = Vec::new();
-                    let mut cur = leaf;
-                    while let Some(ei) = parent_edge[cur] {
-                        let ed = &edges[ei];
-                        path.push(ed.id);
-                        cur = if ed.u == cur { ed.v } else { ed.u };
-                    }
-                    path.reverse();
-                    best_path_ids = path;
-                }
-            }
+        if let Some(path) = best {
+            basis.push(format!(
+                "{} {:.3} m, 이음쇠 {}개, {:.2} Pa",
+                path.system,
+                path.length_m,
+                path.fittings,
+                path.straight_pa + path.fitting_pa
+            ));
+            paths.push(path)
+        } else {
+            incomplete = true
         }
     }
-
-    let terminal_filter_pa = if best_path_ids.is_empty() { 0.0 } else { 70.0 };
-    let required_esp_pa = (best_straight_pa + best_dyn_pa + terminal_filter_pa) * safety_factor;
-
+    // Exhaust is a separate fan. Never add it to an AHU supply/return pair.
+    let air_pair = paths.iter().any(|p| p.system != DuctSys::Exhaust.name());
+    let selected = paths
+        .iter()
+        .filter(|p| !air_pair || p.system != DuctSys::Exhaust.name());
+    let best_path_ids: Vec<_> = selected.clone().flat_map(|p| p.ids.iter().copied()).collect();
+    let best_straight_pa: f32 = selected.clone().map(|p| p.straight_pa).sum();
+    let best_dyn_pa: f32 = selected.clone().map(|p| p.fitting_pa).sum();
+    let best_len_m = selected.map(|p| p.length_m).sum();
+    let terminal_filter_pa = if best_path_ids.is_empty() || disconnected_tag {
+        0.
+    } else {
+        ESP_TERMINAL_FILTER_PA
+    };
+    let required_esp_pa = (!incomplete && !best_path_ids.is_empty() && res.ducts.len() == acoustics.len())
+        .then_some((best_straight_pa + best_dyn_pa + terminal_filter_pa) * safety_factor);
+    if required_esp_pa.is_none() {
+        basis.push("풍량 없음 또는 경로 미확인, ESP 미산정".into())
+    }
     DuctEspReport {
+        paths,
+        basis,
         critical_path_ids: best_path_ids,
         total_length_m: best_len_m,
         straight_friction_pa: best_straight_pa,
@@ -937,6 +1085,7 @@ pub fn analyze_duct_esp_and_nc(proj: &Project) -> DuctEspReport {
         required_esp_pa,
         peak_nc,
         nc_warning_count,
+        unassessed: res.ducts.len() - acoustics.len(),
         acoustics,
     }
 }
@@ -1029,6 +1178,46 @@ mod tests {
         assert_eq!(res.systems[0].source.as_deref(), Some("AHU-9"));
     }
 
+    /// 2e 2 (gates-0 case 6): a 1F air handler feeds ten 2F diffusers of 1000 CMH
+    /// through a duct riser: the 1F main carries 10,500 CMH (too fast for 400 x 300), the
+    /// 2F ducts are fed by the riser, and no stub is without air.
+    #[test]
+    fn a_duct_riser_carries_the_air_of_the_storey_it_feeds() {
+        let mut p = Project::blank();
+        let sup = DuctSys::Supply;
+        p.add(0, Kind::Equip { p: p2(-1000.0, 0.0), w: 2000.0, d: 1000.0, h: 1500.0, rot: 0.0, et: EquipType::Ahu, name: "AHU-1".into() });
+        let main = p.add(0, Kind::Duct { a: p2(0.0, 0.0), b: p2(20_000.0, 0.0), w: 400.0, h: 300.0, z: 2800.0, sys: sup });
+        p.add(0, Kind::Terminal { p: p2(10_000.0, 0.0), size: 600.0, flow: 500.0, z: 2700.0, sys: sup });
+        let mut stubs = vec![];
+        for l in 0..2 {
+            let id = p.add(l, Kind::Duct { a: p2(20_200.0, 0.0), b: p2(20_000.0, 0.0), w: 400.0, h: 300.0, z: 2800.0, sys: sup });
+            p.get_mut(id).unwrap().note = "RISER 1층->2층 SA OUT=20200.0,0.0".into();
+            stubs.push(id);
+        }
+        let up = p.add(1, Kind::Duct { a: p2(20_000.0, 0.0), b: p2(0.0, 0.0), w: 400.0, h: 300.0, z: 2800.0, sys: sup });
+        for k in 0..10 {
+            p.add(1, Kind::Terminal { p: p2(1000.0 + 2000.0 * k as f32, 0.0), size: 600.0, flow: 1000.0, z: 2700.0, sys: sup });
+        }
+        let res = compute(&p, &Limits::default());
+        let of = |id: u64| res.ducts.iter().find(|d| d.id == id).unwrap();
+        assert!((of(main).flow - 10_500.0).abs() < 0.5, "{}", of(main).flow);
+        assert_eq!(of(main).state, State::Fast, "{:?}", of(main));
+        assert!((of(stubs[0]).flow - 10_000.0).abs() < 0.5, "{}", of(stubs[0]).flow);
+        assert!((of(stubs[1]).flow - 10_000.0).abs() < 0.5, "{}", of(stubs[1]).flow);
+        assert!((of(up).flow - 10_000.0).abs() < 0.5, "{}", of(up).flow);
+        assert!(res.ducts.iter().all(|d| d.state != State::NoAir), "{:?}", res.ducts);
+        let two: Vec<&System> = res.systems.iter().filter(|s| s.level == 1).collect();
+        assert_eq!(two.len(), 1);
+        assert_eq!(two[0].source.clone(), Some(format!("입상 #{}", stubs[1])));
+        assert!((two[0].flow - 10_000.0).abs() < 0.5);
+        // without the 1F air handler nothing feeds the riser: no air is made up
+        let ahu = p.elements.iter().find(|e| matches!(e.kind, Kind::Equip { .. })).unwrap().id;
+        p.remove(&[ahu].into());
+        let res = compute(&p, &Limits::default());
+        assert!((res.ducts.iter().find(|d| d.id == main).unwrap().flow - 500.0).abs() < 0.5);
+        assert!(res.systems.iter().all(|s| s.source.is_none()), "{:?}", res.systems);
+    }
+
     #[test]
     fn a_large_model_is_worked_out_quickly() {
         let mut p = Project::blank();
@@ -1071,7 +1260,7 @@ mod tests {
         p.add(0, Kind::Terminal { p: p2(15_000.0, 0.0), size: 600.0, flow: 1800.0, z: 2700.0, sys: sup });
 
         let rep = analyze_duct_esp_and_nc(&p);
-        assert!(rep.required_esp_pa > 0.0, "expected positive ESP");
+        assert!(rep.required_esp_pa.is_some_and(|v|v>0.), "expected positive ESP");
         assert!(!rep.critical_path_ids.is_empty());
 
         let fast_row = rep.acoustics.iter().find(|r| r.element_id == fast_duct).unwrap();
@@ -1080,4 +1269,11 @@ mod tests {
         let ok_row = rep.acoustics.iter().find(|r| r.element_id == ok_duct).unwrap();
         assert!(!ok_row.over_nc_limit, "expected normal duct NC ok, got {}", ok_row.estimated_nc);
     }
+}
+
+pub mod design;
+pub use design::design_flow;
+
+pub fn lim_basis(l:&Limits)->String {
+    format!("기준 풍속 {} m/s, 최소 {} m/s, 마찰 {} Pa/m",l.v_max,l.v_min,l.r_max)
 }

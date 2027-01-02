@@ -28,9 +28,448 @@ pub struct CadQty {
     /// the drawing it was counted in
     pub from: String,
     pub level: usize,
+    /// None on legacy and NWD rows. Zero means no unique source was known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qty_source_id: Option<u64>,
+}
+
+impl Project {
+    /// A pre-ID selection identifies a placement only when the name is
+    /// unique on its storey. Never infer a placement from list order.
+    fn single_drawing(&self, name: &str, level: usize) -> Option<usize> {
+        let mut it = self.underlays.iter().enumerate().filter(|(_, u)| u.name == name && u.level == level);
+        let (i, _) = it.next()?;
+        it.next().is_none().then_some(i)
+    }
+
+    // Retire an ambiguous identity as a group. A later reorder/unlink cannot
+    // silently turn the last candidate into the owner of the old selections.
+    pub(crate) fn separate_collision(&mut self, id: u64) {
+        if id != 0 && self.underlays.iter().filter(|u| u.qty_source_id == Some(id)).count() < 2 { return; }
+        for i in 0..self.underlays.len() {
+            if self.underlays[i].qty_source_id == Some(id) {
+                let fresh = self.fresh_drawing_id();
+                self.underlays[i].qty_source_id = Some(fresh);
+            }
+        }
+    }
+
+    fn drawing_id(&mut self, i: usize) -> u64 {
+        if let Some(id) = self.underlays[i].qty_source_id {
+            if id != 0 && self.underlays.iter().filter(|u| u.qty_source_id == Some(id)).count() == 1 {
+                return id;
+            }
+            self.separate_collision(id);
+            return self.underlays[i].qty_source_id.unwrap();
+        }
+        let id = self.fresh_drawing_id();
+        self.underlays[i].qty_source_id = Some(id);
+        id
+    }
+
+    fn fresh_drawing_id(&self) -> u64 {
+        // Keep detached selections reserved, even after unlinking a drawing.
+        let used = |id| self.underlays.iter().any(|u| u.qty_source_id == Some(id))
+            || self.cad_qty.iter().any(|q| q.qty_source_id == Some(id));
+        loop {
+            let id = crate::underlay::DrawingLink::next_id();
+            if !used(id) { return id; }
+        }
+    }
+
+    /// Freeze legacy ownership *before* the candidate list changes. Zero
+    /// preserves an unresolved row in the BOM without selecting a new link.
+    pub(crate) fn bind_old_quantities(&mut self, name: &str, level: usize) {
+        let legacy = |q: &CadQty| q.qty_source_id.is_none() && q.level == level && q.from == name && !q.key.starts_with(crate::nwqty::NWD);
+        if self.cad_qty.iter().any(legacy) {
+            let id = self.single_drawing(name, level).map_or(0, |i| self.drawing_id(i));
+            for q in &mut self.cad_qty {
+                if legacy(q) { q.qty_source_id = Some(id); }
+            }
+        }
+    }
+
+    /// Repicking a file or changing its level moves just this placement's
+    /// selections. The measured amounts and user item/spec edits stay intact.
+    pub(crate) fn change_drawing_source(&mut self, i: usize, name: String, level: usize) {
+        let (old, at) = (self.underlays[i].name.clone(), self.underlays[i].level);
+        if old == name && at == level { return; }
+        self.bind_old_quantities(&old, at);
+        self.bind_old_quantities(&name, level);
+        if self.underlays[i].qty_source_id.is_some() {
+            let id = self.drawing_id(i);
+            // Never move a held duplicate by guessing its owner. Keep its
+            // backing receipt at the old source until an explicit decision.
+            for k in 0..self.cad_qty.len() {
+                let q = &self.cad_qty[k];
+                if q.qty_source_id == Some(id) && q.level == at && q.from == old && !self.protects_hold(q) {
+                    self.cad_qty[k].from = name.clone();
+                    self.cad_qty[k].level = level;
+                }
+            }
+        }
+        self.underlays[i].name = name;
+        self.underlays[i].level = level;
+    }
+}
+
+/// One action may re-identify several placements and turn multiple previous
+/// selections into unresolved rows. Store only the changed fields, not a project.
+#[derive(Clone, Debug)]
+pub struct QuantityEdit {
+    rows: Vec<RowChange>,
+    links: Vec<LinkChange>,
+    source: Option<SourceChange>,
+    released_hold: bool,
+}
+
+#[derive(Clone, Debug)]
+struct RowChange {
+    at: usize,
+    current: Option<CadQty>,
+    restore: Option<CadQty>,
+}
+
+#[derive(Clone, Debug)]
+struct LinkChange {
+    placement: Arc<()>,
+    current: Option<u64>,
+    restore: Option<u64>,
+}
+
+/// Only the fields affected by a move/relink belong to this step. A later
+/// scale, offset or visibility change must stay with the same placement.
+#[derive(Clone, Debug)]
+struct SourceChange {
+    placement: Arc<()>,
+    current: (String, usize),
+    restore: (String, usize),
+    // A level-only edit never changes the uploaded bytes.
+    files: Option<(SourceFile, SourceFile)>,
+}
+
+#[derive(Clone, Debug)]
+struct SourceFile {
+    path: String,
+    origin: Arc<()>,
+}
+
+impl App {
+    pub(crate) fn move_cad_level(&mut self, i: usize, level: usize) {
+        let Some(u) = self.proj.underlays.get(i) else { return };
+        if u.level == level || level >= self.proj.levels.len() { return; }
+        self.edit_cad_source(i, u.name.clone(), level, None);
+    }
+
+    // A reassignment can change the evidence for a previously released row
+    // even though that row is no longer in the project. Check both histories.
+    pub(crate) fn edit_cad_source(&mut self, i: usize, name: String, level: usize, path: Option<String>) {
+        let u = &self.proj.underlays[i];
+        let file_changed = path.as_ref().is_some_and(|key| *key != u.path || name != u.name);
+        if !file_changed && u.level == level && u.name == name { return; }
+        let in_scope = |q: &CadQty| (q.from == u.name && q.level == u.level)
+            || (q.from == name && q.level == level);
+        let track = u.level != level || [&self.undo_stack, &self.redo_stack].into_iter().any(|stack| {
+            stack.iter().rev().take_while(|s| !matches!(s, UndoEntry::Whole(..))).any(|step| {
+                matches!(step, UndoEntry::Quantity(e) if
+                    e.links.iter().any(|l| Arc::ptr_eq(&l.placement, &u.placement))
+                    || e.rows.iter().any(|r| r.current.iter().chain(&r.restore).any(in_scope)))
+            })
+        });
+        // An explicit level move is a step even if just the link or a peer
+        // ID changes. Keep unrelated manual file reselections independent.
+        // Manual replacements without a quantity step also lose the run's
+        // ownership. Reselecting an unchanged key returned above.
+        let file = path.map(|path| SourceFile { path, origin: Arc::new(()) });
+        let edit = track.then(|| QuantityEdit::source(&self.proj, i, &name, level, file.as_ref()));
+        self.proj.change_drawing_source(i, name, level);
+        if let Some(file) = file {
+            let u = &mut self.proj.underlays[i];
+            u.path = file.path;
+            u.origin = file.origin;
+        }
+        if let Some(edit) = edit {
+            self.push_entry(edit.finish(&self.proj, false, None));
+        }
+        self.cadqty.pick = None;
+        self.dirty = true;
+        self.changed();
+    }
+}
+
+impl QuantityEdit {
+    fn source(p: &Project, i: usize, name: &str, level: usize, file: Option<&SourceFile>) -> Self {
+        let u = &p.underlays[i];
+        let source = SourceChange {
+            placement: u.placement.clone(),
+            current: (name.to_owned(), level),
+            restore: (u.name.clone(), u.level),
+            files: file.map(|new| (new.clone(), SourceFile { path: u.path.clone(), origin: u.origin.clone() })),
+        };
+        // Binding a legacy destination can split a collision with a third
+        // drawing. Compare all IDs, but keep only the changes on the stack.
+        let links = p.underlays.iter().map(|link| LinkChange {
+            placement: link.placement.clone(), current: None, restore: link.qty_source_id,
+        }).collect();
+        let rows = p.cad_qty.iter().enumerate().filter(|(_, q)| {
+            (q.level == u.level && q.from == u.name) || (q.level == level && q.from == name)
+        }).map(|(at,q)| RowChange { at, current: None, restore: Some(q.clone()) }).collect();
+        Self { rows, links, source: Some(source), released_hold: false }
+    }
+
+    pub(crate) fn upload_paths(&self) -> Option<(&str, &str)> {
+        let (a, b) = self.source.as_ref()?.files.as_ref()?;
+        Some((a.path.as_str(), b.path.as_str()))
+    }
+
+    // Besides the requested row, drawing_id and bind_old_quantities can change
+    // other IDs. Rows keep their order within the operation (one deletion or
+    // append at most); replay below also supports later reordering.
+    fn begin(p: &Project, at: usize, which: Option<usize>) -> Self {
+        let selected = which.and_then(|i| p.underlays.get(i));
+        let group = selected.and_then(|u| u.qty_source_id);
+        let rows = p.cad_qty.iter().enumerate().filter(|(i,q)| {
+            *i == at || selected.is_some_and(|u| {
+                (group.is_some() && q.qty_source_id == group)
+                    || (q.from == u.name && q.level == u.level && q.qty_source_id.is_none())
+            })
+        }).map(|(i,q)| RowChange { at: i, current: None, restore: Some(q.clone()) }).collect();
+        let links = p.underlays.iter().enumerate().filter(|(i,u)| {
+            Some(*i) == which || (group.is_some() && u.qty_source_id == group)
+        }).map(|(_,u)| LinkChange {
+            placement: u.placement.clone(), current: None, restore: u.qty_source_id,
+        }).collect();
+        let released_hold = which.is_none() && p.cad_qty.get(at).is_some_and(|q| p.quantity_on_hold(q));
+        Self { rows, links, source: None, released_hold }
+    }
+
+    fn finish(mut self, p: &Project, append: bool, removed: Option<usize>) -> UndoEntry {
+        for row in &mut self.rows {
+            if removed != Some(row.at) {
+                let index = row.at - usize::from(removed.is_some_and(|i| i < row.at));
+                row.current = Some(p.cad_qty[index].clone());
+            }
+        }
+        self.rows.retain(|r| r.current != r.restore);
+        if append {
+            self.rows.push(RowChange { at: p.cad_qty.len() - 1, current: p.cad_qty.last().cloned(), restore: None });
+        }
+        if self.source.is_some() {
+            // No insert, reorder or unlink between source() and finish().
+            for (link, u) in self.links.iter_mut().zip(p.underlays.iter()) {
+                debug_assert!(Arc::ptr_eq(&link.placement, &u.placement));
+                link.current = u.qty_source_id;
+            }
+        } else {
+            for link in &mut self.links {
+                link.current = p.underlays.iter().find(|u| Arc::ptr_eq(&link.placement, &u.placement))
+                    .and_then(|u| u.qty_source_id);
+            }
+        }
+        let target = self.source.as_ref();
+        self.links.retain(|l| l.current != l.restore
+            || target.is_some_and(|s| Arc::ptr_eq(&s.placement, &l.placement)));
+        UndoEntry::Quantity(Box::new(self))
+    }
+
+    fn affects(&self, u: &crate::underlay::DrawingLink, key: &str) -> bool {
+        self.links.iter().any(|l| Arc::ptr_eq(&l.placement, &u.placement))
+            || self.rows.iter().any(|r| r.current.iter().chain(&r.restore).any(|q| {
+                q.key == key && ((q.from == u.name && q.level == u.level)
+                    || (q.qty_source_id.is_some() && q.qty_source_id == u.qty_source_id))
+            }))
+    }
+
+    pub(crate) fn swap(&mut self, p: &mut Project) -> bool {
+        // Preflight the complete write set. A missing peer must not leave a
+        // half-restored collision. Identical rows are matched at most once.
+        let mut occupied = std::collections::HashSet::new();
+        let mut changes = Vec::new();
+        for row in &self.rows {
+            let Some(q) = &row.current else {
+                // Restoring a previously held row without the matching receipt
+                // would silently bill it a second time.
+                if self.released_hold && !row.restore.as_ref().is_some_and(|q| p.quantity_on_hold(q)) {
+                    return false;
+                }
+                changes.push(row.at);
+                continue;
+            };
+            if self.released_hold && !p.quantity_on_hold(q) { return false; }
+            let matches = |i: usize| !occupied.contains(&i) && p.cad_qty.get(i) == Some(q);
+            let at = if matches(row.at) { row.at }
+                else if let Some(i) = (0..p.cad_qty.len()).find(|&i| matches(i)) { i }
+                else { return false };
+            occupied.insert(at);
+            changes.push(at);
+        }
+        let target = if let Some(s) = &self.source {
+            let Some(i) = p.underlays.iter().position(|u| Arc::ptr_eq(&u.placement, &s.placement)) else { return false };
+            let u = &p.underlays[i];
+            if u.name != s.current.0 || u.level != s.current.1 || s.restore.1 >= p.levels.len()
+                || s.files.as_ref().is_some_and(|(expected, _)| {
+                    u.path != expected.path || !Arc::ptr_eq(&u.origin, &expected.origin)
+                }) {
+                return false;
+            }
+            Some(i)
+        } else { None };
+        // Never undo just the surviving part of an ID collision or let a new
+        // upload at the old position inherit a missing placement's identity.
+        let mut placements = Vec::new();
+        for link in &self.links {
+            let Some(i) = p.underlays.iter().position(|u| Arc::ptr_eq(&u.placement, &link.placement)) else {
+                return false;
+            };
+            if p.underlays[i].qty_source_id != link.current { return false; }
+            placements.push((i, link.restore));
+        }
+        // No writes to the project or the history entry until all checks pass.
+        if let (Some(i), Some(s)) = (target, &mut self.source) {
+            let u = &mut p.underlays[i];
+            u.name.clone_from(&s.restore.0);
+            u.level = s.restore.1;
+            std::mem::swap(&mut s.current, &mut s.restore);
+            if let Some((current, restore)) = &mut s.files {
+                u.restore_file(&restore.path, &restore.origin);
+                std::mem::swap(current, restore);
+            }
+        }
+
+        for (i, id) in placements { p.underlays[i].qty_source_id = id; }
+        for link in &mut self.links { std::mem::swap(&mut link.current, &mut link.restore); }
+        let mut splice = None;
+        for (row, at) in self.rows.iter_mut().zip(changes) {
+            row.at = at;
+            if let Some(q) = &mut row.restore {
+                if self.source.is_none() && q.qty_source_id.is_none() && p.single_drawing(&q.from, q.level).is_some()
+                    && row.current.as_ref().is_none_or(|v| v.qty_source_id.is_some()) {
+                    q.qty_source_id = Some(0);
+                }
+            }
+            match (&row.current, &row.restore) {
+                (Some(_), Some(q)) => p.cad_qty[at] = q.clone(),
+                _ => splice = Some((at, row.restore.clone())),
+            }
+            std::mem::swap(&mut row.current, &mut row.restore);
+        }
+        if let Some((at, value)) = splice {
+            if let Some(q) = value { p.cad_qty.insert(at.min(p.cad_qty.len()), q); }
+            else { p.cad_qty.remove(at); }
+        }
+        true
+    }
+}
+
+impl Project {
+    fn unassigned_quantity(&self, q: &CadQty) -> bool {
+        if q.key.starts_with(crate::nwqty::NWD) { return false; }
+        match q.qty_source_id {
+            Some(0) => true,
+            Some(_) => false,
+            None => {
+                let mut matches = self.underlays.iter().filter(|u| u.name == q.from && u.level == q.level);
+                if matches.next().is_some() {
+                    matches.next().is_some()
+                } else {
+                    // Manually entered and imported non-CAD quantities also have no ID.
+                    matches!(q.key.split('|').next(), Some("symbol" | "circle" | "line" | "area" | "label"))
+                }
+            }
+        }
+    }
+
+    // Keep a confirmed measurement in the BOM after unlink. Its saved source
+    // still exists, even when the drawing bytes or the placement no longer do.
+    fn disconnected(&self, q: &CadQty) -> bool {
+        if q.key.starts_with(crate::nwqty::NWD) { return false; }
+        let Some(id) = q.qty_source_id.filter(|&id| id != 0) else { return false };
+        let mut owners = self.underlays.iter().filter(|u| u.qty_source_id == Some(id));
+        !owners.next().is_some_and(|u| u.name == q.from && u.level == q.level) || owners.next().is_some()
+    }
+
+    fn needs_decision(&self, q: &CadQty) -> bool {
+        self.unassigned_quantity(q) || self.disconnected(q)
+    }
+
+    pub(crate) fn quantity_on_hold(&self, q: &CadQty) -> bool {
+        self.unassigned_quantity(q) && self.cad_qty.iter().any(|other| {
+            q.same_measure(other) && other.qty_source_id.is_some_and(|id| id != 0)
+        })
+    }
+
+    // Do not silently turn an unresolved duplicate into a billable amount by
+    // removing its only confirmed peer. The held row has explicit controls.
+    fn protects_hold(&self, q: &CadQty) -> bool {
+        q.qty_source_id.is_some_and(|id| id > 0)
+            && self.cad_qty.iter().any(|other| q.same_measure(other) && self.unassigned_quantity(other))
+            && self.cad_qty.iter().filter(|other| q.same_measure(other) && other.qty_source_id.is_some_and(|id| id > 0)).count() == 1
+    }
+
+    fn pending_quantity(&self, which: usize, key: &str) -> bool {
+        let Some(u) = self.underlays.get(which) else { return false };
+        self.cad_qty.iter().any(|q| q.level == u.level && q.from == u.name && q.key == key && self.needs_decision(q))
+    }
+}
+
+impl App {
+    // The scan identifies the destination, never the amount to overwrite.
+    fn transfer_item(&self, q: &CadQty) -> Option<&Item> {
+        let u = self.proj.underlays.get(self.cadqty.which)?;
+        if u.name != q.from || u.level != q.level || self.cadqty.err.is_some() { return None; }
+        // A detached receipt must be resolved first. A collision on the
+        // selected link is repaired by this same transfer.
+        if self.proj.quantity_on_hold(q) && self.proj.cad_qty.iter().any(|other| {
+            q.same_measure(other) && self.proj.disconnected(other) && other.qty_source_id != u.qty_source_id
+        }) { return None; }
+        let it = self.cadqty.scan.items.iter().find(|i| i.key == q.key && i.unit == q.unit)?;
+        self.cad_qty_saved(it).is_none().then_some(it)
+    }
+
+    pub(crate) fn resolve_quantity(&mut self, at: usize, transfer: bool) {
+        let Some(row) = self.proj.cad_qty.get(at).cloned() else { return };
+        if !self.proj.needs_decision(&row) { return; }
+        let edit;
+        if transfer {
+            self.cad_qty_refresh();
+            if self.transfer_item(&row).is_none() { return; }
+            let which = self.cadqty.which;
+            edit = QuantityEdit::begin(&self.proj, at, Some(which));
+            let prior = self.proj.underlays[which].qty_source_id;
+            let id = self.proj.drawing_id(which);
+            // When the user resolves this measurement, the other row carrying
+            // a collided ID cannot be billed as a second independent placement.
+            if prior.is_some_and(|old| old != id && old > 0) {
+                for q in &mut self.proj.cad_qty {
+                    if q.qty_source_id == prior && row.same_measure(q) { q.qty_source_id = Some(0); }
+                }
+            }
+            self.proj.cad_qty[at].qty_source_id = Some(id);
+        } else {
+            if self.proj.protects_hold(&row) { return; }
+            edit = QuantityEdit::begin(&self.proj, at, None);
+            self.proj.cad_qty.remove(at);
+        }
+        self.push_entry(edit.finish(&self.proj, false, (!transfer).then_some(at)));
+        self.cadqty.pick = None;
+        self.cadqty.msg.clear();
+        self.changed();
+    }
+
+    fn follows_resolution(&self, which: usize, key: &str) -> bool {
+        let Some(u) = self.proj.underlays.get(which) else { return false };
+        [&self.undo_stack, &self.redo_stack].into_iter().any(|stack| {
+            stack.iter().rev().take_while(|s| !matches!(s, UndoEntry::Whole(..)))
+                .any(|s| matches!(s, UndoEntry::Quantity(e) if e.affects(u, key)))
+        })
+    }
 }
 
 impl CadQty {
+    fn same_measure(&self, other: &Self) -> bool {
+        self.level == other.level && self.from == other.from && self.key == other.key && self.unit == other.unit
+    }
+
     pub fn price_key(&self) -> String {
         match crate::nwqty::row_key(self).and_then(|k| k.0.split('|').next()) {
             // a floor and a roof of the same type are no one thing: the kind belongs to it
@@ -620,11 +1059,11 @@ impl App {
     pub fn cad_to_model(&mut self) {
         let Some(u) = self.proj.underlays.get(self.cadqty.which).cloned() else { return };
         let Some(d) = self.cadqty.drawing.clone() else { return };
-        self.snapshot();
+        let before = crate::model::UndoEntry::Elements(self.proj.elements.clone(), self.proj.next_id);
         let ui = &self.cadqty;
         let b = build_model(&mut self.proj, &u, &d, &ui.scan, &ui.found, &|k| ui.is_on(k), &|it| ui.target(it), &self.defaults);
         self.cadqty.built = b.skipped > 0 || b.made.iter().any(|a| a.1 > 0);
-        self.after_convert(&u, b);
+        self.after_convert(&u, b, before);
     }
 
     /// Turn only the picked item into the model.
@@ -633,16 +1072,16 @@ impl App {
         let Some(d) = self.cadqty.drawing.clone() else { return };
         let Some(it) = self.cadqty.scan.items.get(i).cloned() else { return };
         let Some(to) = self.cadqty.target(&it) else { return };
-        self.snapshot();
+        let before = crate::model::UndoEntry::Elements(self.proj.elements.clone(), self.proj.next_id);
         let (a, note) = convert_item(&mut self.proj, &u, &d, &self.cadqty.scan, &it, to, &self.defaults);
-        self.after_convert(&u, Built { made: vec![(to.cat(), a.other)], skipped: a.skipped, notes: note.into_iter().collect(), cats: vec![to.cat()] });
+        self.after_convert(&u, Built { made: vec![(to.cat(), a.other)], skipped: a.skipped, notes: note.into_iter().collect(), cats: vec![to.cat()] }, before);
     }
 
-    fn after_convert(&mut self, u: &Underlay, b: Built) {
+    fn after_convert(&mut self, u: &Underlay, b: Built, before: crate::model::UndoEntry) {
         let made: usize = b.made.iter().map(|a| a.1).sum();
-        if made == 0 {
-            // nothing changed: keep the undo list as it was
-            self.undo_stack.pop();
+        // nothing changed: the undo and redo lists stay as they are (undo-9)
+        if made > 0 {
+            self.push_entry(before);
         }
         self.changed();
         // show what was made, on the level it was made on
@@ -676,24 +1115,42 @@ impl App {
     /// Put an item into the BOM, or take it out.
     pub fn cad_qty_toggle(&mut self, i: usize, on: bool) {
         let Some(it) = self.cadqty.scan.items.get(i) else { return };
-        let Some(u) = self.proj.underlays.get(self.cadqty.which) else { return };
-        let q = CadQty { key: it.key.clone(), item: it.name.clone(), spec: it.spec.clone(), unit: it.unit.into(), qty: (it.qty * 100.0).round() / 100.0, from: u.name.clone(), level: u.level };
-        let v = &mut self.proj.cad_qty;
-        let old = v.iter().position(|o| o.key == q.key && o.from == q.from && o.level == q.level);
-        match (old, on) {
-            (None, true) => v.push(q),
+        let which = self.cadqty.which;
+        let Some(u) = self.proj.underlays.get(which) else { return };
+        if on && self.proj.pending_quantity(which, &it.key) { return; }
+        let saved = self.cad_qty_saved(it);
+        if !on && saved.is_some_and(|k| self.proj.protects_hold(&self.proj.cad_qty[k])) { return; }
+        let collision = u.qty_source_id.is_some_and(|id| id == 0 ||
+            self.proj.underlays.iter().filter(|other| other.qty_source_id == Some(id)).count() > 1);
+        let track = collision || self.follows_resolution(which, &it.key);
+        let edit = track.then(|| QuantityEdit::begin(&self.proj, saved.unwrap_or(self.proj.cad_qty.len()), Some(which)));
+        match (saved, on) {
+            (None, true) => {
+                let (from, level) = (u.name.clone(), u.level);
+                self.proj.bind_old_quantities(&from, level);
+                let qty_source_id = Some(self.proj.drawing_id(which));
+                self.proj.cad_qty.push(CadQty {
+                    key: it.key.clone(), item: it.name.clone(), spec: it.spec.clone(),
+                    unit: it.unit.into(), qty: (it.qty * 100.0).round() / 100.0, from, level, qty_source_id,
+                });
+            }
             (Some(k), false) => {
-                v.remove(k);
+                self.proj.cad_qty.remove(k);
             }
             _ => return,
         }
+        if let Some(edit) = edit { self.push_entry(edit.finish(&self.proj, on, saved)); }
         self.dirty = true;
         self.changed();
     }
 
-    fn cad_qty_saved(&self, it: &Item) -> Option<usize> {
+    pub(crate) fn cad_qty_saved(&self, it: &Item) -> Option<usize> {
         let u = self.proj.underlays.get(self.cadqty.which)?;
-        self.proj.cad_qty.iter().position(|o| o.key == it.key && o.from == u.name && o.level == u.level)
+        self.proj.cad_qty.iter().position(|q| q.key == it.key && q.level == u.level && match q.qty_source_id {
+            Some(0) => false,
+            Some(id) => u.qty_source_id == Some(id) && !self.proj.disconnected(q),
+            None => q.from == u.name && self.proj.single_drawing(&u.name, u.level) == Some(self.cadqty.which),
+        })
     }
 
     /// Look at the next place of the picked item.
@@ -819,6 +1276,7 @@ impl App {
             Build,
             BuildOne(usize),
             Toggle(usize, bool),
+            Resolve(usize, bool),
             Goto(usize),
             Walls,
             Rename(usize),
@@ -828,10 +1286,38 @@ impl App {
         }
         let mut act: Option<Act> = None;
         let mut open = true;
-        let names: Vec<String> = self.proj.underlays.iter().map(|u| format!("{} · {}", u.name, self.proj.level_name(u.level))).collect();
-        // name and size of what is in the BOM already (they may have been changed)
-        let saved: Vec<Option<(String, String)>> = self.cadqty.scan.items.iter().map(|i| self.cad_qty_saved(i).map(|k| (self.proj.cad_qty[k].item.clone(), self.proj.cad_qty[k].spec.clone()))).collect();
-        let n_saved = self.proj.cad_qty.iter().filter(|q| !q.key.starts_with(crate::nwqty::NWD)).count();
+        let names: Vec<String> = self.proj.underlays.iter().enumerate().map(|(i, u)| {
+            let mut label = format!("{} · {}", u.label(), self.proj.level_name(u.level));
+            if self.proj.single_drawing(&u.name, u.level).is_none() {
+                label.push_str(&format!(" #{}", i + 1));
+            }
+            label
+        }).collect();
+        let unassigned: Vec<_> = self.proj.cad_qty.iter().enumerate().filter(|(_, q)| self.proj.needs_decision(q)).map(|(at, q)| {
+            let state = if self.proj.quantity_on_hold(q) {
+                t("확정 항목과 겹쳐 합계 보류", "On hold: overlaps a checked item")
+            } else if self.proj.disconnected(q) {
+                t("연결 없음·ID 중복 / BOM 포함", "Missing or duplicate link / In BOM")
+            } else {
+                t("BOM 포함", "In BOM")
+            };
+            let state = match q.qty_source_id.filter(|_| self.proj.disconnected(q)) {
+                Some(id) => format!("{} #{}", state, id),
+                None => state.to_string(),
+            };
+            let detail = format!("[{}] {} · {} · {} · {} {} · {} {}", state, self.proj.level_name(q.level), q.from, q.key, q.item, q.spec, q.qty, q.unit);
+            let candidate = self.transfer_item(q).map(|i| (names[self.cadqty.which].clone(), format!("{:.2} {}", i.qty, i.unit)));
+            (at, detail, candidate, self.proj.protects_hold(q))
+        }).collect();
+        let blocked: Vec<_> = self.cadqty.scan.items.iter().map(|i| {
+            !unassigned.is_empty() && self.cad_qty_saved(i).map_or_else(
+                || self.proj.pending_quantity(self.cadqty.which, &i.key),
+                |k| self.proj.protects_hold(&self.proj.cad_qty[k]),
+            )
+        }).collect();
+        // Saved amounts can differ from a new scan, particularly after a transfer.
+        let saved: Vec<Option<(String, String, f64)>> = self.cadqty.scan.items.iter().map(|i| self.cad_qty_saved(i).map(|k| (self.proj.cad_qty[k].item.clone(), self.proj.cad_qty[k].spec.clone(), self.proj.cad_qty[k].qty))).collect();
+        let n_saved = self.proj.cad_qty.iter().filter(|q| !q.key.starts_with(crate::nwqty::NWD) && !self.proj.quantity_on_hold(q)).count();
         let screen = ctx.screen_rect();
         let mut marks: Vec<(&'static str, Rect)> = vec![];
         let at = self.beside_plan(616.0);
@@ -843,6 +1329,31 @@ impl App {
             .default_width(600.0)
             .default_height((screen.height() - 320.0).clamp(300.0, 620.0))
             .show(ctx, |ui| {
+                if !unassigned.is_empty() {
+                    ui.label(RichText::new(t("배치 미확정 · 저장된 배치 ID로 구분할 수 없습니다.", "Unassigned · no unique saved placement ID.")).strong());
+                    ui.label(t("아래 도면을 골라 기존값을 이전하거나 해제하세요. 같은 항목의 새 체크는 잠깁니다.", "Select a drawing below to transfer the saved value, or remove it. New checks are blocked."));
+                    egui::ScrollArea::vertical().id_salt("legacy_qty").max_height(132.0).show(ui, |ui| {
+                        for (at, detail, candidate, protected) in &unassigned {
+                            ui.label(detail);
+                            ui.horizontal_wrapped(|ui| {
+                                if let Some((name, measured)) = candidate {
+                                    ui.label(format!("{} · {} {}", name, t("실측", "Measured"), measured));
+                                    if ui.button(t("기존값 이전", "Transfer saved value")).clicked() {
+                                        act = Some(Act::Resolve(*at, true));
+                                    }
+                                } else {
+                                    ui.label(t("같은 층·도면명·항목·단위의 미선택 배치만 이전 가능", "Choose an unchecked match on this floor (file name, key and unit)."));
+                                }
+                                if *protected {
+                                    ui.label(t("보류 항목부터 처리", "Resolve held row first"));
+                                } else if ui.button(t("기존값 해제", "Remove saved value")).clicked() {
+                                    act = Some(Act::Resolve(*at, false));
+                                }
+                            });
+                        }
+                    });
+                    ui.separator();
+                }
                 if names.is_empty() {
                     ui.label(t("먼저 DWG/DXF 도면을 링크해 주세요. 도면의 벽·문·창·덕트·기구를 읽어 모델과 물량으로 바꿉니다.", "Link a DWG/DXF drawing first. Its walls, doors, windows, ducts and fixtures are read and turned into a model and quantities."));
                     if crate::aibom::icon_button(ui, Icon::LinkCad, true, t("CAD 도면 링크...", "Link CAD drawing..."), true, vec2(0.0, 28.0)).clicked() {
@@ -992,7 +1503,9 @@ impl App {
                                 let it = &st.scan.items[i];
                                 let mine = saved.get(i).and_then(|s| s.as_ref());
                                 let mut on = mine.is_some();
-                                let c = ui.checkbox(&mut on, "").on_hover_text(t("켜면 물량표(BOM)에 들어갑니다", "Tick to list it in the BOM"));
+                                let c = ui.add_enabled(!blocked[i], egui::Checkbox::new(&mut on, ""))
+                                    .on_disabled_hover_text(t("배치 미확정 항목부터 처리하세요.", "Resolve the unassigned items first."))
+                                    .on_hover_text(t("켜면 물량표(BOM)에 들어갑니다", "Tick to list it in the BOM"));
                                 if row == 0 {
                                     marks.push(("cadqty_first", c.rect));
                                 }
@@ -1011,10 +1524,14 @@ impl App {
                                 if r.clicked() {
                                     st.pick = Some(i);
                                     st.at = 0;
-                                    (st.item, st.spec) = mine.cloned().unwrap_or_else(|| (it.name.clone(), it.spec.clone()));
+                                    (st.item, st.spec) = mine.map(|m| (m.0.clone(), m.1.clone())).unwrap_or_else(|| (it.name.clone(), it.spec.clone()));
                                 }
                                 ui.label(mine.map_or(&it.spec, |m| &m.1));
-                                ui.label(RichText::new(if it.unit == "EA" { format!("{:.0} EA", it.qty) } else { format!("{:.2} {}", it.qty, it.unit) }).strong());
+                                let qty = mine.map_or(it.qty, |m| m.2);
+                                let label = if (qty - it.qty).abs() > 0.005 {
+                                    format!("BOM {} {} · {} {:.2}", qty, it.unit, t("실측", "Measured"), it.qty)
+                                } else if it.unit == "EA" { format!("{:.0} EA", qty) } else { format!("{:.2} {}", qty, it.unit) };
+                                ui.label(RichText::new(label).strong());
                                 ui.label(RichText::new(st.target(it).map(|x| x.name()).unwrap_or_else(|| "-".into())).color(theme::TEXT_DIM));
                                 ui.end_row();
                             }
@@ -1077,7 +1594,7 @@ impl App {
                         ui.label(RichText::new(t("이름을 누르면 평면에 표시됩니다. BOM 칸을 켜면 물량표에 들어갑니다.", "Click a name to see it in the plan. Tick BOM to list it in the bill of materials.")).color(theme::TEXT_DIM));
                     }
                     ui.horizontal(|ui| {
-                        if ui.button(format!("⬇ {}", t("CSV 내보내기", "Export CSV"))).clicked() {
+                        if ui.button(format!("⬇ {}", t("실측 CSV", "Scan CSV"))).on_hover_text(t("선택한 도면의 실측값입니다. 저장한 물량은 물량표에서 내보내세요.", "Raw scan of this drawing. Export the BOM for saved amounts.")).clicked() {
                             act = Some(Act::Csv);
                         }
                         if crate::aibom::icon_button(ui, Icon::Schedule, true, t("물량표(BOM) 열기", "Open the BOM"), false, vec2(0.0, 22.0)).clicked() {
@@ -1102,12 +1619,14 @@ impl App {
             Some(Act::Link) => self.link_cad(),
             Some(Act::Draw(i)) => {
                 self.cadqty.which = i;
+                self.cadqty.pick = None;
                 self.cadqty.built = false;
                 self.cadqty.msg.clear();
                 self.cad_qty_refresh();
             }
             Some(Act::Build) => self.cad_to_model(),
             Some(Act::BuildOne(i)) => self.cad_item_to_model(i),
+            Some(Act::Resolve(at, transfer)) => self.resolve_quantity(at, transfer),
             Some(Act::Toggle(i, on)) => self.cad_qty_toggle(i, on),
             Some(Act::Goto(i)) => self.cad_qty_goto(i),
             Some(Act::Walls) => {
@@ -1121,10 +1640,15 @@ impl App {
                 }
                 let k = self.cadqty.scan.items.get(i).and_then(|it| self.cad_qty_saved(it));
                 if let Some(k) = k {
+                    let before = self.proj.cad_qty[k].clone();
                     // an item without a name keeps the one from the drawing
                     let name = self.cadqty.item.trim();
                     self.proj.cad_qty[k].item = if name.is_empty() { self.cadqty.scan.items[i].name.clone() } else { name.to_string() };
                     self.proj.cad_qty[k].spec = self.cadqty.spec.trim().to_string();
+                    if self.follows_resolution(self.cadqty.which, &before.key) && before != self.proj.cad_qty[k] {
+                        let edit = QuantityEdit { rows: vec![RowChange { at: k, current: Some(self.proj.cad_qty[k].clone()), restore: Some(before) }], links: vec![], source: None, released_hold: false };
+                        self.push_entry(UndoEntry::Quantity(Box::new(edit)));
+                    }
                     self.dirty = true;
                     self.changed();
                 }

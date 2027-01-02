@@ -157,7 +157,7 @@ impl BomDraft {
         for (i, l) in self.lines.iter().filter(|l| l.on).enumerate() {
             let cells = [
                 (i + 1).to_string(),
-                if l.estimated { t("추정", "Estimated") } else { t("실측", "Measured") }.to_string(),
+                if l.estimated { t("추정", "Estimated") } else { t("모델 산출", "From model") }.to_string(),
                 l.category.clone(),
                 l.item.clone(),
                 l.spec.clone(),
@@ -200,12 +200,13 @@ pub struct DuctRun {
     pub area_m2: f64,
     pub segments: usize,
     pub hangers: usize,
-    /// places where the duct passes through a concrete or block wall
+    /// confirmed compartment and floor crossings
     pub penetrations: usize,
 }
 
 #[derive(Clone, Debug)]
 pub struct PipeRun {
+    pub insulated_m:f64,
     pub sys: PipeSys,
     pub dia: f32,
     pub len_m: f64,
@@ -228,8 +229,8 @@ pub struct Takeoff {
     pub measured: Vec<DraftLine>,
     pub ducts: Vec<DuctRun>,
     pub pipes: Vec<PipeRun>,
-    /// (w, h, length m, hangers)
-    pub trays: Vec<(f32, f32, f64, usize)>,
+    /// (w, h, length m, hangers, system): power first (4C W2b)
+    pub trays: Vec<(f32, f32, f64, usize, TraySys)>,
     /// (system, face size, count)
     pub terminals: Vec<(DuctSys, f32, usize)>,
     /// (type, name, count)
@@ -318,9 +319,9 @@ pub fn takeoff(proj: &Project, joins: &Joins, level: Option<usize>, arch: bool, 
             basis: if key.starts_with("cad:") {
                 t("링크한 CAD 도면에서 센 수량", "Counted in the linked CAD drawing").into()
             } else if key.starts_with(crate::nwqty::PRICE) {
-                t("가져온 NWD 모델에서 잰 물량", "Measured in the imported NWD model").into()
+                t("가져온 NWD 모델에서 산출한 물량", "Taken from the imported NWD model").into()
             } else {
-                t("도면에서 실측", "Measured in the drawing").into()
+                t("모델에서 산출", "Taken from the model").into()
             },
             key,
         });
@@ -337,7 +338,7 @@ pub fn takeoff(proj: &Project, joins: &Joins, level: Option<usize>, arch: bool, 
     let pens = |lvl: usize, a: P2, b: P2| walls.iter().filter(|w| w.0 == lvl && crosses(a, b, w.1, w.2)).count();
     let mut ducts: BTreeMap<(DuctSys, i64, i64), DuctRun> = BTreeMap::new();
     let mut pipes: BTreeMap<(PipeSys, i64), PipeRun> = BTreeMap::new();
-    let mut trays: BTreeMap<(i64, i64), (f64, usize)> = BTreeMap::new();
+    let mut trays: BTreeMap<(TraySys, i64, i64), (f64, usize)> = BTreeMap::new();
     let mut terms: BTreeMap<(DuctSys, i64), usize> = BTreeMap::new();
     let mut equip: BTreeMap<EquipType, usize> = BTreeMap::new();
     for e in proj.elements.iter().filter(|e| level.map_or(true, |l| e.level == l)) {
@@ -349,19 +350,20 @@ pub fn takeoff(proj: &Project, joins: &Joins, level: Option<usize>, arch: bool, 
                 r.area_m2 += 2.0 * (*w as f64 + *h as f64) / 1000.0 * len;
                 r.segments += 1;
                 r.hangers += ((len / 2.4).ceil() as usize).max(1);
-                r.penetrations += pens(e.level, *a, *b);
+                // Compartment crossings are counted once below.
             }
             Kind::Pipe { a, b, dia, sys, .. } => {
                 let len = a.dist(*b) as f64 / 1000.0;
-                let r = pipes.entry((*sys, *dia as i64)).or_insert(PipeRun { sys: *sys, dia: *dia, len_m: 0.0, segments: 0, supports: 0, penetrations: 0 });
+                let r = pipes.entry((*sys, *dia as i64)).or_insert(PipeRun { insulated_m:0.,sys: *sys, dia: *dia, len_m: 0.0, segments: 0, supports: 0, penetrations: 0 });
                 r.len_m += len;
                 r.segments += 1;
+                if crate::mepdim::sys_props(crate::mepnet::RunClass::Pipe(*sys),crate::engineering::enabled(proj,e.level,"fire_insulation")).insulated{r.insulated_m+=len}
                 r.supports += ((len / support_spacing(*dia) as f64).ceil() as usize).max(1);
                 r.penetrations += pens(e.level, *a, *b);
             }
-            Kind::Tray { a, b, w, h, .. } => {
+            Kind::Tray { a, b, w, h, sys, .. } => {
                 let len = a.dist(*b) as f64 / 1000.0;
-                let r = trays.entry((*w as i64, *h as i64)).or_default();
+                let r = trays.entry((*sys, *w as i64, *h as i64)).or_default();
                 r.0 += len;
                 r.1 += ((len / 1.5).ceil() as usize).max(1);
             }
@@ -375,13 +377,36 @@ pub fn takeoff(proj: &Project, joins: &Joins, level: Option<usize>, arch: bool, 
             _ => {}
         }
     }
+    // Same lower-storey allocation as the BOM. No inference of riser
+    // fittings, supports or penetrations from horizontal spacing rules.
+    for l in crate::mepnet::riser_links(proj).into_iter().filter(|l| level.is_none_or(|i| i == l.lower_level)) {
+        let len = f64::from(l.len_mm) / 1000.;
+        match l.class {
+            crate::mepnet::RunClass::Pipe(sys) => {
+                let r = pipes.entry((sys, l.w as i64)).or_insert(PipeRun { insulated_m:0.,sys, dia: l.w, len_m: 0., segments: 0, supports: 0, penetrations: 0 });
+                r.len_m += len;
+                if crate::mepdim::sys_props(l.class,crate::engineering::enabled(proj,l.lower_level,"fire_insulation")).insulated{r.insulated_m+=len}
+                r.segments += 1;
+            }
+            crate::mepnet::RunClass::Duct(sys) => {
+                let r = ducts.entry((sys, l.w as i64, l.h as i64)).or_insert(DuctRun { sys, w:l.w, h:l.h, len_m:0., area_m2:0., segments:0, hangers:0, penetrations:0 });
+                r.len_m += len;
+                r.area_m2 += 2. * f64::from(l.w + l.h) * len / 1000.;
+                r.segments += 1;
+            }
+            crate::mepnet::RunClass::Tray(sys) => trays.entry((sys, l.w as i64, l.h as i64)).or_default().0 += len,
+        }
+    }
+    for (l,_,sys,w,h) in crate::fabspool::damper_locations(proj).0{
+        if level.is_none_or(|i|i==l){if let Some(d)=ducts.get_mut(&(sys,w as i64,h as i64)){d.penetrations+=1;}}
+    }
     for r in &mut ducts.values_mut() {
         r.len_m = (r.len_m * 100.0).round() / 100.0;
         r.area_m2 = (r.area_m2 * 100.0).round() / 100.0;
     }
     tk.ducts = ducts.into_values().collect();
     tk.pipes = pipes.into_values().collect();
-    tk.trays = trays.into_iter().map(|((w, h), (l, n))| (w as f32, h as f32, (l * 100.0).round() / 100.0, n)).collect();
+    tk.trays = trays.into_iter().map(|((s, w, h), (l, n))| (w as f32, h as f32, (l * 100.0).round() / 100.0, n, s)).collect();
     tk.terminals = terms.into_iter().map(|((s, z), n)| (s, z as f32, n)).collect();
     tk.equipment = equip.into_iter().map(|(et, n)| (et, et.label(), n)).collect();
     if !arch {
@@ -507,7 +532,7 @@ pub fn rule_draft(tk: &Takeoff) -> BomDraft {
                 "EA",
                 d.penetrations as f64,
                 p(r1000(110_000.0 + 140.0 * (d.w + d.h) as f64)),
-                t("덕트가 콘크리트·블록 벽을 지나는 곳마다 1개 (방화구획인지 확인)", "1 where the duct passes a concrete or block wall (check fire compartments)").into(),
+                t("방화구획 벽과 바닥 관통, 피난·방화구조 규칙 제14조", "Fire compartment wall and floor crossings, Article 14").into(),
             );
             est.add(c_duct, t("덕트 점검구", "Duct access door"), "450x450".into(), "EA", d.penetrations as f64, p(65_000.0), t("방화댐퍼 1개당 1개 (점검·복구용)", "1 per fire damper (inspection and reset)").into());
         }
@@ -588,11 +613,12 @@ pub fn rule_draft(tk: &Takeoff) -> BomDraft {
                 };
                 Some((th, price, t("냉온수·급탕 배관 길이", "Length of hydronic and hot water pipe")))
             }
+            PipeSys::Fire if r.insulated_m>0.=>Some((25,4500.+60.*dia,t("선택한 소화관 보온","Optional fire pipe insulation"))),
             PipeSys::ColdWater => Some((20, 3_500.0 + 45.0 * dia, t("급수 배관 결로 방지", "Cold water pipe, against condensation"))),
             _ => None,
         };
         if let Some((th, price, basis)) = ins {
-            est.add(c_pipe, t("배관 보온재", "Pipe insulation"), format!("{}A · {}T", r.dia, th), "m", (r.len_m * 100.0).round() / 100.0, p(r100(price)), basis.into());
+            est.add(c_pipe, t("배관 보온재", "Pipe insulation"), format!("{}A · {}T", r.dia, th), "m", (r.insulated_m * 100.0).round() / 100.0, p(r100(price)), basis.into());
         }
         if r.penetrations > 0 {
             est.add(c_pipe, t("관통 슬리브", "Wall sleeve"), format!("{:.0}A {}", r.dia, t("용", "pipe")), "EA", r.penetrations as f64, p(r100(9_000.0 + 90.0 * dia)), t("배관이 콘크리트·블록 벽을 지나는 곳마다 1개", "1 where the pipe passes a concrete or block wall").into());
@@ -626,8 +652,10 @@ pub fn rule_draft(tk: &Takeoff) -> BomDraft {
     if tk.sprinklers > 0 {
         est.add(c_fire, t("스프링클러 플렉시블 조인트", "Sprinkler flexible drop"), t("천장용 25A", "Ceiling 25A").into(), "EA", tk.sprinklers as f64, p(23_000.0), t("헤드 1개당 1개", "1 per head").into());
     }
-    for (w, h, _, n) in &tk.trays {
-        est.add(c_elec, t("트레이 행거", "Tray hanger"), format!("{:.0}x{:.0} · {}", w, h, t("전산볼트 + 찬넬", "threaded rod + channel")), t("조", "set"), *n as f64, p(14_000.0), t("트레이 1.5 m마다 1조", "1 set every 1.5 m of tray").into());
+    for (w, h, _, n, sys) in &tk.trays {
+        // 4C W2b: a communication tray's hangers are a row of their own; power as before
+        let comm = if sys.is_power() { String::new() } else { format!(" {}", sys.name()) };
+        est.add(c_elec, t("트레이 행거", "Tray hanger"), format!("{:.0}x{:.0}{comm} · {}", w, h, t("전산볼트 + 찬넬", "threaded rod + channel")), t("조", "set"), *n as f64, p(14_000.0), t("트레이 1.5 m마다 1조", "1 set every 1.5 m of tray").into());
     }
     if tk.lights > 0 {
         let n = tk.lights as f64;
@@ -654,14 +682,14 @@ pub fn rule_draft(tk: &Takeoff) -> BomDraft {
             qty: 1.0,
             unit_price: r1000(measured_total * 0.03),
             estimated: true,
-            basis: t("실측 자재 금액의 3%", "3% of the measured material amount").into(),
+            basis: t("모델 산출 자재 금액의 3%", "3% of the model-derived material amount").into(),
             key: String::new(),
         });
     }
     let n_est = lines.iter().filter(|l| l.estimated).count();
     let mut notes = vec![
         t("추정 품목은 일반적인 시공 기준으로 계산한 값입니다. 시방서와 현장 조건에 맞게 확인하세요.", "Estimated lines follow usual installation practice. Check them against the specification and the site.").to_string(),
-        t("방화댐퍼·슬리브는 덕트·배관이 콘크리트·블록 벽을 지나는 곳을 센 값입니다. 방화구획 도면과 맞춰 보세요.", "Fire dampers and sleeves count where ducts and pipes pass concrete or block walls. Compare with the fire compartment plan.").to_string(),
+        t("방화댐퍼는 방화구획 벽과 바닥 관통만 포함합니다. 일반 벽 관통은 구획 도면 확인이 필요합니다.", "Dampers cover identified compartment walls and floors. Check other crossings against the compartment plan.").to_string(),
         t("밸브·부속의 관경은 장비별 일반값입니다. 장비 접속 관경을 확인하세요.", "Valve sizes are typical per equipment type. Check the connection sizes.").to_string(),
     ];
     if tk.open_ends > 0 {
@@ -674,7 +702,7 @@ pub fn rule_draft(tk: &Takeoff) -> BomDraft {
         title: format!("{} - {}", tk.project, t("BOM 초안", "BOM draft")),
         summary: format!(
             "{} {}{} {}{} ({})",
-            t("도면 실측", "Measured"),
+            t("모델 산출", "Model-derived"),
             tk.measured.len(),
             t("개 품목에 시공 부자재·부속", " items plus"),
             n_est,
@@ -761,44 +789,9 @@ fn tool_schema() -> Value {
 }
 
 /// The Messages API request: model summary in, structured draft out (tool use).
-/// Only quantities go out: item names, sizes, quantities, prices and level
-/// names; not the project name, file names, element ids or coordinates.
-pub fn request_body(tk: &Takeoff, start: &BomDraft, model: &str, extra: &str) -> String {
-    let prices = tk.prices;
-    let measured: Vec<Value> = tk
-        .measured
-        .iter()
-        .enumerate()
-        .map(|(i, l)| json!({ "ref": measured_ref(i), "category": l.category, "item": l.item, "spec": l.spec, "unit": l.unit, "qty": l.qty, "unit_price": l.unit_price }))
-        .collect();
-    let estimates: Vec<Value> = start
-        .lines
-        .iter()
-        .filter(|l| l.estimated)
-        .map(|l| json!({ "category": l.category, "item": l.item, "spec": l.spec, "unit": l.unit, "qty": l.qty, "unit_price": l.unit_price, "basis": l.basis }))
-        .collect();
-    let facts = json!({
-        "duct_runs": tk.ducts.iter().map(|d| json!({ "system": d.sys.name(), "size_mm": format!("{:.0}x{:.0}", d.w, d.h), "length_m": d.len_m, "surface_m2": d.area_m2, "segments": d.segments, "wall_penetrations": d.penetrations })).collect::<Vec<_>>(),
-        "pipe_runs": tk.pipes.iter().map(|p| json!({ "system": p.sys.name(), "dia_mm": p.dia, "length_m": (p.len_m * 100.0).round() / 100.0, "segments": p.segments, "wall_penetrations": p.penetrations })).collect::<Vec<_>>(),
-        "cable_trays": tk.trays.iter().map(|(w, h, l, _)| json!({ "size_mm": format!("{:.0}x{:.0}", w, h), "length_m": l })).collect::<Vec<_>>(),
-        "air_terminals": tk.terminals.iter().map(|(s, z, n)| json!({ "system": s.name(), "face_mm": z, "count": n })).collect::<Vec<_>>(),
-        "equipment": tk.equipment.iter().map(|(et, name, n)| json!({ "type": et.name(), "name": name, "count": n })).collect::<Vec<_>>(),
-        "sprinkler_heads": tk.sprinklers,
-        "light_fixtures": tk.lights,
-        "panelboards": tk.panels,
-        "doors": tk.doors,
-        "windows": tk.windows,
-        "open_duct_or_pipe_ends": tk.open_ends,
-    });
-    let user = json!({
-        "scope": tk.scope,
-        "levels": tk.levels.iter().map(|(n, e, h)| json!({ "name": n, "elevation_m": e, "height_m": h })).collect::<Vec<_>>(),
-        "suggest_unit_prices_krw": prices,
-        "measured_items": measured,
-        "drawing_facts": facts,
-        "starting_draft_estimates": estimates,
-        "extra_instructions": extra.trim(),
-    });
+/// The remote payload contains only the item, specification and measured quantity.
+pub fn request_body(tk:&Takeoff,_start:&BomDraft,model:&str,_extra:&str)->String{
+    let user=bom_payload(tk);
     let ask = t(
         "아래 도면 물량으로 자재 물량표(BOM) 초안을 작성해 submit_bom_draft 도구로 제출하세요.",
         "Write a BOM draft from the drawing quantities below and submit it with the submit_bom_draft tool.",
@@ -976,10 +969,10 @@ pub fn draft_from_ai(input: &Value, tk: &Takeoff, model: &str) -> BomDraft {
     out.extend(estimates);
     let mut notes: Vec<String> = input["notes"].as_array().map(|a| a.iter().map(text_of).filter(|s| !s.is_empty()).collect()).unwrap_or_default();
     if restored > 0 {
-        notes.push(format!("{} {}{}", t("실측 품목", "Measured quantities put back to the drawing's values:"), restored, t("줄의 수량을 도면 값으로 되돌렸습니다.", "")));
+        notes.push(format!("{} {}{}", t("모델 산출 품목", "Model-derived quantities put back to the model's values:"), restored, t("줄의 수량을 도면 값으로 되돌렸습니다.", "")));
     }
     if n_missing > 0 {
-        notes.push(format!("{} {}{}", t("AI가 빠뜨린 실측 품목", "Measured items the AI left out and that were added back:"), n_missing, t("개를 다시 넣었습니다.", "")));
+        notes.push(format!("{} {}{}", t("AI가 빠뜨린 모델 산출 품목", "Model-derived items the AI left out and that were added back:"), n_missing, t("개를 다시 넣었습니다.", "")));
     }
     BomDraft {
         // the project name is not sent, so the title is made here
@@ -1020,7 +1013,7 @@ pub fn fake_reply(tk: &Takeoff) -> String {
         "model": DEFAULT_MODEL,
         "content": [{ "type": "tool_use", "id": "toolu_local", "name": TOOL, "input": {
             "title": format!("{} - {}", tk.project, t("자재 물량표 초안", "BOM draft")),
-            "summary": t("도면 실측 물량에 행거·보온·댐퍼·밸브 등 시공 부자재를 더한 초안입니다.", "Measured quantities plus hangers, insulation, dampers and valves needed to install them."),
+            "summary": t("모델 산출 물량에 행거·보온·댐퍼·밸브 등 시공 부자재를 더한 초안입니다.", "Model-derived quantities plus hangers, insulation, dampers and valves needed to install them."),
             "lines": lines,
             "notes": [t("방화구획 위치를 확인하세요.", "Check the fire compartments."), t("보온 두께는 시방서 기준으로 확인하세요.", "Check insulation thickness against the specification.")]
         }}],
@@ -1085,6 +1078,7 @@ pub mod mock {
 pub struct Job {
     http: crate::platform::HttpJob,
     started: f64,
+    revision:u64,
     model: String,
     tk: Takeoff,
 }
@@ -1112,6 +1106,8 @@ pub struct AiBomUi {
     /// extra instructions for Claude
     pub extra: String,
     pub job: Option<Job>,
+    local:Option<(crate::platform::Job<Result<BomDraft,String>>,crate::aicli::CliCancelHandle,u64)>,
+    confirm_api:Option<(String,Takeoff,u64,String)> ,
     pub verify: Option<VerifyJob>,
     /// last setup check: (passed, message)
     pub verify_msg: Option<(bool, String)>,
@@ -1140,6 +1136,7 @@ impl Default for AiBomUi {
             model: DEFAULT_MODEL.into(),
             extra: String::new(),
             job: None,
+            local:None,confirm_api:None,
             verify: None,
             verify_msg: None,
             error: None,
@@ -1154,7 +1151,7 @@ impl Default for AiBomUi {
 
 impl AiBomUi {
     pub fn running(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some()||self.local.is_some()||self.confirm_api.is_some()
     }
 
     pub fn base(&self) -> String {
@@ -1231,7 +1228,7 @@ impl App {
     pub fn local_cli_ready(&self) -> bool {
         self.settings.ai_enabled
             && self.settings.ai_mode == crate::aicli::AiMode::LocalCli
-            && self.aicli.any_ready(&self.settings.cli)
+            && self.aicli.ready(&self.settings.cli).iter().any(crate::aicli::ReadyCli::can_edit)
     }
 
     /// The AI draft is switched on in Options and its setup is finished
@@ -1240,7 +1237,7 @@ impl App {
         if self.local_cli_ready() {
             return true;
         }
-        self.settings.ai_enabled && !self.aibom.key.trim().is_empty() && self.settings.ai_verified == fingerprint(&self.aibom.key, &self.aibom.model)
+        self.settings.ai_enabled && self.settings.ai_mode==crate::aicli::AiMode::ApiKey && !self.aibom.key.trim().is_empty() && self.settings.ai_verified == fingerprint(&self.aibom.key, &self.aibom.model)
     }
 
     /// Open the BOM draft window. With no draft yet one is written at once
@@ -1272,10 +1269,7 @@ impl App {
             self.aibom.error = Some(self.nothing_yet());
             return;
         }
-        if self.local_cli_ready() {
-            self.aibom_ai_local_cli(tk);
-            return;
-        }
+        // This button is always local, even when a CLI is already configured.
         let d = rule_draft(&tk);
         self.aibom.info = format!("{} · {} {}", d.by, d.lines.len(), t("줄", "lines"));
         self.status = format!("{} ({} {})", t("현재 모델로 BOM 초안을 작성했습니다", "BOM draft written from the current model"), d.lines.len(), t("줄", "lines"));
@@ -1321,8 +1315,8 @@ impl App {
 
     /// Ask Claude for a draft (runs in the background). Only once the AI
     /// draft is switched on and set up in Options.
-    pub fn aibom_ai(&mut self) {
-        if self.aibom.job.is_some() {
+    pub fn aibom_ai(&mut self,ctx:&egui::Context) {
+        if self.aibom.running() {
             return;
         }
         if !self.ai_ready() {
@@ -1335,15 +1329,20 @@ impl App {
             return;
         }
         if self.local_cli_ready() {
-            self.aibom_ai_local_cli(tk);
+            self.aibom_ai_local_cli(tk,ctx);
             return;
         }
         let start = rule_draft(&tk);
         let model = self.aibom.model.clone();
         let body = request_body(&tk, &start, &model, &self.aibom.extra);
+        self.aibom.confirm_api=Some((body,tk,self.rev,model));
+    }
+    fn send_api_bom(&mut self){
+        let Some((body,tk,rev,model))=self.aibom.confirm_api.take()else{return};
+        if !self.ai_ready()||self.local_cli_ready()||rev!=self.rev||model!=self.aibom.model{return;}
         let url = format!("{}/v1/messages", self.aibom.base());
         let http = crate::platform::http_request("POST", &url, api_headers(&self.aibom.key), Some(body));
-        self.aibom.job = Some(Job { http, started: self.aibom.now, model: model.clone(), tk });
+        self.aibom.job = Some(Job { http, revision:rev, started: self.aibom.now, model: model.clone(), tk });
         self.aibom.error = None;
         self.aibom.info.clear();
         self.status = format!("{} ({})", t("Claude가 BOM 초안을 쓰는 중입니다...", "Claude is writing the BOM draft..."), model_name(&model));
@@ -1351,49 +1350,18 @@ impl App {
 
     /// Generate a BOM draft using the active local CLIs with role-based cross-check.
     /// Measured drawing quantities are always preserved verbatim via `draft_from_ai`.
-    fn aibom_ai_local_cli(&mut self, tk: Takeoff) {
-        let active = self.aicli.active_kinds(&self.settings.cli);
-        let targets: Vec<(crate::aicli::CliKind, std::path::PathBuf)> = active
-            .into_iter()
-            .filter_map(|k| self.aicli.status[k.index()].detected_path.clone().map(|p| (k, p)))
-            .collect();
-        if targets.is_empty() {
-            self.aibom.error = Some(t("감지된 로컬 CLI가 없습니다.", "No local CLI detected.").into());
-            return;
-        }
-        let base = rule_draft(&tk);
-        let prompt = cli_bom_prompt(&tk, &base, &self.aibom.extra);
-        #[cfg(not(target_arch = "wasm32"))]
-        let replies: Vec<crate::aicli::CliReply> = {
-            let mut handles = Vec::new();
-            for (kind, exe) in targets {
-                let p = prompt.clone();
-                handles.push(std::thread::spawn(move || {
-                    crate::aicli::run_cli_blocking(kind, &exe, &p, std::time::Duration::from_secs(90))
-                }));
-            }
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
-        };
-        #[cfg(target_arch = "wasm32")]
-        let replies: Vec<crate::aicli::CliReply> = {
-            let _ = (targets, prompt);
-            vec![]
-        };
-        match build_cli_bom_draft(&replies, &tk) {
-            Ok(d) => {
-                self.aibom.info = format!("{} · {} {}", d.by, d.lines.len(), t("줄", "lines"));
-                self.status = format!("{} ({} {})", t("멀티 CLI가 BOM 초안을 작성했습니다", "Multi-CLI wrote the BOM draft"), d.lines.len(), t("줄", "lines"));
-                self.proj.bom_draft = Some(d);
-                self.aibom.error = None;
-                self.aibom.stale = false;
-                self.aibom.synced = None;
-                self.dirty = true;
-            }
-            Err(e) => {
-                self.aibom.error = Some(e.clone());
-                self.status = e;
-            }
-        }
+    fn aibom_ai_local_cli(&mut self,tk:Takeoff,ctx:&egui::Context){
+        use crate::aicli::*;
+        let Some(cli)=self.aicli.ready(&self.settings.cli).into_iter().find(ReadyCli::can_edit)else{return};
+        let permit=self.aicli.consent(self.file.clone(),ctx);
+        let req=CliRequest{cli,system:"Suggest accessory lines only. Preserve measured quantities.".into(),prompt:bom_payload(&tk).to_string(),schema:BOM_SCHEMA,timeout:CLI_TIMEOUT};
+        let c=CliCancelHandle::new();let cancel=c.clone();
+        let job=crate::platform::Job::new(move||{
+            let reply=permit.send(&req,&cancel).reply();
+            if !reply.ok{return Err(reply.error);}
+            build_cli_bom_draft(&[reply],&tk)
+        });
+        self.aibom.local=Some((job,c,self.rev));
     }
 
     /// Finish the AI setup: Anthropic checks the key and the model (free;
@@ -1415,6 +1383,31 @@ impl App {
 
     /// Pick up answers from Claude and from the setup check.
     pub fn aibom_poll(&mut self, ctx: &egui::Context) {
+        if let Some((body,_,_,model))=&self.aibom.confirm_api{
+            let mut act=None;
+            egui::Window::new("Anthropic API 전송 확인").show(ctx,|ui|{
+                ui.label(format!("{}/v1/messages",self.aibom.base()));
+                ui.label(format!("Anthropic · {model} · {} bytes · 제공자의 약관 및 비용 적용",body.len()));
+                egui::ScrollArea::vertical().max_height(300.).show(ui,|ui|{ui.monospace(body);});
+                if ui.button("이번만 보내기").clicked(){act=Some(true);}
+                if ui.button("취소").clicked(){act=Some(false);}
+            });
+            if let Some(send)=act{if send{self.send_api_bom();}else{self.aibom.confirm_api=None;}}
+        }
+        if let Some((job,c,rev))=&mut self.aibom.local{
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            if let Some(reply)=job.poll(){
+                match reply{
+                    Some(Ok(d)) if *rev==self.rev&&!c.is_cancelled()=>{
+                        self.aibom.info=d.by.clone();self.proj.bom_draft=Some(d);
+                        self.aibom.error=None;self.aibom.synced=None;self.dirty=true;
+                    }
+                    Some(Err(e))=>self.aibom.error=Some(e),
+                    _=>self.aibom.error=Some("취소 또는 모델 변경으로 적용하지 않았습니다.".into())
+                }
+                self.aibom.local=None;
+            }
+        }
         self.aibom.now = ctx.input(|i| i.time);
         if let Some(v) = &mut self.aibom.verify {
             match v.http.poll() {
@@ -1446,6 +1439,10 @@ impl App {
             return;
         };
         let job = self.aibom.job.take().expect("job");
+        if job.revision!=self.rev||!self.ai_ready()||self.local_cli_ready(){
+            self.aibom.error=Some("모델 또는 설정 변경으로 적용하지 않았습니다.".into());
+            return;
+        }
         let r = r.map_err(|e| format!("{} ({e})", t("Claude에 연결하지 못했습니다. 인터넷 연결을 확인하세요.", "Could not reach Claude. Check the internet connection.")));
         match r.and_then(|(status, body)| parse_reply(status, &body)) {
             Ok((input, usage)) => {
@@ -1473,6 +1470,7 @@ impl App {
         let mut n = 0;
         for (k, v) in pairs {
             if self.proj.prices.get(&k) != Some(&v) {
+                self.proj.example_prices.remove(&k);
                 self.proj.prices.insert(k, v);
                 n += 1;
             }
@@ -1489,7 +1487,12 @@ impl App {
             return;
         }
         self.bom_draft_sync();
-        let ready = self.ai_ready();
+        if self.settings.ai_enabled&&self.settings.ai_mode==crate::aicli::AiMode::LocalCli{self.aicli.ensure_detected(&self.settings.cli);}
+        let cli=self.aicli.ready(&self.settings.cli).into_iter().find(crate::aicli::ReadyCli::can_edit);
+        let local=self.settings.ai_mode==crate::aicli::AiMode::LocalCli;
+        let ready = self.ai_ready()&&(!local||cli.is_some());
+        let program=if local{cli.as_ref().map(|x|x.kind.name()).unwrap_or("-")}else{"Anthropic API"};
+        let label_ai=format!("{} ({program})",t("AI로 초안 만들기","Write AI draft"));
         let scr = ctx.screen_rect();
         let size = [(scr.width() - 120.0).clamp(640.0, 1120.0), (scr.height() - 230.0).clamp(380.0, 640.0)];
         let mut open = true;
@@ -1502,7 +1505,7 @@ impl App {
         let has_draft = draft.is_some();
         let mut edited = false;
         let ai = &mut self.aibom;
-        let running = ai.job.as_ref().map(|j| (ai.now - j.started).max(0.0));
+        let running = ai.job.as_ref().map(|j| (ai.now - j.started).max(0.0)).or_else(||ai.running().then_some(0.));
         egui::Window::new(t("BOM 초안 - 자재 물량표 자동 작성", "BOM draft - bill of materials from the model"))
             .id(egui::Id::new("aibom_win"))
             .open(&mut open)
@@ -1540,7 +1543,7 @@ impl App {
                     });
                     ui.label(
                         RichText::new(t(
-                            "기본 방식: 지금까지 그린 모델의 실측 물량(덕트·배관·피팅·장비 등)에 행거·보온·댐퍼·밸브 같은 시공 부자재를 규칙으로 더합니다. AI를 쓰지 않고, 손대지 않은 초안은 모델을 고칠 때마다 따라 바뀝니다.",
+                            "기본 방식: 지금까지 그린 모델에서 산출한 물량(덕트·배관·피팅·장비 등)에 행거·보온·댐퍼·밸브 같은 시공 부자재를 규칙으로 더합니다. AI를 쓰지 않고, 손대지 않은 초안은 모델을 고칠 때마다 따라 바뀝니다.",
                             "Default: the measured quantities modelled so far (ducts, pipes, fittings, equipment...) plus hangers, insulation, dampers, valves and other installation items, by rules. No AI; an untouched draft follows every model change.",
                         ))
                         .small()
@@ -1550,16 +1553,13 @@ impl App {
                     // ---- optional: Claude, once switched on and set up in Options ----
                     if ready {
                         ui.horizontal(|ui| {
-                            let b = icon_button(ui, crate::icons::Icon::AiBom, running.is_none(), t("AI로 초안 작성", "Write draft with AI"), false, vec2(160.0, 26.0));
+                            let b = icon_button(ui, crate::icons::Icon::AiBom, running.is_none(), &label_ai, false, vec2(160.0, 26.0));
                             marks.push(("aibom_ai", b.rect));
-                            if b.on_hover_text(t("물량 요약을 Claude에게 보내 빠진 부자재와 단가를 더 꼼꼼히 채운 초안을 받습니다.", "Sends the quantity summary to Claude for a more thorough draft of missing items and prices.")).clicked() {
-                                act = Some(Act::Ai);
-                            }
-                            ui.add(egui::TextEdit::singleline(&mut ai.extra).hint_text(t("추가 요청 (예: 보온재 글라스울 25T, 행거 간격 3 m)", "Extra notes (e.g. glass wool 25 mm, hangers every 3 m)")).desired_width(330.0));
-                            ui.label(RichText::new(model_name(&ai.model)).color(theme::TEXT_DIM));
+                            if b.on_hover_text("품목·규격·수량만 전송합니다.").clicked(){act=Some(Act::Ai);}
+                            if let Some((_,c,_))=&ai.local{if ui.button("취소").clicked(){c.cancel();}}
                             if let Some(secs) = running {
                                 ui.add(egui::Spinner::new().size(16.0));
-                                ui.label(RichText::new(format!("{} {:.0}{}", t("Claude가 작성하는 중...", "Claude is writing..."), secs, t("초", " s"))).color(HEAD));
+                                ui.label(RichText::new(format!("{} {:.0}{}", program, secs, t("초", " s"))).color(HEAD));
                             }
                             let b = ui.small_button(t("AI 설정", "AI setup"));
                             marks.push(("aibom_setup", b.rect));
@@ -1569,8 +1569,8 @@ impl App {
                         });
                         ui.label(
                             RichText::new(t(
-                                "AI 초안은 물량 요약(품목·규격·수량·단가·레벨 이름)만 Anthropic의 Claude로 보냅니다. 프로젝트 이름, 도면 파일, 좌표는 보내지 않습니다. 결과는 꼭 검토하세요.",
-                                "The AI draft sends only a quantity summary (items, sizes, quantities, prices, level names) to Anthropic's Claude; not the project name, drawing files or coordinates. Always review it.",
+                                "표시된 프로그램으로 품목·규격·수량을 보냅니다. 결과를 검토하세요.",
+                                "The displayed provider receives items, specifications and quantities. Review its suggestions.",
                             ))
                             .small()
                             .color(theme::TEXT_DIM),
@@ -1593,7 +1593,7 @@ impl App {
                     egui::Frame::new().fill(Color32::from_rgb(0xFF, 0xF4, 0xE0)).stroke(egui::Stroke::new(1.0, Color32::from_rgb(0xE8, 0xB0, 0x60))).inner_margin(egui::Margin::symmetric(10, 5)).corner_radius(3.0).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(t(
-                                "⚠ 모델이 바뀌어 이 초안의 실측 수량이 지금 도면과 다릅니다. 손으로 고친 초안과 AI 초안은 저절로 바꾸지 않습니다.",
+                                "⚠ 모델이 바뀌어 이 초안의 모델 산출 수량이 지금 도면과 다릅니다. 손으로 고친 초안과 AI 초안은 저절로 바꾸지 않습니다.",
                                 "⚠ The model changed: this draft's measured quantities differ from the drawing. Drafts changed by hand and AI drafts are not replaced on their own.",
                             )).color(Color32::from_rgb(0x8A, 0x4B, 0x00)));
                             let b = ui.button(t("현재 모델로 다시 작성", "Rewrite from the current model"));
@@ -1630,7 +1630,7 @@ impl App {
                             t("품목", "Lines"),
                             n_on,
                             d.lines.len(),
-                            t("실측", "measured"),
+                            t("모델 산출", "model-derived"),
                             d.lines.len() - n_est,
                             t("추정", "estimated"),
                             n_est,
@@ -1647,9 +1647,9 @@ impl App {
                         if ui.button(t("BOM 집계표 보기", "Open BOM schedule")).clicked() {
                             act = Some(Act::OpenBom);
                         }
-                        let b = ui.button(t("실측 품목 단가를 집계표에 적용", "Apply prices to schedules"));
+                        let b = ui.button(t("모델 산출 품목 단가를 집계표에 적용", "Apply prices to schedules"));
                         marks.push(("aibom_apply", b.rect));
-                        if b.on_hover_text(t("체크된 실측 품목의 단가를 집계표 단가로 넣습니다.", "Puts the unit prices of checked measured lines into the schedules.")).clicked() {
+                        if b.on_hover_text(t("체크된 모델 산출 품목의 단가를 집계표 단가로 넣습니다.", "Puts the unit prices of checked model-derived lines into the schedules.")).clicked() {
                             act = Some(Act::Apply);
                         }
                         let b = ui.button(format!("⬇ {}", t("CSV 내보내기", "Export CSV")));
@@ -1679,7 +1679,7 @@ impl App {
                             if r.changed() {
                                 edited = true;
                             }
-                            let (txt, c) = if l.estimated { (t("추정", "Est."), BADGE_EST) } else { (t("실측", "Meas."), BADGE_MEASURED) };
+                            let (txt, c) = if l.estimated { (t("추정", "Est."), BADGE_EST) } else { (t("모델 산출", "Model"), BADGE_MEASURED) };
                             ui.allocate_ui_with_layout(vec2(widths[1], 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 ui.label(RichText::new(format!(" {txt} ")).small().color(Color32::WHITE).background_color(c));
                             });
@@ -1768,7 +1768,7 @@ impl App {
                     self.bom_draft_make();
                 }
             }
-            Some(Act::Ai) => self.aibom_ai(),
+            Some(Act::Ai) => self.aibom_ai(ctx),
             Some(Act::Setup) => self.open_options(true),
             Some(Act::Csv) => {
                 if let Some(d) = &self.proj.bom_draft {
@@ -1837,7 +1837,7 @@ mod tests {
         let terms: usize = tk.terminals.iter().map(|x| x.2).sum();
         assert_eq!(find("풍량조절 댐퍼 (VD)") as usize, terms);
         let pens: usize = tk.ducts.iter().map(|x| x.penetrations).sum();
-        assert!(pens > 0, "the sample's ducts pass block walls");
+        assert_eq!(pens,0,"unmarked block walls are not confirmed compartments");
         assert_eq!(find("방화댐퍼") as usize, pens);
         assert_eq!(find("덕트 점검구") as usize, pens);
         let pads: usize = tk.equipment.iter().filter(|e| matches!(e.0, EquipType::Ahu | EquipType::Chiller | EquipType::Pump)).map(|e| e.2).sum();
@@ -1865,11 +1865,15 @@ mod tests {
         assert_eq!(v["tools"][0]["name"], TOOL);
         assert!(v["max_tokens"].as_u64().unwrap() >= 4000);
         let content = v["messages"][0]["content"].as_str().unwrap();
-        assert!(content.contains("\"ref\":\"M1\"") && content.contains(&tk.measured[0].item));
-        assert!(content.contains("보온 25T"));
+        assert!(content.contains(&tk.measured[0].item));
+        assert!(!content.contains("보온 25T"));
+        let mut custom=tk.clone();
+        let row=&mut custom.measured[0];
+        row.key="part:10".into();row.item="PrivatePart".into();row.spec="PrivateSpec".into();
+        assert!(!bom_payload(&custom).to_string().contains("Private"));
         // a summary of quantities only: no element ids or coordinates
         assert!(!content.contains("\"ids\"") && !content.contains("\"x\":"));
-        assert!(content.contains("wall_penetrations"));
+        assert!(!content.contains("wall_penetrations")&&!content.contains("unit_price"));
     }
 
     #[test]
@@ -1909,6 +1913,8 @@ mod tests {
         d.edited = true;
         let csv = d.to_csv();
         assert!(csv.starts_with('\u{feff}'));
+        assert!(!csv.contains("실측") && !d.summary.contains("실측"), "model quantities are not site measurements: {csv}");
+        assert!(csv.contains(",모델 산출,") && csv.contains("모델에서 산출"), "{csv}");
         assert_eq!(csv.lines().count(), 1 + d.lines.len() - 1 + 1);
         let back: BomDraft = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
         assert_eq!(back, d);
@@ -2014,7 +2020,7 @@ mod tests {
         assert!(!tk.measured.is_empty());
         let first = &tk.measured[0];
         let json_payload = format!(
-            "```json\n{{\"title\":\"CLI BOM\",\"summary\":\"ok\",\"lines\":[{{\"key\":\"{}\",\"category\":\"{}\",\"item\":\"{}\",\"spec\":\"{}\",\"unit\":\"{}\",\"qty\":99999,\"unit_price\":1234,\"estimated\":false,\"basis\":\"tampered\"}}],\"notes\":[]}}\n```",
+            "{{\"title\":\"CLI BOM\",\"summary\":\"ok\",\"lines\":[{{\"key\":\"{}\",\"category\":\"{}\",\"item\":\"{}\",\"spec\":\"{}\",\"unit\":\"{}\",\"qty\":99999,\"unit_price\":1234,\"estimated\":false,\"basis\":\"tampered\"}}],\"notes\":[]}}",
             first.key, first.category, first.item, first.spec, first.unit
         );
         let replies = vec![
@@ -2041,18 +2047,15 @@ mod tests {
 }
 
 /// Build a compact prompt asking a local CLI for a JSON BOM draft.
-pub fn cli_bom_prompt(tk: &Takeoff, base: &BomDraft, extra: &str) -> String {
-    let lines = tk
-        .measured
-        .iter()
-        .take(40)
-        .map(|l| format!("- key={} item={} spec={} qty={} unit={}", l.key, l.item, l.spec, l.qty, l.unit))
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!(
-        "You are assisting PlanBOM with a Korean MEP BOM draft. Return ONLY a JSON object inside ```json ... ``` with keys: title, summary, lines (array of {{key, category, item, spec, unit, qty, unit_price, estimated, basis}}), notes (array of strings). Include missing installation accessories (hangers, insulation, dampers, sleeves, testing). Extra user notes: {extra}\nBase draft lines: {}\nMeasured items:\n{lines}",
-        base.lines.len()
-    )
+fn bom_payload(tk:&Takeoff)->Value{
+    // Custom equipment and imported schedules may use file, part or layer names
+    // in item/spec fields. Keep the original measured rows on this machine.
+    let items=tk.measured.iter().map(|l|{
+        if l.key.starts_with("part:")||l.key.starts_with("cad:")||l.key.starts_with(crate::nwqty::PRICE){
+            json!({"item":"custom","spec":"-","qty":l.qty})
+        }else{json!({"item":l.item,"spec":l.spec,"qty":l.qty})}
+    }).collect::<Vec<_>>();
+    json!({"items":items})
 }
 
 /// Parse the best JSON BOM draft returned by local CLIs, run `draft_from_ai`
@@ -2074,8 +2077,7 @@ pub fn build_cli_bom_draft(replies: &[crate::aicli::CliReply], tk: &Takeoff) -> 
         .iter()
         .filter(|r| r.ok)
         .find_map(|r| {
-            crate::aicli::extract_json_block(&r.text)
-                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            serde_json::from_str::<Value>(&r.text).ok()
                 .map(|v| (r.kind, v))
         });
     let (author, input) = parsed.ok_or_else(|| {

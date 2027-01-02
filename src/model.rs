@@ -234,6 +234,13 @@ pub enum DuctSys {
 
 impl DuctSys {
     pub const ALL: [DuctSys; 3] = [DuctSys::Supply, DuctSys::Return, DuctSys::Exhaust];
+    /// The code written to and read from IFC (stage 5 O4); the variant's name.
+    pub fn code(self) -> &'static str {
+        match self { DuctSys::Supply => "Supply", DuctSys::Return => "Return", DuctSys::Exhaust => "Exhaust" }
+    }
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.code() == code)
+    }
     pub fn name(self) -> &'static str {
         match self {
             DuctSys::Supply => t("공급 공기", "Supply Air"),
@@ -284,6 +291,13 @@ impl PipeSys {
         PipeSys::Sanitary,
         PipeSys::Fire,
     ];
+    /// The code written to and read from IFC (stage 5 O4); the variant's name.
+    pub fn code(self) -> &'static str {
+        match self { PipeSys::HwSupply => "HwSupply", PipeSys::HwReturn => "HwReturn", PipeSys::ColdWater => "ColdWater", PipeSys::HotWater => "HotWater", PipeSys::Sanitary => "Sanitary", PipeSys::Fire => "Fire" }
+    }
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.code() == code)
+    }
     pub fn name(self) -> &'static str {
         match self {
             PipeSys::HwSupply => t("냉온수 공급", "Hydronic Supply"),
@@ -306,6 +320,44 @@ impl PipeSys {
     }
 }
 
+/// System of a cable tray (4C W2): power (the default, every tray of older files) or
+/// communication. Trays of different systems never join; a communication tray feeds no
+/// light or equipment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum TraySys {
+    #[default]
+    Power,
+    Comm,
+}
+
+impl TraySys {
+    pub const ALL: [TraySys; 2] = [TraySys::Power, TraySys::Comm];
+    /// Power is not written to files, so older files are saved byte for byte as before.
+    pub fn is_power(&self) -> bool {
+        *self == TraySys::Power
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            TraySys::Power => t("전력", "Power"),
+            TraySys::Comm => t("통신", "Communication"),
+        }
+    }
+    /// `power` / `comm` (PlanScript `sys=`, MCP).
+    pub fn key(self) -> &'static str {
+        match self {
+            TraySys::Power => "power",
+            TraySys::Comm => "comm",
+        }
+    }
+    pub fn from_key(s: &str) -> Option<TraySys> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "power" => Some(TraySys::Power),
+            "comm" => Some(TraySys::Comm),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum WallType {
     Ext300,
@@ -316,6 +368,13 @@ pub enum WallType {
 
 impl WallType {
     pub const ALL: [WallType; 4] = [WallType::Ext300, WallType::Int200, WallType::Part100, WallType::Parapet];
+    /// The code written to and read from IFC (stage 5 O4); the variant's name.
+    pub fn code(self) -> &'static str {
+        match self { WallType::Ext300 => "Ext300", WallType::Int200 => "Int200", WallType::Part100 => "Part100", WallType::Parapet => "Parapet" }
+    }
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.code() == code)
+    }
     pub fn name(self) -> &'static str {
         match self {
             WallType::Ext300 => t("외벽 - 콘크리트 300mm", "Exterior - Concrete 300mm"),
@@ -347,6 +406,13 @@ pub enum EquipType {
 
 impl EquipType {
     pub const ALL: [EquipType; 5] = [EquipType::Ahu, EquipType::Fcu, EquipType::Fan, EquipType::Pump, EquipType::Chiller];
+    /// The code written to and read from IFC (stage 5 O4); the variant's name.
+    pub fn code(self) -> &'static str {
+        match self { EquipType::Ahu => "Ahu", EquipType::Fcu => "Fcu", EquipType::Fan => "Fan", EquipType::Pump => "Pump", EquipType::Chiller => "Chiller", EquipType::Custom(_) => "Custom" }
+    }
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.code() == code)
+    }
     pub fn name(self) -> &'static str {
         match self {
             EquipType::Ahu => t("공조기 (AHU)", "Air Handling Unit"),
@@ -411,7 +477,15 @@ pub enum Kind {
     Grid { a: P2, b: P2, label: String },
     Duct { a: P2, b: P2, w: f32, h: f32, z: f32, sys: DuctSys },
     Pipe { a: P2, b: P2, dia: f32, z: f32, sys: PipeSys },
-    Tray { a: P2, b: P2, w: f32, h: f32, z: f32 },
+    Tray {
+        a: P2,
+        b: P2,
+        w: f32,
+        h: f32,
+        z: f32,
+        #[serde(default, skip_serializing_if = "TraySys::is_power")]
+        sys: TraySys,
+    },
     Terminal { p: P2, size: f32, flow: f32, z: f32, sys: DuctSys },
     Equip { p: P2, w: f32, d: f32, h: f32, rot: f32, et: EquipType, name: String },
     Sprinkler { p: P2, z: f32 },
@@ -513,6 +587,20 @@ impl Element {
 
     /// Move the element (hosted doors/windows move with their wall instead).
     pub fn translate(&mut self, dv: P2) {
+        if self.note.starts_with("RISER ") {
+            if let (Kind::Duct { a,b,.. } | Kind::Pipe { a,b,.. } | Kind::Tray { a,b,.. }, Some(i)) =
+                (&self.kind, self.note.find("OUT="))
+            {
+                if let Some(endpoint) = crate::mepnet::outer_end(self, *a, *b) {
+                    let out = endpoint + dv;
+                    let len = self.note[i..].find(char::is_whitespace).unwrap_or(self.note.len() - i);
+                    self.note.replace_range(i..i+len, &format!("OUT={:.1},{:.1}", out.x, out.y));
+                    if !self.note.split_whitespace().any(|s| s.starts_with("END=")) {
+                        self.note.push_str(if endpoint == *a { " END=A" } else { " END=B" });
+                    }
+                }
+            }
+        }
         match &mut self.kind {
             Kind::Wall { a, b, .. }
             | Kind::Grid { a, b, .. }
@@ -654,6 +742,8 @@ impl Element {
         let extra = match &self.kind {
             Kind::Duct { sys, .. } | Kind::Terminal { sys, .. } => format!(" ({})", sys.name()),
             Kind::Pipe { sys, .. } => format!(" ({})", sys.name()),
+            // 4C W2: only a communication tray names its system, so power stays as it was
+            Kind::Tray { sys: sys @ TraySys::Comm, .. } => format!(" ({})", sys.name()),
             Kind::Equip { name, .. } | Kind::Panel { name, .. } => format!(" [{}]", name),
             Kind::Room { num, .. } => format!(" {}", num),
             Kind::Grid { label, .. } => format!(" {}", label),
@@ -789,16 +879,21 @@ impl ViewDef {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Project {
     pub name: String,
+    /// Original browser upload name, carried by whole-project history only.
+    #[serde(skip)]
+    pub web_file: Option<String>,
     pub levels: Vec<Level>,
     pub views: Vec<ViewDef>,
     pub elements: Vec<Element>,
     pub next_id: u64,
     /// CAD drawings (DWG/DXF) linked under the plans
     #[serde(default)]
-    pub underlays: Vec<crate::underlay::Underlay>,
+    pub underlays: crate::underlay::Underlays,
     /// Unit prices (KRW) by price key, see `schedule::price_key`
     #[serde(default)]
     pub prices: std::collections::BTreeMap<String, f64>,
+    #[serde(default,skip_serializing_if="std::collections::BTreeSet::is_empty")]
+    pub example_prices:std::collections::BTreeSet<String>,
     /// Parametric parts made in the part modeller
     #[serde(default)]
     pub parts: Vec<crate::parts::PartDef>,
@@ -811,11 +906,114 @@ pub struct Project {
     /// Navisworks models (NWD/NWC) linked into the 3D view and the plans
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub nwlinks: Vec<crate::nwlink::NwLink>,
+    /// Original IFC levels whose height had to be assumed. Import provenance,
+    /// not live level indices: re-export of an unchanged value must say so.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ifc_assumed_heights: Vec<Level>,
+    /// 2f 1: the run record, one row per storey a run made (empty: no run).
+    #[serde(default, skip_serializing_if = "crate::runtable::RunTable::is_empty")]
+    pub run_table: crate::runtable::RunTable,
+    /// Stage 5 O1: this project's IFC GlobalId (22 characters). Every IFC, BCF
+    /// and COBie identifier of the project is made from it, so two projects do
+    /// not share GUIDs. Empty only in a project made in code; the old seeds are
+    /// used then.
+    #[serde(default)]
+    pub guid: String,
+    /// GlobalIds read from an IFC file, by element id, when they differ from
+    /// what `openbim::element_guid` would make. Pruned on load and save; an
+    /// undone delete gets its GUID back because the entry stays until then.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub ifc_guids: std::collections::BTreeMap<u64, String>,
+    /// Stage 5 O8: the COBie contact and site a person entered. Nothing is made up
+    /// when it is empty; the COBie export is then marked incomplete.
+    #[serde(default, skip_serializing_if = "CobieInfo::is_empty")]
+    pub cobie: CobieInfo,
+}
+
+/// Stage 5 O8: what only a person can give for COBie (the Contact row and
+/// Facility.SiteName). The email is personal data: it is written into the COBie
+/// file and the project only, never into run records, messages or summaries.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CobieInfo {
+    pub email: String,
+    pub company: String,
+    pub phone: String,
+    pub category: String,
+    pub site_name: String,
+    /// Also list duct, pipe and tray pieces as components (off: managed assets only;
+    /// the connections between pieces are then left out too).
+    pub include_segments: bool,
+}
+
+impl CobieInfo {
+    pub fn is_empty(&self) -> bool {
+        *self == CobieInfo::default()
+    }
+    /// The email in the form `[^@]+@[^.]+\..+`, trimmed; `None` when it is not.
+    pub fn valid_email(&self) -> Option<&str> {
+        let e = self.email.trim();
+        let (user, host) = e.split_once('@')?;
+        let (name, rest) = host.split_once('.')?;
+        (!user.is_empty() && !name.is_empty() && !rest.is_empty() && !host.contains('@') && !e.chars().any(char::is_whitespace)).then_some(e)
+    }
+}
+
+// 2e 1.1: some storeys by list index, lowest floor first. What a run designs and what
+/// a record scores: the storeys of a run are found by floor height, so they need not be
+/// next to each other in the list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Storeys(pub Vec<usize>);
+
+impl Storeys {
+    pub fn contains(&self, l: &usize) -> bool {
+        self.0.contains(l)
+    }
+    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().copied()
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn lowest(&self) -> Option<usize> {
+        self.0.first().copied()
+    }
+    pub fn top(&self) -> Option<usize> {
+        self.0.last().copied()
+    }
+    /// The storeys of both, each once, in the order of `p`'s floors.
+    pub fn with(&self, o: &Storeys, p: &Project) -> Storeys {
+        let mut v: Vec<usize> = self.0.iter().chain(o.0.iter()).copied().collect();
+        v.sort_by(|&a, &b| p.levels.get(a).map_or(0.0, |l| l.elev).total_cmp(&p.levels.get(b).map_or(0.0, |l| l.elev)).then(a.cmp(&b)));
+        v.dedup();
+        Storeys(v)
+    }
+}
+
+impl From<std::ops::Range<usize>> for Storeys {
+    fn from(r: std::ops::Range<usize>) -> Self {
+        Storeys(r.collect())
+    }
 }
 
 impl Project {
+    /// Stage 5 O1 (5A-1 review A1): a model in use has a project GUID of its own, or two
+    /// different models would give their elements the same GlobalIds. `true` when one was
+    /// made now.
+    pub fn ensure_guid(&mut self) -> bool {
+        if !self.guid.is_empty() {
+            return false;
+        }
+        self.guid = crate::openbim::fresh_project_guid(&self.name);
+        true
+    }
+
     pub fn blank() -> Self {
         let mut p = Project {
+            web_file: None,
             name: t("새 프로젝트", "New Project").to_string(),
             levels: vec![
                 Level { name: t("1층", "Level 1").into(), elev: 0.0, height: 4000.0 },
@@ -824,15 +1022,41 @@ impl Project {
             views: vec![],
             elements: vec![],
             next_id: 1,
-            underlays: vec![],
+            underlays: Default::default(),
             prices: Default::default(),
+            example_prices: Default::default(),
             parts: vec![],
             bom_draft: None,
             cad_qty: vec![],
             nwlinks: vec![],
+            ifc_assumed_heights: Vec::new(),
+            run_table: Default::default(),
+            guid: String::new(),
+            ifc_guids: Default::default(),
+            cobie: Default::default(),
         };
         p.make_default_views();
         p
+    }
+
+    /// Drop the read GlobalIds of elements no longer in the project.
+    pub fn prune_ifc_guids(&mut self) {
+        if self.ifc_guids.is_empty() {
+            return;
+        }
+        let ids: BTreeSet<u64> = self.elements.iter().map(|e| e.id).collect();
+        self.ifc_guids.retain(|id, _| ids.contains(id));
+    }
+
+    /// `f` sees the project as its file holds it (read GlobalIds of removed elements
+    /// left out); the open project keeps them, so undoing a delete after a save
+    /// brings the element back with its GlobalId (5A-1 review B3).
+    pub fn as_saved<R>(&mut self, f: impl FnOnce(&Project) -> R) -> R {
+        let kept = self.ifc_guids.clone();
+        self.prune_ifc_guids();
+        let r = f(self);
+        self.ifc_guids = kept;
+        r
     }
 
     pub fn make_default_views(&mut self) {
@@ -855,6 +1079,384 @@ impl Project {
         for (i, l) in self.levels.clone().iter().enumerate() {
             self.views.push(ViewDef::new(&format!("{} - {}", l.name, t("조정", "Coordination")), i, Discipline::Coord, false, ""));
         }
+    }
+
+    /// Add a storey on top of the highest one, with the plan views the Levels window
+    /// makes (HVAC, architecture, coordination); returns its index. The window, runs and
+    /// SHAFT use this or push_level_at. LEVEL adds a storey without views.
+    pub fn push_level(&mut self, name: String, height: f32) -> usize {
+        let top = self.next_level_elev();
+        self.push_level_at(name, top, height)
+    }
+
+    /// `push_level` at a given floor (2g 1.1: on top of one building of several).
+    pub fn push_level_at(&mut self, name: String, top: f32, height: f32) -> usize {
+        let n = self.levels.len();
+        self.levels.push(Level { name: name.clone(), elev: top, height });
+        for (disc, suffix, sub) in [
+            (Discipline::Mech, " - HVAC".to_string(), "HVAC"),
+            (Discipline::Arch, String::new(), ""),
+            (Discipline::Coord, format!(" - {}", t("조정", "Coordination")), ""),
+        ] {
+            self.views.push(ViewDef::new(&format!("{name}{suffix}"), n, disc, false, sub));
+        }
+        n
+    }
+
+    /// The storeys in floor-height order (equal floors by list order); the saved list
+    /// keeps its own order (2c 2.1).
+    pub fn levels_by_height(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = (0..self.levels.len()).collect();
+        v.sort_by(|&a, &b| self.levels[a].elev.total_cmp(&self.levels[b].elev).then(a.cmp(&b)));
+        v
+    }
+
+    // A spaced "B 1F" is a basement on its own. A parallel A 1F (or a
+    // named tower) distinguishes a building letter from the basement prefix.
+    fn level_mark(&self, l: usize) -> Option<StoreyMark<'_>> {
+        let level = self.levels.get(l)?;
+        let mut m = storey_mark(&level.name)?;
+        if !m.gap.is_empty() && !m.suf.is_empty() && m.pre.len() == 1 && m.pre.is_ascii() {
+            let prefix = m.head.trim_end();
+            let named = prefix.split_whitespace().last().is_some_and(|w|
+                ["tower", "block", "wing", "building"].iter().any(|k| w.eq_ignore_ascii_case(k)));
+            // A counterpart on one storey establishes the letter for this
+            // series, including additional floors of the taller tower.
+            // With staggered towers the overlap can be smaller than half
+            // a floor. Both series must then have another consecutive
+            // storey ascending in number and elevation (unlike B2 to B1).
+            let ascending = |base: &Level, mark: StoreyMark<'_>| self.levels.iter().any(|other| {
+                let Some(next) = storey_mark(&other.name) else { return false };
+                next.head.trim_end() == mark.head.trim_end() && next.pre.eq_ignore_ascii_case(mark.pre)
+                    && next.gap.is_empty() == mark.gap.is_empty() && next.suf.eq_ignore_ascii_case(mark.suf)
+                    && next.n.abs_diff(mark.n) == 1
+                    && next.n.cmp(&mark.n) == other.elev.total_cmp(&base.elev)
+            });
+            let parallel = self.levels.iter().any(|peer| {
+                let Some(x) = storey_mark(&peer.name) else { return false };
+                if x.head.trim_end() != prefix || !x.pre.eq_ignore_ascii_case(m.pre)
+                    || x.gap.is_empty() || !x.suf.eq_ignore_ascii_case(m.suf)
+                    || x.n.cmp(&m.n) != peer.elev.total_cmp(&level.elev) {
+                    return false;
+                }
+                self.levels.iter().any(|other| {
+                    let Some(o) = storey_mark(&other.name) else { return false };
+                    let Some(letter) = o.head.trim_end().strip_prefix(prefix).map(str::trim) else { return false };
+                    let overlap = (peer.elev+peer.height).min(other.elev+other.height) - peer.elev.max(other.elev);
+                    o.pre.is_empty() && o.n == x.n && letter.len() == 1 && letter.as_bytes()[0].is_ascii_alphabetic()
+                        && !letter.eq_ignore_ascii_case(m.pre)
+                        && (overlap >= peer.height.min(other.height)*0.5
+                            || (overlap > 0.0 && ascending(peer,x) && ascending(other,o)))
+                })
+            });
+            if named || parallel {
+                m.head = &level.name[..m.head.len() + m.pre.len() + m.gap.len()];
+                m.pre = "";
+                m.gap = "";
+            }
+        }
+        Some(m)
+    }
+
+    /// 2g 1.1: the building (`동`) a storey's name puts it in: the head of its storey
+    /// mark (`A동` of `A동 2F`), none for a bare `Level 3` or a name without a mark.
+    pub fn storey_head(&self, l: usize) -> Option<String> {
+        let m = self.level_mark(l)?;
+        let mut h = m.head.trim().trim_end_matches(['-', '_']).trim();
+        if m.pre.is_empty() && m.suf.is_empty() {
+            let label = h.split_whitespace().last()?;
+            h = h[..h.len() - label.len()].trim_end();
+        }
+        (!h.is_empty()).then(|| h.to_string())
+    }
+
+    /// 2g 1.1: the storeys by building, each lowest first. Two heads are two buildings
+    /// when storeys overlap by more than half (also exactly half for matching floor numbers) of the shorter storey
+    /// height; a head that overlaps no other (`저층부`) and a storey with no head (a
+    /// shared basement, the roof) belong to every building. One building: one list of all.
+    pub fn storey_columns(&self) -> Vec<Vec<usize>> {
+        let order = self.levels_by_height();
+        let heads: Vec<Option<String>> = (0..self.levels.len()).map(|i| self.storey_head(i)).collect();
+        let span = |i: usize| (self.levels[i].elev, self.levels[i].elev + self.levels[i].height.max(1.0));
+        let mut apart: Vec<String> = Vec::new();
+        for &i in &order {
+            let Some(hi) = &heads[i] else { continue };
+            for &j in &order {
+                let Some(hj) = &heads[j] else { continue };
+                if hi == hj {
+                    continue;
+                }
+                let ((a0, a1), (b0, b1)) = (span(i), span(j));
+                let over = a1.min(b1) - a0.max(b0);
+                let half = 0.5 * self.levels[i].height.max(1.0).min(self.levels[j].height.max(1.0));
+                let matching = over == half && self.level_mark(i).zip(self.level_mark(j)).is_some_and(|(a,b)| a.n == b.n);
+                if (over > half || matching) && !apart.contains(hi) {
+                    apart.push(hi.clone());
+                }
+            }
+        }
+        if apart.is_empty() {
+            return vec![order];
+        }
+        apart
+            .iter()
+            .map(|h| order.iter().copied().filter(|&i| heads[i].as_ref().is_none_or(|x| x == h || !apart.contains(x))).collect())
+            .collect()
+    }
+
+    /// 2g 1.1: the storeys just above (`up`) or below `l` in each building it is in;
+    /// one storey when the way is clear, two or more when the buildings (or two storeys
+    /// on one floor that names cannot tell apart) give different ones.
+    pub fn storeys_next(&self, l: usize, up: bool) -> Vec<usize> {
+        let Some(z) = self.levels.get(l).map(|x| x.elev) else { return Vec::new() };
+        let mut out: Vec<usize> = Vec::new();
+        for col in self.storey_columns().iter().filter(|c| c.contains(&l)) {
+            let past: Vec<usize> = if up {
+                col.iter().copied().filter(|&x| self.levels[x].elev > z + 1.0).collect()
+            } else {
+                col.iter().rev().copied().filter(|&x| self.levels[x].elev < z - 1.0).collect()
+            };
+            let Some(&first) = past.first() else { continue };
+            let zf = self.levels[first].elev;
+            for x in past.into_iter().filter(|&x| (self.levels[x].elev - zf).abs() <= 1.0) {
+                if !out.contains(&x) {
+                    out.push(x);
+                }
+            }
+        }
+        out.sort_by(|&a, &b| self.levels[a].elev.total_cmp(&self.levels[b].elev).then(a.cmp(&b)));
+        out
+    }
+
+    /// 2g 1.2: what a command says when the storey above or below `l` is not one:
+    /// `지하1층 위층이 A동 1F와 B동 1F로 둘입니다. 동마다 따로 실행하세요`.
+    pub fn next_storey_problem(&self, l: usize, up: bool) -> Option<String> {
+        let n = self.storeys_next(l, up);
+        (n.len() > 1).then(|| {
+            let names: Vec<String> = n.iter().map(|&x| self.level_name(x)).collect();
+            if self.storey_columns().len() == 1 {
+                return format!("{}에서 같은 높이의 층이 여러 개입니다 ({}). 층 번호를 지정하세요", self.level_name(l), names.join(", "));
+            }
+            let how = if n.len() == 2 { "둘" } else { "여럿" };
+            format!("{} {}층이 {}로 {how}입니다. 동마다 따로 실행하세요", self.level_name(l), if up { "위" } else { "아래" }, names.join("와 "))
+        })
+    }
+
+    /// The storey just below `l` by floor height in its building (2c 2.1, 2g 1.1); 2e
+    /// 1.1: a floor within 1 mm of `l`'s is neither above nor below it. None also when
+    /// there are two (`next_storey_problem`).
+    pub fn level_below(&self, l: usize) -> Option<usize> {
+        let n = self.storeys_next(l, false);
+        (n.len() == 1).then(|| n[0])
+    }
+
+    /// The storey just above `l` in its building (2c 2.1, 2e 1.1, 2g 1.1).
+    pub fn level_above(&self, l: usize) -> Option<usize> {
+        let n = self.storeys_next(l, true);
+        (n.len() == 1).then(|| n[0])
+    }
+
+    /// 2e 1.1: `from` and the storeys above it in its building, `n` in all at most
+    /// (fewer when the model has fewer, or where the way up is not one), lowest first.
+    pub fn storeys_up(&self, from: usize, n: usize) -> Storeys {
+        let mut v = Vec::new();
+        let mut at = (from < self.levels.len()).then_some(from);
+        // A shared landing does not erase a known starting tower.
+        let cols = self.storey_columns();
+        while let Some(l) = at.filter(|_| v.len() < n) {
+            v.push(l);
+            let next: Vec<_> = self.storeys_next(l,true).into_iter().filter(|x|
+                cols.iter().any(|c| c.contains(&from) && c.contains(x))).collect();
+            at = (next.len() == 1).then(||next[0]);
+        }
+        Storeys(v)
+    }
+
+    /// 2e 1.1, 2g 1.1: the storeys whose floors lie from `a`'s floor to `b`'s (either
+    /// order) in the building that has both, lowest first; storeys on one floor with `a`
+    /// or `b` count once, by `a` or `b`. Two storeys of no one building: the two.
+    pub fn storeys_between(&self, a: usize, b: usize) -> Storeys {
+        let (Some(za), Some(zb)) = (self.levels.get(a).map(|l| l.elev), self.levels.get(b).map(|l| l.elev)) else {
+            return Storeys::default();
+        };
+        let (lo, hi) = if za <= zb { (a, b) } else { (b, a) };
+        let (zlo, zhi) = (za.min(zb), za.max(zb));
+        let cols = self.storey_columns();
+        let Some(col) = cols.iter().find(|c| c.contains(&a) && c.contains(&b)) else {
+            let mut v = vec![lo, hi];
+            v.dedup();
+            return Storeys(v);
+        };
+        let mut v = vec![lo];
+        for &x in col {
+            let z = self.levels[x].elev;
+            if z <= zlo + 1.0 || z > zhi + 1.0 {
+                continue;
+            }
+            let x = if (z - zhi).abs() <= 1.0 { hi } else { x };
+            if v.iter().any(|&y| (self.levels[y].elev - self.levels[x].elev).abs() <= 1.0) {
+                continue;
+            }
+            v.push(x);
+        }
+        if !v.contains(&hi) {
+            v.push(hi);
+        }
+        Storeys(v)
+    }
+
+    /// 2g 1.1: where a storey on top of `l`'s building goes, and its name: the top
+    /// storey of that building plus its height, the next name from that storey.
+    pub fn next_level_in(&self, l: usize) -> (f32, String) {
+        let cols = self.storey_columns();
+        let Some(col) = cols.iter().find(|c| c.contains(&l)).filter(|_| cols.len() > 1) else {
+            return (self.next_level_elev(), self.next_level_name());
+        };
+        let top = *col.last().unwrap_or(&l);
+        let t = &self.levels[top];
+        (t.elev + t.height, self.next_name_from(top))
+    }
+
+    /// The names of storeys `a` to `b` for a note or a reply: `1F`, or `1F~3F`.
+    pub fn span_name(&self, s: &Storeys) -> String {
+        match (s.lowest(), s.top()) {
+            (Some(a), Some(b)) if a != b => format!("{}~{}", self.level_name(a), self.level_name(b)),
+            (Some(a), _) => self.level_name(a),
+            _ => String::new(),
+        }
+    }
+
+    /// Where a new storey on top goes: the highest floor plus its storey height; 0 when
+    /// there is no storey (2c 2.3).
+    pub fn next_level_elev(&self) -> f32 {
+        self.levels_by_height().last().map_or(0.0, |&i| self.levels[i].elev + self.levels[i].height)
+    }
+
+    /// The name of a new storey on top (2c 2.3): the top storey's name with the next
+    /// number (`3F` -> `4F`, `3층` -> `4층`, `L3` -> `L4`); above basements
+    /// `B2`, `B1`, then `1F`; any other name: the storeys at or above 0 plus one and
+    /// `F`. Names already used are skipped.
+    pub fn next_level_name(&self) -> String {
+        match self.levels_by_height().last() {
+            Some(&top) => self.next_name_from(top),
+            None => "1F".to_string(),
+        }
+    }
+
+    /// The name of a storey on top of `top` (2c 2.3, 2e 1.2, 2g 2.1: the spacing of the
+    /// name is kept, `지하 1층` -> `1층`, `A동 지하 1층` -> `A동 1층`).
+    pub fn next_name_from(&self, top_l: usize) -> String {
+        let used = |s: &str| self.levels.iter().any(|l| l.name.eq_ignore_ascii_case(s));
+        let pick = |pre: &str, mut n: u32, suf: &str| {
+            while used(&format!("{pre}{n}{suf}")) {
+                n += 1;
+            }
+            format!("{pre}{n}{suf}")
+        };
+        if top_l >= self.levels.len() { return pick("", 1, "F"); }
+        // 2e 1.2: from the top storey's mark, its building name kept (`101동 2F` ->
+        // `101동 3F`); above the lowest basement number comes the first storey
+        if let Some(m) = self.level_mark(top_l) {
+            let head = m.head;
+            let gap = m.gap;
+            if m.basement() {
+                if m.n > 1 && !used(&format!("{head}{}{gap}{}{}", m.pre, m.n - 1, m.suf)) {
+                    return format!("{head}{}{gap}{}{}", m.pre, m.n - 1, m.suf);
+                }
+                let first = if m.pre == "지하" { "층" } else { "F" };
+                return pick(head, 1, first);
+            }
+            return pick(&format!("{head}{}{gap}", m.pre), m.n + 1, m.suf);
+        }
+        let above = self.levels.iter().filter(|l| l.elev >= -0.5).count() as u32;
+        pick("", above + 1, "F")
+    }
+
+    /// What room numbers on storey `l` start with (2c 2.3, 2e 1.2, 2g 2.2).
+    pub fn storey_tag(&self, l: usize) -> String {
+        self.storey_tags().get(l).cloned().unwrap_or_else(|| (l + 1).to_string())
+    }
+
+    /// 2g 2.2: the tags of all storeys, made at once so that no two are the same. A
+    /// storey mark gives `B1`, `PH1` or `2`; two storeys with one mark take their
+    /// building names (`A-1`), else their order. A storey without a number: an English
+    /// name of three letters or fewer as it is (`G01`), `RF` for a roof or penthouse,
+    /// its place above ground by height when no other storey has that tag, else the tag
+    /// of the storey below with `M` (`1M`, then `1M2`; `0M` with none below).
+    pub fn storey_tags(&self) -> Vec<String> {
+        let order = self.levels_by_height();
+        let own = |i: usize| -> Option<(String, String)> {
+            let m = self.level_mark(i)?;
+            let tag = if m.basement() {
+                format!("B{}", m.n)
+            } else if m.special() {
+                format!("{}{}", m.pre.to_ascii_uppercase(), m.n)
+            } else {
+                m.n.to_string()
+            };
+            Some((tag, self.storey_head(i).unwrap_or_default()))
+        };
+        let mut tags: Vec<Option<String>> = vec![None; self.levels.len()];
+        let marks: Vec<Option<(String, String)>> = (0..self.levels.len()).map(own).collect();
+        for &l in &order {
+            let Some((tag, head)) = &marks[l] else { continue };
+            let same: Vec<(usize, &String)> = order.iter().filter_map(|&i| marks[i].as_ref().filter(|(t, _)| t == tag).map(|(_, h)| (i, h))).collect();
+            tags[l] = Some(if same.len() <= 1 {
+                tag.clone()
+            } else {
+                let heads: std::collections::BTreeSet<&str> = same.iter().map(|(_, h)| h.as_str()).collect();
+                if !head.is_empty() && heads.len() == same.len() {
+                    format!("{head}-{tag}")
+                } else {
+                    let k = same.iter().position(|(i, _)| *i == l).unwrap_or(0);
+                    if k == 0 { tag.clone() } else { format!("{tag}-{}", k + 1) }
+                }
+            });
+        }
+        let ground = order.iter().filter(|&&i| self.levels[i].elev < -0.5).count();
+        for (p, &l) in order.iter().enumerate() {
+            if tags[l].is_some() {
+                continue;
+            }
+            let name = self.levels[l].name.trim();
+            let taken = |t: &str, tags: &[Option<String>]| tags.iter().flatten().any(|x| x == t);
+            let tag = if !name.is_empty() && name.len() <= 3 && name.chars().all(|c| c.is_ascii_alphanumeric()) && !taken(name, &tags) {
+                name.to_string()
+            } else if (name.contains("옥상") || name.contains("옥탑") || name.eq_ignore_ascii_case("roof")) && !taken("RF", &tags) {
+                "RF".to_string()
+            } else {
+                let by_place = if p >= ground { (p - ground + 1).to_string() } else { format!("B{}", ground - p) };
+                // the place number must not be the tag of any other storey, those not made yet included
+                let other_marks = marks.iter().enumerate().any(|(i, m)| i != l && m.as_ref().is_some_and(|(t, _)| *t == by_place));
+                if !taken(&by_place, &tags) && !other_marks {
+                    by_place
+                } else {
+                    let below = if p == 0 { "0".to_string() } else { tags[order[p - 1]].clone().unwrap_or_else(|| "0".to_string()) };
+                    let mut k = 1;
+                    loop {
+                        let t = if k == 1 { format!("{below}M") } else { format!("{below}M{k}") };
+                        if !taken(&t, &tags) {
+                            break t;
+                        }
+                        k += 1;
+                    }
+                }
+            };
+            tags[l] = Some(tag);
+        }
+        // the whole list differs: anything still twice gets its order by height
+        let mut out: Vec<String> = tags.into_iter().map(|t| t.unwrap_or_default()).collect();
+        for &l in &order {
+            let dup = order.iter().take_while(|&&i| i != l).filter(|&&i| out[i] == out[l]).count();
+            if dup > 0 {
+                let mut k = dup + 1;
+                while out.contains(&format!("{}-{k}", out[l])) {
+                    k += 1;
+                }
+                out[l] = format!("{}-{k}", out[l]);
+            }
+        }
+        out
     }
 
     pub fn new_id(&mut self) -> u64 {
@@ -881,6 +1483,13 @@ impl Project {
         self.elements.iter_mut().find(|e| e.id == id)
     }
 
+    pub fn check_opening(&self,host:u64,d:f32,w:f32)->Result<(),String>{
+        let Some(Kind::Wall{a,b,..})=self.get(host).map(|e|&e.kind) else{return Err(format!("host #{host}: 벽 번호가 필요합니다."));};
+        let (low,high)=(w/2.,(*b-*a).len()-w/2.);
+        if !(w>0. && d>=low && d<=high){return Err(format!("문 또는 창의 중심 거리 d={d}: 허용 범위 {low}~{high} mm"));}
+        Ok(())
+    }
+
     /// Centre, direction and thickness of a hosted opening.
     pub fn host_frame(&self, host: u64, d: f32) -> Option<(P2, P2, f32, f32)> {
         let w = self.get(host)?;
@@ -902,6 +1511,7 @@ impl Project {
                 }
             }
         }
+        crate::mepnet::remember_removed_peers(self, &all);
         self.elements.retain(|e| !all.contains(&e.id));
     }
 
@@ -1004,7 +1614,7 @@ pub struct Joins {
     pub open_ends: Vec<(u64, P2)>,
 }
 
-const JOIN_TOL: f32 = 2.0;
+pub(crate) const JOIN_TOL: f32 = 2.0;
 
 fn size_label(e: &Element) -> String {
     match &e.kind {
@@ -1015,10 +1625,17 @@ fn size_label(e: &Element) -> String {
     }
 }
 
+/// 4C W2: a communication tray joins only communication trays (its own group, after
+/// the power group of the same level, so a model without one groups as before).
+fn join_comm(e: &Element) -> bool {
+    matches!(e.kind, Kind::Tray { sys: TraySys::Comm, .. })
+}
+
 fn sys_label(e: &Element) -> String {
     match &e.kind {
         Kind::Duct { sys, .. } => sys.name().to_string(),
         Kind::Pipe { sys, .. } => sys.name().to_string(),
+        Kind::Tray { sys: TraySys::Comm, .. } => t("통신", "Communication").to_string(),
         Kind::Tray { .. } => t("전기", "Electrical").to_string(),
         _ => String::new(),
     }
@@ -1175,11 +1792,11 @@ fn around(p: P2, r: f32) -> (P2, P2) {
 pub fn compute_joins(proj: &Project) -> Joins {
     let mut out = Joins::default();
     // line elements by (level, category), in a fixed order
-    let mut groups: std::collections::BTreeMap<(usize, Cat), Vec<usize>> = Default::default();
+    let mut groups: std::collections::BTreeMap<(usize, Cat, bool), Vec<usize>> = Default::default();
     for (i, e) in proj.elements.iter().enumerate() {
         let c = e.cat();
         if matches!(c, Cat::Wall | Cat::Duct | Cat::Pipe | Cat::Tray) && e.ends().is_some() {
-            groups.entry((e.level, c)).or_default().push(i);
+            groups.entry((e.level, c, join_comm(e))).or_default().push(i);
         }
     }
     // point elements that terminate ducts/pipes (terminals, equipment), by level
@@ -1198,7 +1815,7 @@ pub fn compute_joins(proj: &Project) -> Joins {
     let term_grids: HashMap<usize, BoxGrid> = terminators.iter().map(|(l, ts)| (*l, BoxGrid::new(&ts.iter().map(|(p, r)| around(*p, r.max(0.0) + 1.0)).collect::<Vec<_>>()))).collect();
     let mut near: Vec<u32> = vec![];
 
-    for ((level, cat), idxs) in &groups {
+    for ((level, cat, _), idxs) in &groups {
         // nodes for fittings: (point, list of (element idx, is_end, dir out))
         struct Node {
             p: P2,
@@ -1367,11 +1984,11 @@ pub fn compute_joins(proj: &Project) -> Joins {
 fn compute_joins_slow(proj: &Project) -> Joins {
     let mut out = Joins::default();
     // group line elements by (level, category)
-    let mut groups: HashMap<(usize, Cat), Vec<usize>> = HashMap::new();
+    let mut groups: HashMap<(usize, Cat, bool), Vec<usize>> = HashMap::new();
     for (i, e) in proj.elements.iter().enumerate() {
         let c = e.cat();
         if matches!(c, Cat::Wall | Cat::Duct | Cat::Pipe | Cat::Tray) {
-            groups.entry((e.level, c)).or_default().push(i);
+            groups.entry((e.level, c, join_comm(e))).or_default().push(i);
         }
     }
     // point elements that terminate ducts/pipes (terminals, equipment)
@@ -1387,7 +2004,7 @@ fn compute_joins_slow(proj: &Project) -> Joins {
         }
     }
 
-    for ((level, cat), idxs) in &groups {
+    for ((level, cat, _), idxs) in &groups {
         // nodes for fittings: (point, list of (element idx, is_end, dir out))
         struct Node {
             p: P2,
@@ -1588,7 +2205,7 @@ mod tests {
             match (r.roll() * 4.0) as u32 {
                 0 => p.add(lv, Kind::Duct { a, b, w, h: 200.0, z: 2800.0, sys: DuctSys::Supply }),
                 1 => p.add(lv, Kind::Pipe { a, b, dia: w * 0.25, z: 2600.0, sys: PipeSys::ColdWater }),
-                2 => p.add(lv, Kind::Tray { a, b, w, h: 100.0, z: 3000.0 }),
+                2 => p.add(lv, Kind::Tray { a, b, w, h: 100.0, z: 3000.0, sys: crate::model::TraySys::Power }),
                 _ => p.add(lv, Kind::Wall { a, b, t: w, h: 3000.0, wt: WallType::Int200 }),
             };
             if r.roll() < 0.2 {
@@ -1632,4 +2249,326 @@ mod tests {
         assert_eq!(j.ext.len(), 20_000);
         assert!(took < 2.0, "{took} s");
     }
+}
+
+/// One undo step: the elements (most edits), or the whole project and its file path
+/// (a new model, an IFC, a file through MCP).
+#[derive(Clone, Debug)]
+pub enum UndoEntry {
+    Quantity(Box<crate::cadqty::QuantityEdit>),
+    Elements(Vec<Element>, u64),
+    /// The project, its file path and the run record kept with it (item 2).
+    Whole(Box<Project>, Option<std::path::PathBuf>, Option<std::sync::Arc<crate::autobim::RunRecord>>),
+    /// Elements, storeys and the run record: a change that added, removed or changed a
+    /// level (3, commands-15; 2c 3.1), a run on the current model, a deleted part. Undo
+    /// leaves everything else as it is; what is on a storey goes and comes with it.
+    Model(Box<ModelSnap>),
+}
+
+/// What a `Model` undo entry keeps (2c 3.1).
+#[derive(Clone, Debug)]
+pub struct ModelSnap {
+    pub elements: Vec<Element>,
+    pub levels: Vec<Level>,
+    pub next_id: u64,
+    /// Which views there are; of these and the next two only what is on a storey the
+    /// other side does not have is put back (`ModelSnap::swap`).
+    pub views: Vec<ViewDef>,
+    pub underlays: crate::underlay::Underlays,
+    pub cad_qty: Vec<crate::cadqty::CadQty>,
+    pub run: Option<std::sync::Arc<crate::autobim::RunRecord>>,
+    /// 2f 1: the run table goes with the storeys.
+    pub table: crate::runtable::RunTable,
+    /// Where the change adds or removes storeys (`LevelMap::at`; on top unless said).
+    pub at: usize,
+    /// Drawings and parts the change itself puts in or takes out.
+    pub own: crate::undo::Own,
+}
+
+/// The state kept outside the project that a `Model` entry swaps with it.
+pub struct UndoSide<'a> {
+    pub cur_view: &'a mut usize,
+    pub run: &'a mut Option<std::sync::Arc<crate::autobim::RunRecord>>,
+}
+
+impl ModelSnap {
+    /// The model part of `p` and the run record, before a change that adds storeys on
+    /// top or none (`at` says where otherwise).
+    pub fn of(p: &Project, run: Option<std::sync::Arc<crate::autobim::RunRecord>>) -> ModelSnap {
+        ModelSnap { elements: p.elements.clone(), levels: p.levels.clone(), next_id: p.next_id, views: p.views.clone(), underlays: p.underlays.clone(), cad_qty: p.cad_qty.clone(), run, table: p.run_table.clone(), at: p.levels.len(), own: Default::default() }
+    }
+}
+
+impl Project {
+    /// Take the model part of `from` (elements, storeys, next id) and keep this
+    /// project's views and settings; views of storeys this project did not have are
+    /// added (2c 3.1, 4.2), and the drawings the run linked: those after the `had` it
+    /// started with (undo-1). Returns the step that undoes it; `run`: the record kept so far.
+    pub fn take_model(&mut self, mut from: Project, had: usize, run: Option<std::sync::Arc<crate::autobim::RunRecord>>) -> UndoEntry {
+        let mut undo = ModelSnap::of(self, run);
+        let start = had.min(from.underlays.len());
+        let new = from.underlays.split_off(start);
+        undo.own.underlays = (self.underlays.len()..).zip(new.iter().cloned()).collect();
+        for link in &new {
+            // A third same-name link cannot change an already ambiguous source.
+            // Freezing it to zero here would outlive model undo and make the
+            // unchanged original file look different on reopen, dropping redo.
+            let mut matches = self.underlays.iter().filter(|u| u.name == link.name && u.level == link.level);
+            if matches.nth(1).is_none() {
+                self.bind_old_quantities(&link.name, link.level);
+            }
+        }
+        undo.capture_run_ids(self);
+        self.underlays.extend(new);
+        let old = self.levels.len();
+        let added: Vec<ViewDef> = from.views.into_iter().filter(|v| v.level >= old).collect();
+        self.elements = from.elements;
+        self.levels = from.levels;
+        self.next_id = from.next_id;
+        self.run_table = from.run_table;
+        self.views.extend(added);
+        let n = self.levels.len();
+        self.views.retain(|v| v.level < n);
+        if self.views.is_empty() {
+            self.make_default_views();
+        }
+        UndoEntry::Model(Box::new(undo))
+    }
+
+    /// Remove storey `i`; everything else that names a storey by number moves with
+    /// `Project::renumber` (2c 3.2). The run record is the caller's
+    /// (`RunRecord::without_level`).
+    pub fn remove_level(&mut self, i: usize) {
+        if i >= self.levels.len() {
+            return;
+        }
+        self.renumber(&crate::undo::LevelMap::removed(self.levels.len(), i));
+        self.levels.remove(i);
+        if self.views.is_empty() && !self.levels.is_empty() {
+            self.make_default_views();
+        }
+    }
+
+    /// Elements, storeys and prices are the same (what a `현재 모델` run must start
+    /// from, 2c 4.2).
+    pub fn same_model(&self, other: &Project) -> bool {
+        let j = |p: &Project| serde_json::to_string(&(&p.elements, &p.levels, &p.prices, &p.run_table)).ok();
+        j(self) == j(other)
+    }
+}
+
+/// 2e 1.2: the storey mark at the end of a storey name: `3F`, `3층`, `L3`, `B1`,
+/// `B1F`, `BF1`, `P1`, `지하1층`, `PH1`, `R1`, `M2`, `옥탑1층`, or a bare number
+/// after `Level`/`Floor` or alone. `head` is what comes before it (a building name).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StoreyMark<'a> {
+    pub head: &'a str,
+    pub pre: &'a str,
+    /// 2g 2.1: the spaces between `pre` and the number (`지하 1층`)
+    pub gap: &'a str,
+    pub n: u32,
+    pub suf: &'a str,
+}
+
+impl StoreyMark<'_> {
+    /// Below ground: `B`, `BF`, `P` or `지하`.
+    pub fn basement(&self) -> bool {
+        ["B", "BF", "P", "지하"].iter().any(|p| self.pre.eq_ignore_ascii_case(p))
+    }
+    /// Penthouse, roof or mezzanine: the letters stay on the number (`PH101`, `M201`).
+    pub fn special(&self) -> bool {
+        ["PH", "R", "M", "옥탑", "중"].iter().any(|p| self.pre.eq_ignore_ascii_case(p))
+    }
+}
+
+pub fn storey_mark(name: &str) -> Option<StoreyMark<'_>> {
+    let t = name.trim_end();
+    let e = t.rfind(|c: char| c.is_ascii_digit())? + 1;
+    let suf = &t[e..];
+    if !["", "F", "f", "층", "FL", "fl"].contains(&suf) {
+        return None;
+    }
+    let s = t[..e].rfind(|c: char| !c.is_ascii_digit()).map_or(0, |k| k + t[k..].chars().next().map_or(1, char::len_utf8));
+    let n: u32 = t[s..e].parse().ok()?;
+    let whole = &t[..s];
+    // the longest known prefix right before the number, not glued to another word; 2g
+    // 2.1: spaces between it and the number are skipped (`지하 2층`, `B 1F`)
+    let find = |before: &str| {
+        ["지하", "옥탑", "중", "PH", "BF", "B", "P", "R", "M", "L"]
+            .into_iter()
+            .find(|p| before.len() >= p.len() && before.is_char_boundary(before.len() - p.len()) && before[before.len() - p.len()..].eq_ignore_ascii_case(p) && before[..before.len() - p.len()].chars().last().is_none_or(|c| !c.is_ascii_alphanumeric()))
+            .map(|p| before.len() - p.len())
+    };
+    let trimmed = whole.trim_end();
+    let (before, gap) = match find(whole) {
+        Some(_) => (whole, ""),
+        None if trimmed.len() < whole.len() && find(trimmed).is_some() => (trimmed, &whole[trimmed.len()..]),
+        None => (whole, ""),
+    };
+    let pre = find(before).map_or("", |k| &before[k..]);
+    let head = &before[..before.len() - pre.len()];
+    if pre.is_empty() && suf.is_empty() {
+        // a bare number: alone or after Level / Floor
+        let w = head.trim_end();
+        let word = w.rsplit(|c: char| c.is_whitespace()).next().unwrap_or("");
+        if !(w.is_empty() || ["level", "floor", "storey", "lv"].contains(&word.to_ascii_lowercase().as_str())) || (!w.is_empty() && w.len() == head.len()) {
+            return None;
+        }
+    } else if pre.is_empty() && head.chars().last().is_some_and(|c| c.is_ascii_alphabetic()) {
+        // `Zone3F`: a word with a number in it, not a mark
+        return None;
+    }
+    Some(StoreyMark { head, pre, gap, n, suf })
+}
+
+/// Name, height and storey height of every level.
+fn level_keys(p: &Project) -> Vec<(String, u32, u32)> {
+    p.levels.iter().map(|l| (l.name.clone(), l.elev.to_bits(), l.height.to_bits())).collect()
+}
+
+impl UndoEntry {
+    /// The entry that undoes going from `before` to `after`: the elements, with the
+    /// storeys and the run record when a level was added or changed; `None` when nothing
+    /// changed. (The view shown is no part of a step any more; `planscript.rs` still
+    /// gives it.)
+    pub fn for_change(before: &Project, after: &Project, elements_changed: bool, _cur_view: usize, run: Option<std::sync::Arc<crate::autobim::RunRecord>>) -> Option<UndoEntry> {
+        if level_keys(before) != level_keys(after) || before.views.len() != after.views.len() || before.run_table != after.run_table {
+            Some(UndoEntry::Model(Box::new(ModelSnap::of(before, run))))
+        } else if elements_changed {
+            Some(UndoEntry::Elements(before.elements.clone(), before.next_id))
+        } else {
+            None
+        }
+    }
+
+    /// Put the saved elements (and storeys, what is on them and the run record) into
+    /// `proj` and `side` and return the entry that redoes it. A `Whole` entry swaps
+    /// the whole project (its path and record are the caller's).
+    pub(crate) fn try_swap_into(self, proj: &mut Project, side: UndoSide) -> Result<UndoEntry, UndoEntry> {
+        Ok(match self {
+            UndoEntry::Elements(els, nid) => {
+                let cur = std::mem::replace(&mut proj.elements, els);
+                let back = UndoEntry::Elements(cur, proj.next_id);
+                proj.next_id = nid;
+                back
+            }
+            UndoEntry::Quantity(mut e) => {
+                if !e.swap(proj) { return Err(UndoEntry::Quantity(e)); }
+                UndoEntry::Quantity(e)
+            }
+            UndoEntry::Model(s) => UndoEntry::Model(Box::new(s.swap(proj, side))),
+            UndoEntry::Whole(p, f, r) => {
+                let cur = std::mem::replace(proj, *p);
+                UndoEntry::Whole(Box::new(cur), f, r)
+            }
+        })
+    }
+
+    #[cfg(test)]
+    pub fn swap_into(self, proj: &mut Project, side: UndoSide) -> UndoEntry {
+        self.try_swap_into(proj, side).expect("test model step must be applicable")
+    }
+}
+
+/// `v` clamped to `lo..=hi`; when the range is empty (`lo > hi`, a part smaller than
+/// its margins) the middle of the two, so it never panics like `f32::clamp`.
+/// A CSV text cell: quoted (inner quotes doubled) when it holds a comma, quote or line
+/// break, so every row keeps the header's column count (deliverables-8).
+pub fn csv_text(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Stage 5 O12: every CSV file a person opens is made here. It starts with
+/// U+FEFF so a spreadsheet reads it as UTF-8; each cell is written by
+/// [`csv_text`] (quoted when it holds a comma, quote or line break); each row
+/// ends with a line feed. Rows may be shorter than the header (a sheet with
+/// sections); callers keep the header's width where the file is one table.
+pub fn csv_file(headers: &[&str], rows: &[Vec<String>]) -> String {
+    let mut out = String::from('\u{FEFF}');
+    out.push_str(&headers.iter().map(|h| csv_text(h)).collect::<Vec<_>>().join(","));
+    out.push('\n');
+    for r in rows {
+        out.push_str(&r.iter().map(|c| csv_text(c)).collect::<Vec<_>>().join(","));
+        out.push('\n');
+    }
+    out
+}
+
+/// The records of CSV text made of [`csv_text`] cells (quotes, doubled quotes
+/// and line breaks in quotes), for writers whose rows are formatted as text
+/// before [`csv_file`] writes the file. A leading U+FEFF is skipped.
+pub fn csv_records(text: &str) -> Vec<Vec<String>> {
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let mut out = vec![];
+    let mut row: Vec<String> = vec![];
+    let mut cell = String::new();
+    let mut quoted = false;
+    let mut chars = text.chars().peekable();
+    let mut any = false;
+    while let Some(c) = chars.next() {
+        match (quoted, c) {
+            (true, '"') if chars.peek() == Some(&'"') => {
+                cell.push('"');
+                chars.next();
+            }
+            (true, '"') => quoted = false,
+            (true, _) => cell.push(c),
+            (false, '"') if cell.is_empty() => quoted = true,
+            (false, ',') => {
+                row.push(std::mem::take(&mut cell));
+                any = true;
+            }
+            (false, '\n') => {
+                if any || !cell.is_empty() {
+                    row.push(std::mem::take(&mut cell));
+                }
+                out.push(std::mem::take(&mut row));
+                any = false;
+            }
+            (false, _) => cell.push(c),
+        }
+    }
+    if any || !cell.is_empty() {
+        row.push(cell);
+        out.push(row);
+    }
+    out
+}
+
+pub fn clamp_mid(v: f32, lo: f32, hi: f32) -> f32 {
+    if lo > hi {
+        (lo + hi) * 0.5
+    } else {
+        v.max(lo).min(hi)
+    }
+}
+
+/// Common file boundary for the editor, MCP, CLI and revisions.
+pub const RUN_WARNING:&str="실행 기록을 읽지 못함. 다른 이름으로 저장하세요.";
+pub fn read_project(bytes: &[u8]) -> Result<Project,String>{
+    let (p,lost)=read_project_report(bytes)?;
+    if lost {eprintln!("{RUN_WARNING}");}
+    Ok(p)
+}
+pub fn read_project_report(bytes:&[u8])->Result<(Project,bool),String>{
+    let bytes=bytes.strip_prefix(&[239,187,191]).unwrap_or(bytes);
+    let (p,lost)=match serde_json::from_slice(bytes){
+        Ok(p)=>(p,false),
+        Err(e)=>{
+            let mut v:serde_json::Value=serde_json::from_slice(bytes).map_err(|_|e.to_string())?;
+            let table=v.as_object_mut().and_then(|o|o.remove("run_table")).ok_or_else(||e.to_string())?;
+            if serde_json::from_value::<crate::runtable::RunTable>(table).is_ok(){return Err(e.to_string());}
+            (serde_json::from_value(v).map_err(|_|e.to_string())?,true)
+        }
+    };
+    let mut p:Project=p;
+    // Stage 5 O1: a file saved before the project GUID gets one from its bytes,
+    // the same every time this file is opened.
+    if p.guid.is_empty(){p.guid=crate::openbim::ifc_guid_from_bytes(bytes);}
+    p.prune_ifc_guids();
+    crate::app::prepare_editor_project(p).map(|p|(p,lost))
 }

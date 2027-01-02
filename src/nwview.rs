@@ -326,7 +326,8 @@ impl App {
     /// whether the picture is still right.
     pub fn nw_paint_3d(&mut self, painter: &Painter, rect: Rect, faces: &[Face], made_of: Option<u64>) {
         let cam = self.cam3d;
-        let style = match self.style3d {
+        // 5B V8: a heatmap is drawn in its own colours
+        let style = match self.style3d_drawn() {
             VisualStyle::Wireframe => Style::Wire,
             VisualStyle::Hidden => Style::Hidden,
             VisualStyle::Shaded => Style::Shaded,
@@ -337,12 +338,21 @@ impl App {
         let scenes = self.nw_shown(false);
         let ids = number(&scenes);
         let slices = [self.nw_slice_3d(); 2];
+        // the section box cuts the linked models on all six sides
+        let sb = self.section_box;
+        let clip = sb.enabled.then_some((sb.min_mm, sb.max_mm));
 
         let mut h = Fx::default();
         for ((_, s), (i, b)) in scenes.iter().zip(&ids) {
             (s.serial, i, b).hash(&mut h);
         }
         (slices[0].lo.to_bits(), slices[0].hi.to_bits(), faces.len()).hash(&mut h);
+        if let Some((lo, hi)) = clip {
+            for v in lo.iter().chain(&hi) {
+                v.to_bits().hash(&mut h);
+            }
+        }
+
         match made_of {
             Some(k) => k.hash(&mut h),
             None => {
@@ -357,8 +367,10 @@ impl App {
         let stamp = h.finish();
 
         let tints = self.nw_tints();
+        let heat = self.heatmap_mode != crate::view3d::HeatmapMode::None;
         let now = self.shot.is_some();
         let mut pic = std::mem::take(&mut self.nwv.three);
+
         let (picked, over) = (&self.nwv.sel, self.nwv.hover);
         let (own, own_over) = (&self.sel, [self.hover3d, self.hover]);
         // what is picked is often behind walls
@@ -374,7 +386,7 @@ impl App {
             let b: Vec<Batch> = (0..scenes.len())
                 .map(|k| {
                     let s = &scenes[k].1;
-                    Batch { geos: &s.file.m.geos, parts: &s.parts, shown: &lists[k], org: s.org, base: ids[k].1, slices }
+                    Batch { geos: &s.file.m.geos, parts: &s.parts, shown: &lists[k], org: s.org, base: ids[k].1, slices, clip }
                 })
                 .collect();
             // the numbers of the faces have to stay the same
@@ -390,7 +402,7 @@ impl App {
             tints,
             now,
             &|f, shot| {
-                let b: Vec<Batch> = scenes.iter().zip(&ids).map(|((_, s), (_, base))| Batch { geos: &s.file.m.geos, parts: &s.parts, shown: &s.shown, org: s.org, base: *base, slices }).collect();
+                let b: Vec<Batch> = scenes.iter().zip(&ids).map(|((_, s), (_, base))| Batch { geos: &s.file.m.geos, parts: &s.parts, shown: &s.shown, org: s.org, base: *base, slices, clip }).collect();
                 f.draw(&b, faces, shot, raster::threads());
             },
             &|id| {
@@ -403,8 +415,11 @@ impl App {
                 };
                 if sel {
                     Some((rgb(theme::SEL), 0.5))
+                } else if hov {
+                    Some((rgb(theme::HOVER), 0.25))
                 } else {
-                    hov.then_some((rgb(theme::HOVER), 0.25))
+                    // 5B V8: the heatmap does not judge linked models
+                    (heat && id < FACES).then_some(([0xB8, 0xBE, 0xC6], 0.7))
                 }
             },
             if some { Some(&ghost) } else { None },
@@ -416,7 +431,7 @@ impl App {
     /// Changes when something else is selected or under the cursor.
     fn nw_tints(&self) -> u64 {
         let mut h = Fx::default();
-        (self.nwv.sel.len(), self.nwv.hover, self.hover3d, self.hover, self.sel.len()).hash(&mut h);
+        (self.nwv.sel.len(), self.nwv.hover, self.hover3d, self.hover, self.sel.len(), self.heatmap_mode as u8).hash(&mut h);
         for p in &self.nwv.sel {
             p.hash(&mut h);
         }
@@ -497,7 +512,7 @@ impl App {
                 let b: Vec<Batch> = (0..scenes.len())
                     .map(|k| {
                         let s = &scenes[k].1;
-                        Batch { geos: &s.file.m.geos, parts: &s.parts, shown: &lists[k], org: s.org, base: ids[k].1, slices: slices[k] }
+                        Batch { geos: &s.file.m.geos, parts: &s.parts, shown: &lists[k], org: s.org, base: ids[k].1, slices: slices[k], clip: None }
                     })
                     .collect();
                 f.draw(&b, &[], shot, raster::threads());
@@ -615,6 +630,11 @@ impl App {
         r.map(|(a, b)| (p2(a[0], a[1]), p2(b[0], b[1])))
     }
 
+    /// 5B-1 (review 3): around the linked models shown, at all heights (not only this level's).
+    pub(crate) fn nw_bounds_all(&self) -> Option<([f32; 3], [f32; 3])> {
+        self.nw_bounds(false, f32::MIN, f32::MAX)
+    }
+
     fn nw_bounds(&self, plan: bool, lo: f32, hi: f32) -> Option<([f32; 3], [f32; 3])> {
         // the ground around a building would make it small: only when there is nothing else
         for ground in [false, true] {
@@ -661,6 +681,11 @@ impl App {
         self.cam3d.target = v3(mid[0], mid[1], mid[2]);
         self.cam3d.scale = (px * 0.3 / size).clamp(0.0002, 5.0);
         self.cam3d_init = true;
+        // 5B V7: the section box opens far enough to show it
+        if self.section_box.enabled {
+            self.section_box.grow_to(lo, hi);
+        }
+
     }
 
     /// Corners and lines of the linked models near a point of the plan, for drawing on them.
@@ -725,7 +750,7 @@ pub fn portrait(f: &Arc<crate::nwlink::Loaded>, w: usize, h: usize) -> egui::Col
     let mid = v3((lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5);
     let shot = Shot { eye: Eye { right: r, up: u, dir: c.eye(), target: mid, scale }, w, h, mid: [w as f32 * 0.5, h as f32 * 0.5], ss: 2, style: Style::Shaded, dark: false, least: 0.0 };
     let mut fr = Frame::default();
-    fr.draw(&[Batch { geos: &f.m.geos, parts: &s.parts, shown: &s.shown, org: s.org, base: 1, slices: [Slice::ALL; 2] }], &[], &shot, raster::threads());
+    fr.draw(&[Batch { geos: &f.m.geos, parts: &s.parts, shown: &s.shown, org: s.org, base: 1, slices: [Slice::ALL; 2], clip: None }], &[], &shot, raster::threads());
     egui::ColorImage { size: [w, h], pixels: fr.image(&|_| None, raster::threads()) }
 }
 

@@ -7,7 +7,7 @@ use crate::plan::{DragOp, PlanCam, SnapHit};
 use crate::platform::{Picked, Purpose};
 use crate::schedule::Sched;
 use crate::theme;
-use crate::view3d::{Cam3d, HeatmapMode, SectionBox, VisualStyle};
+use crate::view3d::{in_range, Cam3d, HeatmapMode, SectionBox, VisualStyle, FAR_FROM_MODEL};
 use eframe::egui::{self, Color32, Frame, Margin};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -200,6 +200,8 @@ pub struct Defaults {
     pub tray_w: f32,
     pub tray_h: f32,
     pub tray_z: f32,
+    /// 4C W2b: the system new trays are drawn with (power unless chosen)
+    pub tray_sys: TraySys,
     pub term_size: f32,
     pub term_flow: f32,
     pub term_sys: DuctSys,
@@ -232,6 +234,7 @@ impl Default for Defaults {
             tray_w: 300.0,
             tray_h: 100.0,
             tray_z: 3600.0,
+            tray_sys: TraySys::Power,
             term_size: 600.0,
             term_flow: 450.0,
             term_sys: DuctSys::Supply,
@@ -255,8 +258,8 @@ pub struct App {
     pub rev: u64,
     pub joins: Joins,
     joins_rev: u64,
-    pub undo_stack: Vec<(Vec<Element>, u64)>,
-    pub redo_stack: Vec<(Vec<Element>, u64)>,
+    pub undo_stack: Vec<crate::model::UndoEntry>,
+    pub redo_stack: Vec<crate::model::UndoEntry>,
     pub sel: BTreeSet<u64>,
     pub hover: Option<u64>,
     pub tool: Tool,
@@ -273,6 +276,8 @@ pub struct App {
     pub all_levels_3d: bool,
     pub section_box: SectionBox,
     pub heatmap_mode: HeatmapMode,
+    /// 5B V8: the values of the heatmap that is on, and what they were worked out for
+    pub heat: Option<(u64, std::sync::Arc<crate::heat::HeatMap>)>,
     pub view3d_name: String,
     pub active_pane: Pane,
     pub maximized: Option<Pane>,
@@ -281,6 +286,8 @@ pub struct App {
     pub show_browser: bool,
     pub schedule: Option<Sched>,
     pub sched_level: Option<usize>,
+    /// Goes up with every undo step pushed, undone or redone (2c 3.4).
+    pub undo_seq: u64,
     pub vv_open: bool,
     pub levels_open: bool,
     pub help_open: bool,
@@ -297,6 +304,8 @@ pub struct App {
     pub kestimate: crate::kestimate::KEstimateUi,
     /// OpenBIM IFC4 / BCF 2.1 state
     pub openbim: crate::openbim::OpenBimUi,
+    /// stage 5 O10: the BCF file read (not saved in the project)
+    pub bcf: crate::openbim::BcfState,
     /// MEP engineering (hydronics, cable tray, auto-crossing, riser, BWO)
     pub mepeng: crate::mepeng::MepEngUi,
     /// Autonomous multi-CLI BIM design studio
@@ -308,13 +317,18 @@ pub struct App {
     pub measure: Option<(P2, P2)>,
     pub key_buf: String,
     pub file: Option<PathBuf>,
+    pub(crate) file_requests: crate::underlay::FileRequests,
+    /// The automatic design run this model came from (item 2): delivery and BIMCHECK
+    /// score with it; undo brings back the one of the model it restores.
+    pub run_record: Option<std::sync::Arc<crate::autobim::RunRecord>>,
     pub dirty: bool,
     pub shot: Option<ShotState>,
     pub korean_font: bool,
     pub text_input: Option<(P2, String, bool)>,
     pub search: String,
     pub drag: Option<DragOp>,
-    pub last_edit: Option<(String, f64)>,
+    /// The last edit of a field: the next one of the same field may be the same step.
+    pub last_edit: Option<crate::undo::EditMark>,
     pub cursor_world: Option<P2>,
     pub snap_info: Option<SnapHit>,
     pub tags_on: bool,
@@ -328,6 +342,12 @@ pub struct App {
     pub plan_index: crate::plan::PlanIndex,
     /// The faces of the 3D view and what they were made from (see `faces_3d`)
     pub faces3d: Option<(u64, std::sync::Arc<Vec<crate::view3d::Face>>)>,
+    /// The faces the 3D view shows (heatmap colours, cut by the section box) and their number
+    /// (see `shown_faces`)
+    pub shown3d: Option<(u64, std::sync::Arc<Vec<crate::view3d::Face>>)>,
+    pub shown3d_info: crate::view3d::ShownInfo,
+    /// The section box's handles and numbers while they move
+    pub box_ui: crate::view3d::BoxUi,
     pub title_sent: String,
     pub hover3d: Option<u64>,
     pub browser_open: std::collections::HashMap<String, bool>,
@@ -388,40 +408,126 @@ pub struct App {
 
 impl App {
     #[cfg(not(target_arch = "wasm32"))]
-    fn poll_mcp_bridge(&mut self) {
-        let mut reqs = Vec::new();
-        if let Some(br) = &self.mcp_bridge {
-            while let Some(r) = br.try_recv() {
-                reqs.push(r);
+    fn poll_mcp_bridge(&mut self, ctx:&egui::Context) {
+        if self.drag.is_some() {return;}
+        while let Some(mut job)=self.mcp_bridge.as_ref().and_then(|b|b.finished.try_recv().ok()){
+            if self.autobim.running || self.undo_seq!=job.seq || self.rev!=job.revision || !self.proj.same_model(&job.original) {
+                job.req.reject("자동 설계 중이거나 모델이 바뀌었습니다. 다시 확인하세요.");
+                continue;
+            }
+            if !job.next.replaced {job.next.selected=self.sel.iter().copied().collect();}
+            let resp=self.finish_bridge(&job.req.raw_json,job.next,job.response);
+            let _=job.req.reply_tx.send(resp);
+        }
+        while let Some(req)=self.mcp_bridge.as_ref().and_then(|b|b.try_recv()){
+            if !req.begin(){continue;}
+            let tool=crate::mcp::request_tool(&req.raw_json);
+            let read=tool.as_deref().and_then(crate::mcp::effect)==Some(crate::mcp::Effect::Read);
+            let heavy=matches!(tool.as_deref(),Some("run_auto_bim_macro"|"run_autonomous_bim"));
+            if read || (heavy && !self.autobim.running){
+                let mut next=self.bridge_host(!read);
+                let (revision,seq)=(self.rev,self.undo_seq);
+                let send=self.mcp_bridge.as_ref().unwrap().send.clone();
+                let ctx=ctx.clone();
+                std::thread::spawn(move||{
+                    crate::parts::sync(&next.proj.parts);
+                    let original=if read{None}else{Some(next.proj.clone())};
+                    let response=next.handle_json_str(&req.raw_json).map(|v|v.to_string());
+                    if let Some(original)=original{
+                        let _=send.send(crate::mcp::Completed{req,response,next,original,revision,seq});
+                        ctx.request_repaint();
+                    }else{let _=req.reply_tx.send(response);}
+                });
+            }else{
+                let resp=self.bridge_request(&req.raw_json);
+                let _=req.reply_tx.send(resp);
             }
         }
-        for req in reqs {
-            let mut srv = crate::mcp::McpServer::new(self.proj.clone());
-            srv.cur_level = self.level();
-            srv.selected = self.sel.iter().copied().collect();
-            let before_els = self.proj.elements.len();
-            let resp = srv.handle_json_str(&req.raw_json).map(|v| v.to_string());
-            // Apply model mutations or selection changes back to the live GUI
-            if req.raw_json.contains("run_planscript")
-                || req.raw_json.contains("load_project")
-                || req.raw_json.contains("undo")
-                || req.raw_json.contains("redo")
-            {
-                if srv.proj.elements.len() != before_els
-                    || srv.proj.next_id != self.proj.next_id
-                    || srv.proj.levels.len() != self.proj.levels.len()
-                {
-                    self.snapshot();
-                    self.proj = srv.proj;
-                    self.changed();
-                    self.cmdbar.push_echo(crate::planscript::EchoSource::Ai, "MCP live update", false);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bridge_host(&self,history:bool)->crate::mcp::McpServer {
+        let mut srv=crate::mcp::McpServer::new(self.proj.clone());
+        srv.live_editor=true;
+        srv.cur_level=self.level();
+        srv.selected=self.sel.iter().copied().collect();
+        srv.run=self.run_record.clone();
+        srv.file=self.file.clone();
+        srv.cur_view=self.cur_view;
+        srv.dirty=self.dirty;
+        srv.running=self.autobim.running;
+        if history {srv.set_stacks(self.undo_stack.clone(),self.redo_stack.clone());}
+        srv
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn bridge_request(&mut self,raw:&str)->Option<String>{
+        let mut srv=self.bridge_host(true);
+        let resp=srv.handle_json_str(raw).map(|v|v.to_string());
+        self.finish_bridge(raw,srv,resp)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_bridge(&mut self,raw:&str,mut srv:crate::mcp::McpServer,resp:Option<String>)->Option<String>{
+        let tool=crate::mcp::request_tool(raw);
+        let success=resp.as_deref().and_then(|s|serde_json::from_str::<serde_json::Value>(s).ok()).is_some_and(|v|v["result"]["isError"]==false);
+        if !success||!matches!(tool.as_deref().and_then(crate::mcp::effect),Some(crate::mcp::Effect::Edit|crate::mcp::Effect::Project)){return resp;}
+        if tool.as_deref()==Some("save_project"){self.dirty=srv.dirty;return resp;}
+        let (undo, redo) = srv.take_stacks();
+        // Failed or empty history operations and unchanged or rejected opens preserve
+        // the merge boundary, selection and dirty state as well as the lists.
+        if matches!(tool.as_deref(), Some("undo" | "redo" | "load_project")) && !srv.replaced && srv.moved.is_none() {
+            self.undo_stack = undo;
+            self.redo_stack = redo;
+            return resp;
+        }
+
+        let same_run = match (&srv.run, &self.run_record) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        // A whole replacement also swaps views and the identity of every CAD link.
+        let changed = srv.replaced || !same_content(&srv.proj, &self.proj) || !same_run || srv.file != self.file;
+        // 2c records-0: judged by what the tool did, not by its name: a whole new
+        // project (a new model, an IFC, a file, the undo or redo of one) is swapped in
+        // like a file the App opens, with its own path (none for a new model)
+        let whole = srv.replaced;
+        let opened = whole && tool.as_deref() == Some("load_project");
+        // the lists first: swapping a project keeps the links they can bring back
+        self.undo_stack = undo;
+        self.redo_stack = redo;
+        if changed {
+            self.undo_seq+=1;
+            let delta=crate::planscript::compute_delta(&self.proj,&srv.proj);
+            if whole {
+                self.swap_project(srv.proj, srv.file);
+            } else {
+                let picks = self.drawing_picks();
+                self.proj = srv.proj;
+                self.cur_view = srv.cur_view;
+                if let Some(map) = &srv.moved {
+                    self.follow_drawings(picks);
+                    self.levels_moved(map);
                 }
             }
-            if req.raw_json.contains("select_elements") {
-                self.sel = srv.selected.into_iter().collect();
+            self.run_record = srv.run;
+            self.after_restore();
+            self.levels_changed();
+            if opened {
+                self.dirty = srv.dirty;
             }
-            let _ = req.reply_tx.send(resp);
+            self.cmdbar.push_echo(crate::planscript::EchoSource::Ai, format!("MCP {} +{} / ~{} / -{}",tool.as_deref().unwrap_or_default(),delta.added.len(),delta.modified.len(),delta.deleted.len()),false);
         }
+        if !whole && tool.as_deref()==Some("run_planscript") {
+            self.focus_script_level(srv.cur_level);
+        }
+        if !whole && (srv.dropped_history || srv.moved.is_some()) {
+            self.prune_uploads();
+        }
+        let ids: BTreeSet<u64> = self.proj.elements.iter().map(|e| e.id).collect();
+        self.sel = srv.selected.into_iter().filter(|i| ids.contains(i)).collect();
+        resp
     }
 
     pub fn new(cc: &eframe::CreationContext<'_>, shot: Option<PathBuf>, open: Option<PathBuf>, demo: Option<String>) -> Self {
@@ -434,7 +540,9 @@ impl App {
             set_english(true);
         }
         theme::apply_style(&cc.egui_ctx);
-        let proj = crate::sample::sample_project();
+        // the start-up sample is a model of its own (5A-1 review A1)
+        let mut proj = crate::sample::sample_project();
+        proj.ensure_guid();
         let mut app = App {
             proj,
             rev: 1,
@@ -458,6 +566,7 @@ impl App {
             all_levels_3d: false,
             section_box: SectionBox::default(),
             heatmap_mode: HeatmapMode::None,
+            heat: None,
             view3d_name: "{3D}".into(),
             active_pane: Pane::Plan,
             maximized: None,
@@ -466,6 +575,7 @@ impl App {
             show_browser: true,
             schedule: None,
             sched_level: None,
+            undo_seq: 0,
             vv_open: false,
             levels_open: false,
             help_open: false,
@@ -476,6 +586,7 @@ impl App {
             array: Default::default(),
             kestimate: Default::default(),
             openbim: Default::default(),
+            bcf: Default::default(),
             mepeng: Default::default(),
             autobim: Default::default(),
             revdiff: Default::default(),
@@ -484,6 +595,8 @@ impl App {
             measure: None,
             key_buf: String::new(),
             file: None,
+            file_requests: Default::default(),
+            run_record: None,
             dirty: false,
             shot: shot.map(|path| ShotState { path, frame: 0, requested_at: None }),
             korean_font,
@@ -500,6 +613,10 @@ impl App {
             drew_points: 0,
             plan_index: Default::default(),
             faces3d: None,
+            shown3d: None,
+            shown3d_info: Default::default(),
+            box_ui: Default::default(),
+
             title_sent: String::new(),
             hover3d: None,
             browser_open: Default::default(),
@@ -559,12 +676,26 @@ impl App {
 
     /// Save the current state for undo. Call before changing elements.
     pub fn snapshot(&mut self) {
-        self.undo_stack.push((self.proj.elements.clone(), self.proj.next_id));
-        if self.undo_stack.len() > 200 {
-            self.undo_stack.remove(0);
+        self.push_entry(crate::model::UndoEntry::Elements(self.proj.elements.clone(), self.proj.next_id));
+    }
+
+    /// Push one undo step (the list keeps 200), clear redo, count the step (2c 3.4) and
+    /// mark the project unsaved.
+    pub fn push_entry(&mut self, e: crate::model::UndoEntry) {
+        let whole = matches!(e, crate::model::UndoEntry::Whole(..));
+        let dropped = e.push_on(&mut self.undo_stack, &mut self.redo_stack);
+        if whole || dropped {
+            self.prune_uploads();
         }
-        self.redo_stack.clear();
+        self.undo_seq += 1;
         self.dirty = true;
+    }
+
+    /// Is an edit of `field` of `ids` at `now` (s) one step with the last edit (undo-spec
+    /// 1.3)? The mark goes to `last_edit` once the edit's step is pushed.
+    pub fn joins_last_edit(&self, field: &str, ids: Vec<u64>, now: f64) -> (bool, crate::undo::EditMark) {
+        let mark = crate::undo::EditMark { field: field.to_string(), ids, seq: self.undo_seq, beside: crate::undo::beside_steps(&self.proj), time: now };
+        (self.last_edit.as_ref().is_some_and(|l| l.joins(&mark)), mark)
     }
 
     /// Mark the model as changed (redraw derived data).
@@ -572,25 +703,156 @@ impl App {
         self.rev += 1;
     }
 
+    /// Move the old model into the return step without copying its elements.
+    /// The caller must put this step on its stack before collecting uploads.
+    fn exchange_whole(&mut self, p: Project, file: Option<PathBuf>, record: Option<std::sync::Arc<crate::autobim::RunRecord>>) -> crate::model::UndoEntry {
+        let old_file = self.file.take();
+        let old_run = self.run_record.take();
+        let old = self.exchange_project(p, file);
+        self.run_record = record;
+        self.dirty = true;
+        crate::model::UndoEntry::Whole(Box::new(old), old_file, old_run)
+    }
+
+    /// Finish the transfer before deciding which browser uploads are unreachable.
+    fn restore_entry(&mut self, e: crate::model::UndoEntry, undo: bool) -> bool {
+        use crate::model::{UndoEntry, UndoSide};
+        let back = match e {
+            UndoEntry::Whole(p, file, rec) => self.exchange_whole(*p, file, rec),
+            e => {
+                let map = e.map(&self.proj);
+                let picks = self.drawing_picks();
+                let side = UndoSide { cur_view: &mut self.cur_view, run: &mut self.run_record };
+                let back = match e.try_swap_into(&mut self.proj, side) {
+                    Ok(back) => back,
+                    Err(entry) => {
+                        if undo { self.undo_stack.push(entry); } else { self.redo_stack.push(entry); }
+                        self.status = t("도면 또는 물량이 달라 이 단계를 복원하지 못했습니다. 이력은 유지됩니다.",
+                            "The drawing or quantity changed. This step could not be restored. History was kept.").into();
+                        return false;
+                    }
+                };
+                self.follow_drawings(picks);
+                if matches!(back, UndoEntry::Quantity(..)) {
+                    self.dirty = true;
+                    self.changed();
+                    self.cadqty.pick = None;
+                } else {
+                    self.levels_moved(&map);
+                    self.after_restore();
+                    self.levels_changed();
+                }
+                back
+            }
+        };
+        let drawings = !matches!(back, UndoEntry::Elements(..) | UndoEntry::Quantity(..));
+        if undo {
+            self.redo_stack.push(back);
+        } else {
+            self.undo_stack.push(back);
+        }
+        if drawings {
+            self.prune_uploads();
+        }
+        self.undo_seq += 1;
+        true
+    }
+
     pub fn undo(&mut self) {
-        if let Some((els, nid)) = self.undo_stack.pop() {
-            let cur = std::mem::replace(&mut self.proj.elements, els);
-            self.redo_stack.push((cur, self.proj.next_id));
-            self.proj.next_id = nid;
-            self.after_restore();
+        if let Some(e) = self.undo_stack.pop() {
+            if !self.restore_entry(e, true) { return; }
             self.cadqty.built = false;
             self.status = t("실행 취소했습니다.", "Undone.").into();
         }
     }
 
     pub fn redo(&mut self) {
-        if let Some((els, nid)) = self.redo_stack.pop() {
-            let cur = std::mem::replace(&mut self.proj.elements, els);
-            self.undo_stack.push((cur, self.proj.next_id));
-            self.proj.next_id = nid;
-            self.after_restore();
+        if let Some(e) = self.redo_stack.pop() {
+            if !self.restore_entry(e, false) { return; }
             self.status = t("다시 실행했습니다.", "Redone.").into();
         }
+    }
+
+
+    /// Apply a whole new project as one undo step (automatic design): the old project,
+    /// its path and its run record go on the undo stack; the result is unsaved and
+    /// keeps `record`.
+    pub fn apply_whole_project(&mut self, p: Project, keep_file: bool, record: Option<std::sync::Arc<crate::autobim::RunRecord>>) {
+        let file = if keep_file { self.file.clone() } else { None };
+        let e = self.exchange_whole(p, file, record);
+        self.push_entry(e);
+    }
+
+    /// After the number of storeys may have changed (2c 3.3): the schedule's storey, the
+    /// view shown and the selection only keep what still exists; a schedule storey that
+    /// is gone becomes all levels.
+    pub fn levels_changed(&mut self) {
+        let n = self.proj.levels.len();
+        if self.sched_level.is_some_and(|l| l >= n) {
+            self.sched_level = None;
+        }
+        if self.cur_view >= self.proj.views.len() {
+            self.cur_view = 0;
+        }
+        let ids: BTreeSet<u64> = self.proj.elements.iter().filter(|e| e.level < n).map(|e| e.id).collect();
+        self.sel.retain(|i| ids.contains(i));
+        self.temp_hidden.retain(|i| ids.contains(i));
+    }
+
+    /// The storey numbers the windows hold follow the storeys that were added or removed
+    /// (undo-spec 1.1): a choice of a storey that is gone becomes all levels (none).
+    fn levels_moved(&mut self, map: &crate::undo::LevelMap) {
+        let m = &mut self.mepeng;
+        for l in [&mut self.sched_level, &mut self.aibom.level, &mut m.hydro_cfg.level, &mut m.tray_cfg.level] {
+            *l = l.and_then(|l| map.get(l));
+        }
+        m.last_bwo.retain_mut(|o| map.get(o.level).map(|l| o.level = l).is_some());
+        // these name one storey: the one now in the place of one that is gone
+        let near = |l: &mut usize| *l = map.get(*l).unwrap_or((*l).min(map.to.saturating_sub(1)));
+        near(&mut m.riser_from);
+        near(&mut m.riser_to);
+        if let Some(d) = self.cad_import.as_mut() {
+            near(&mut d.level);
+        }
+        // the automatic BIM window on the open model: a new storey on top instead of one
+        // that is gone
+        let rb = &mut self.autobim.rb;
+        if rb.base == Some(crate::brief::BriefBase::Current) {
+            let b = &mut rb.brief;
+            for l in std::iter::once(&mut b.level).chain(b.tie_ins.iter_mut().map(|t| &mut t.level)).chain(b.external_obstacles.iter_mut().map(|o| &mut o.level)) {
+                *l = map.get(*l).unwrap_or(map.to);
+            }
+        }
+    }
+
+    /// Remove storey `i` as one undo step (2c 3.2): with it the elements, views,
+    /// underlays and CAD quantities on it; the run record's storeys move with the model
+    /// (a run with none left is dropped).
+    pub fn remove_level(&mut self, i: usize) {
+        let n = self.proj.levels.len();
+        if i >= n || n < 2 {
+            return;
+        }
+        let map = crate::undo::LevelMap::removed(n, i);
+        let snap = crate::model::ModelSnap { at: i, ..crate::model::ModelSnap::of(&self.proj, self.run_record.clone()) };
+        self.push_entry(crate::model::UndoEntry::Model(Box::new(snap)));
+        let gone: Vec<String> = [(t("밑그림", "drawings"), self.proj.underlays.iter().filter(|u| u.level == i).count()), (t("CAD 물량", "CAD quantities"), self.proj.cad_qty.iter().filter(|q| q.level == i).count())]
+            .into_iter()
+            .filter(|x| x.1 > 0)
+            .map(|(what, n)| format!("{what} {n}{}", t("개", "")))
+            .collect();
+        if !gone.is_empty() {
+            self.status = format!("'{}' {} {}", self.proj.level_name(i), t("층과 함께 빠졌습니다 (Ctrl+Z로 되돌리기):", "was deleted with what is on it (Ctrl+Z to undo):"), gone.join(", "));
+        }
+        let seen = self.proj.view_place(self.cur_view);
+        let picks = self.drawing_picks();
+        self.proj.remove_level(i);
+        self.follow_drawings(picks);
+        self.cur_view = self.proj.view_after(seen, &map);
+        self.run_record = self.run_record.as_deref().and_then(|r| r.without_level(i)).map(std::sync::Arc::new);
+        self.levels_moved(&map);
+        self.levels_changed();
+        self.changed();
     }
 
     fn after_restore(&mut self) {
@@ -747,8 +1009,21 @@ impl App {
         self.status = t("선택 항목을 임시로 숨겼습니다. 상태 막대의 전구로 다시 표시합니다.", "Temporarily hidden. Use the light bulb to show again.").into();
     }
 
+    /// 5B: which elements are hidden for a while (not only how many): the pictures and
+    /// results that leave them out change when another one is hidden.
+    pub fn hidden_stamp(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.temp_hidden.len().hash(&mut h);
+        for id in &self.temp_hidden {
+            id.hash(&mut h);
+        }
+        h.finish()
+    }
+
     /// Everything that was hidden for a while shows again.
     pub fn show_all_again(&mut self) {
+
         self.temp_hidden.clear();
         self.nw.show_again();
     }
@@ -814,21 +1089,243 @@ impl App {
         match p.purpose {
             Purpose::Project => self.load_bytes(&p.name, p.path.clone(), &p.bytes),
             Purpose::Cad => self.import_cad_bytes(&p.name, p.path.as_deref(), &p.bytes),
-            Purpose::CadRelink(i) => self.relink_cad(i, &p.name, p.path.as_deref(), &p.bytes),
+            Purpose::OpenProject(id) => {
+                if self.file_requests.open == Some(id) {
+                    self.file_requests.open = None;
+                    self.load_bytes(&p.name, p.path, &p.bytes);
+                }
+            }
+            Purpose::ImportCad(id) => {
+                if self.file_requests.import == Some(id) {
+                    self.file_requests.import = None;
+                    self.import_cad_bytes(&p.name, p.path.as_deref(), &p.bytes);
+                }
+            }
+            Purpose::CadRelink(id) => self.finish_cad_relink(id, &p.name, p.path.as_deref(), &p.bytes),
             Purpose::Parts => self.import_parts(&p.name, &p.bytes),
             Purpose::Nwd => self.import_nwd_bytes(&p.name, p.path.as_deref(), p.bytes),
             Purpose::NwdRelink(i) => self.relink_nwd(i, &p.name, p.path.as_deref(), p.bytes),
+            Purpose::Bcf => self.open_bcf(&p.name, &p.bytes),
+            Purpose::Ifc => self.open_ifc(&p.name, &p.bytes),
         }
     }
 
     /// Save bytes (desktop: save dialog; browser: download). Returns where it went.
+    /// Stage 5 O8: what the OpenBIM window asked for.
+    pub fn openbim_action(&mut self, a: crate::openbim::OpenBimAction) {
+        use crate::openbim::OpenBimAction as A;
+        match a {
+            // like the project name: no undo step, the project is unsaved
+            A::SetCobie(c) => {
+                self.proj.cobie = c;
+                self.dirty = true;
+            }
+            A::ExportCobie => {
+                self.proj.ensure_guid();
+                let on = crate::openbim::cobie_created_on_now();
+                let name = self.proj.name.clone();
+                let (summary, _) = crate::openbim::export_cobie24_json(&self.proj, &name, &on);
+                match crate::openbim::export_cobie24_zip(&self.proj, &name, &on) {
+                    Ok(zip) => {
+                        let file = format!("{}-cobie.zip", crate::parts::safe_file_name(&name));
+                        if self.save_file(t("COBie 2.4 내보내기", "Export COBie 2.4"), &file, ("ZIP", &["zip"]), &zip).is_some() {
+                            // the last contact is the start value of a new project
+                            self.settings.cobie = self.proj.cobie.clone();
+                            self.save_settings();
+                        }
+                    }
+                    Err(e) => self.status = format!("{} {e}", t("COBie ZIP을 만들지 못함:", "Could not make the COBie ZIP:")),
+                }
+                // the summary holds counts and cell names only, never the email
+                self.openbim.last_status = summary.line();
+            }
+            A::ExportBcf => {
+                self.proj.ensure_guid();
+                let card = crate::autobim::score_current(&self.proj, self.run_record.as_deref());
+                let name = crate::parts::safe_file_name(&self.proj.name);
+                let issues = crate::openbim::issues_from_defects(&self.proj, &card.defects, &format!("{name}.ifc"));
+                let cut = crate::openbim::bcf_cut_note(card.defects.len());
+                self.save_bcf(&issues, &format!("{name}-issues.bcfzip"));
+                self.openbim.last_status = cut.unwrap_or_else(|| format!("{} {}", t("BCF 이슈", "BCF issues"), issues.len()));
+            }
+            A::OpenBcf => {
+                if let Some(r) = crate::platform::pick(Purpose::Bcf, t("BCF 열기", "Open BCF"), ("BCF", &["bcfzip", "bcf"])) {
+                    self.file_opened(r);
+                }
+            }
+            A::OpenIfc => {
+                if !self.confirm_discard() {
+                    return;
+                }
+                if let Some(r) = crate::platform::pick(Purpose::Ifc, t("IFC 열기", "Open IFC"), ("IFC", &["ifc"])) {
+                    self.file_opened(r);
+                }
+            }
+            A::ExportIfc => {
+                self.proj.ensure_guid();
+                let name = crate::parts::safe_file_name(&self.proj.name);
+                let ifc = crate::openbim::export_ifc4(&self.proj, &self.proj.name);
+                self.save_file(t("IFC4 내보내기", "Export IFC4"), &format!("{name}.ifc"), ("IFC", &["ifc"]), ifc.as_bytes());
+            }
+            A::ShowIssue(i, v) => self.show_bcf_issue(i, v),
+            A::ExportBcfView => {
+                self.proj.ensure_guid();
+                let name = crate::parts::safe_file_name(&self.proj.name);
+                // the height of the 3D view last drawn (the 3D view has no size before)
+                let h = self.marks.get("view3d").map_or(600.0, |r| r.height());
+                let picked: Vec<u64> = self.sel.iter().copied().collect();
+                let issue = crate::openbim::issue_of_view(&self.proj, &self.cam3d, h, &picked, &format!("{name}.ifc"));
+                self.save_bcf(&[issue], &format!("{name}-view.bcfzip"));
+                self.openbim.last_status = format!("{} {}", t("현재 3D 시점, 고른 요소", "Current 3D view, picked elements"), picked.len());
+            }
+        }
+    }
+
+    /// Stage 5 O10: read a BCF file and list its issues in the OpenBIM window.
+    pub fn open_bcf(&mut self, name: &str, bytes: &[u8]) {
+        match read_guarded(|| {
+            #[cfg(test)]
+            if bytes == TEST_PANIC {
+                panic!("test fault");
+            }
+            crate::openbim::import_bcf(bytes)
+        }) {
+            Ok(imp) => {
+                self.status = format!("{} {name}: {} {}", t("BCF를 읽었습니다:", "Read the BCF:"), t("이슈", "issues"), imp.topics.len());
+                self.bcf = crate::openbim::BcfState { file: name.to_string(), import: Some(imp), picked: None, notes: vec![] };
+                self.openbim.open = true;
+            }
+            Err(e) => self.status = format!("{} {e}", t("BCF를 읽지 못함:", "Could not read the BCF:")),
+        }
+    }
+
+    /// Stage 5 O10: open an IFC file as the project (the caller asked first).
+    pub fn open_ifc(&mut self, name: &str, bytes: &[u8]) {
+        match read_guarded(|| {
+            #[cfg(test)]
+            if bytes == TEST_PANIC {
+                panic!("test fault");
+            }
+            crate::openbim::import_ifc(&String::from_utf8_lossy(bytes))
+        }) {
+            Ok(mut p) => {
+                if p.name.trim().is_empty() {
+                    p.name = name.trim_end_matches(".ifc").to_string();
+                }
+                self.replace_project(p, None);
+                // read from IFC: not saved as a project yet
+                self.dirty = true;
+                self.status = format!("{} {name}", t("IFC를 열었습니다:", "Opened the IFC:"));
+            }
+            Err(e) => self.status = format!("{} {e}", t("IFC를 열 수 없습니다:", "Could not open the IFC:")),
+        }
+    }
+
+    /// Stage 5 O10 (8): pick the elements of BCF issue `i`, go to their level plan
+    /// and set the 3D camera of viewpoint `v`.
+    pub fn show_bcf_issue(&mut self, i: usize, v: usize) {
+        let Some(topic) = self.bcf.import.as_ref().and_then(|b| b.topics.get(i)).cloned() else { return };
+        let (found, notes) = crate::openbim::bcf_attach(&self.proj, &topic, v);
+        self.bcf.picked = Some((i, v));
+        self.bcf.notes = notes.clone();
+        self.sel.clear();
+        self.nwv.sel.clear();
+        self.sel.extend(found.iter().copied());
+        if let Some(level) = found.first().and_then(|&id| self.proj.get(id)).map(|e| e.level) {
+            if self.level() != level {
+                let disc = self.view().disc;
+                let views = &self.proj.views;
+                if let Some(k) = views.iter().position(|w| w.level == level && !w.ceiling && w.disc == disc).or_else(|| views.iter().position(|w| w.level == level && !w.ceiling)) {
+                    self.cur_view = k;
+                }
+            }
+        }
+        let found_box = crate::openbim::bcf_elements_box(&self.proj, &found);
+        let mut notes = notes;
+        let mut cam_ok = false;
+        if let Some(cam) = topic.viewpoints.get(v).and_then(|w| w.camera.as_ref()) {
+            let r = self.marks.get("view3d").copied().unwrap_or(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)));
+            let c = crate::openbim::cam3d_of_bcf(cam, found_box, r.width(), r.height());
+            // 5B-1 (review 2): a viewpoint camera with values that are not numbers, or
+            // infinite, would break the 3D view and the plan: the cameras stay.
+            let p = c.target;
+            if ![c.yaw, c.pitch, c.scale, p.x, p.y, p.z].iter().all(|v| v.is_finite()) {
+                notes.push(t("시점 카메라 값이 숫자가 아니라 화면을 옮기지 않음", "The viewpoint camera is not a number: the view did not move").into());
+            } else if let Some((lo, hi)) = self.model_bounds_all() {
+                // 5B-1 (review 3): a viewpoint from which the model is off the screen (geo
+                // coordinates, far away) would leave an empty view: the cameras stay. What
+                // counts is the picture, not the target: a view from 30 m outside looks in.
+                if crate::view3d::sees_box(&c, r, lo, hi) {
+                    self.cam3d = c;
+                    self.cam3d_init = true;
+                    self.plan_cam.center = crate::model::p2(p.x, p.y);
+                    self.plan_cam_init = true;
+                    cam_ok = true;
+                } else {
+                    notes.push(t("이 시점에서는 모델이 화면에 들어오지 않아 화면을 옮기지 않음", "The model is not in the picture of this viewpoint: the view did not move").into());
+                }
+            } else if self.section_box.enabled && found_box.is_none() {
+                // no model at all: nothing to look at and nothing the target can be in
+                notes.push(t(FAR_FROM_MODEL.0, FAR_FROM_MODEL.1).into());
+            } else {
+                notes.push(t("이 시점에서는 모델이 화면에 들어오지 않아 화면을 옮기지 않음", "The model is not in the picture of this viewpoint: the view did not move").into());
+            }
+        }
+        // 5B V7 (review, must 1): like the clash and NWD paths, the section box opens
+        // far enough to show the issue: its elements, or else the viewpoint's target.
+        // 5B-1 (review 2): a viewpoint alone opens the box only when its target is in the
+        // model (what is shown and the linked models, 500 mm round); a point far off (geo
+        // coordinates) would make the box huge and the user's box would be gone.
+        if self.section_box.enabled {
+            let tg = self.cam3d.target;
+            match found_box {
+                Some((lo, hi)) => {
+                    self.section_box.grow_to(lo, hi);
+                }
+                None if cam_ok => {
+                    // 5B-1 (review 3): the model is every level's elements (shown or not) and
+                    // the linked models; a target on a hidden level opens the box and says so
+                    let p = [tg.x, tg.y, tg.z];
+                    if self.in_model_range(p) {
+                        self.section_box.grow_to(p, p);
+                        if !self.view_bounds_3d().is_some_and(|(lo, hi)| in_range(p, lo, hi)) {
+                            notes.push(t("시점의 목표점이 지금 보이는 요소 밖에 있음", "The viewpoint's target is away from what is shown").into());
+                        }
+                    } else {
+                        notes.push(t(FAR_FROM_MODEL.0, FAR_FROM_MODEL.1).into());
+                    }
+                }
+                None => {}
+            }
+        }
+        self.bcf.notes = notes.clone();
+        let mut s = topic.title.chars().take(60).collect::<String>();
+        for n in notes {
+            s.push_str(&format!(" ({n})"));
+        }
+        self.status = s;
+    }
+
+    fn save_bcf(&mut self, issues: &[crate::openbim::BcfIssue], file: &str) {
+        match crate::openbim::export_bcf_zip(issues) {
+            Ok(zip) => {
+                self.save_file(t("BCF 2.1 내보내기", "Export BCF 2.1"), file, ("BCF", &["bcfzip", "bcf"]), &zip);
+            }
+            Err(e) => self.status = format!("{} {e}", t("BCF 파일을 만들지 못함:", "Could not make the BCF file:")),
+        }
+    }
+
     pub fn save_file(&mut self, title: &str, default_name: &str, filter: crate::platform::Filter, bytes: &[u8]) -> Option<String> {
-        match crate::platform::save(title, default_name, filter, None, bytes) {
+        self.file_saved(crate::platform::save(title, default_name, filter, None, bytes))
+    }
+
+    fn file_saved(&mut self, result: Result<Option<String>, String>) -> Option<String> {
+        match result {
             Ok(Some(w)) => {
                 self.status = format!("{} {}", if crate::platform::WEB { t("내려받았습니다:", "Downloaded:") } else { t("저장했습니다:", "Saved:") }, w);
                 Some(w)
             }
-            Ok(None) => None,
+            Ok(None) => {self.status=t("저장하지 않음","Not saved").into(); None},
             Err(e) => {
                 self.status = format!("{} {}", t("저장할 수 없습니다:", "Could not save:"), e);
                 None
@@ -852,27 +1349,64 @@ impl App {
         self.status = t("예제 프로젝트를 불러왔습니다.", "Sample project loaded.").into();
     }
 
-    pub(crate) fn replace_project(&mut self, p: Project, file: Option<PathBuf>) {
-        self.proj = p;
-        self.file = file;
-        self.dirty = false;
+    pub(crate) fn replace_project(&mut self, mut p: Project, file: Option<PathBuf>) {
+        // Stage 5 O1: a new or sample project gets its own GUID.
+        p.ensure_guid();
+        // nothing can bring the old project back: its link files are let go (undo-8)
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.proj.nwlinks.clear();
+        self.swap_project(p, file);
+        self.dirty = false;
+    }
+
+    /// Show another project in place of this one (views, tools and check results are
+    /// reset); the undo stacks and `dirty` are left to the caller.
+    pub(crate) fn swap_project(&mut self, p: Project, file: Option<PathBuf>) {
+        self.exchange_project(p, file);
+        self.prune_uploads();
+        // 5B V6: a box and colours made for the other project would hide or mislead
+        self.section_box = SectionBox::default();
+        self.heatmap_mode = HeatmapMode::None;
+        self.box_ui = Default::default();
+    }
+
+
+    /// The outgoing project may still be on its way to the other history stack.
+    fn exchange_project(&mut self, mut p: Project, file: Option<PathBuf>) -> Project {
+        // 5A-1 review A1: every project the editor holds has a GUID (a generated one
+        // may come without), so the MCP bridge's copies all export the same GlobalIds.
+        p.ensure_guid();
+        let old = std::mem::replace(&mut self.proj, p);
+        self.file = file;
+        // a new or opened project has no run of its own (callers that restore one set it)
+        self.run_record = None;
         self.sel.clear();
         self.temp_hidden.clear();
         self.cur_view = 0;
+
         self.plan_cam_init = false;
         self.cam3d_init = false;
         self.tool = Tool::Select;
         self.pts.clear();
         self.drag = None;
         self.cad_import = None;
+        // A whole-project swap also ends the document lifetime of all outstanding file reads.
+        self.file_requests = Default::default();
         self.cad.placed.clear();
         self.cadqty = Default::default();
         self.cad_scale = Default::default();
         self.dxf = Default::default();
         self.parts_ui = Default::default();
-        self.nw.clear();
+        // studio-18: the files of links that undo or redo can bring back stay read; the
+        // project being replaced is one of them (2c 3.5)
+        let mut keep: std::collections::HashSet<String> = self.proj.nwlinks.iter().chain(&old.nwlinks).map(|l| l.path.clone()).collect();
+        for e in self.undo_stack.iter().chain(&self.redo_stack) {
+            if let crate::model::UndoEntry::Whole(p, ..) = e {
+                keep.extend(p.nwlinks.iter().map(|l| l.path.clone()));
+            }
+        }
+        self.nw.clear_keeping(&keep);
         self.nwv = Default::default();
         self.nwui = Default::default();
         self.nwin = Default::default();
@@ -885,8 +1419,91 @@ impl App {
         self.air.cache = None;
         self.air.picked = None;
         self.array.open = false;
+        // studio-10: results worked out on the other project, and what was being typed
+        self.mepeng.hydro_report = None;
+        self.mepeng.tray_report = None;
+        self.mepeng.last_crossing = None;
+        self.mepeng.last_bwo.clear();
+        self.mepeng.pending_before = None;
+        self.levels_changed();
+        self.text_input = None;
+        self.last_edit = None;
         crate::parts::sync(&self.proj.parts);
         self.changed();
+        old
+    }
+
+    /// Apply a finished automatic design (4.2, studio-2, studio-5; 2c 3.1, 4.2). A
+    /// `새 모델` result replaces the whole project (`Whole` undo step, no check). A
+    /// `현재 모델` result is refused when the elements, storeys or prices moved on since
+    /// the run started; it changes only the model part (`Model` undo step), keeps the
+    /// views and their settings and adds views for new storeys.
+    pub fn apply_run_result(&mut self, project: Project, on_current: bool, start: Option<&Project>, record: std::sync::Arc<crate::autobim::RunRecord>) -> Result<(), String> {
+        if !on_current {
+            self.apply_whole_project(project, false, Some(record));
+            self.after_apply();
+            return Ok(());
+        }
+        if start.is_some_and(|s| !s.same_model(&self.proj)) {
+            return Err(t(
+                "자동 설계를 시작한 뒤 현재 모델이 바뀌어 결과를 적용하지 않았습니다. 다시 실행해 주세요.",
+                "The model changed after the automatic design started, so the result was not applied. Run it again.",
+            )
+            .to_string());
+        }
+        // 1.1: on the current model the earlier runs stay in the record
+        let record = std::sync::Arc::new(std::sync::Arc::unwrap_or_clone(record).finish());
+        let had = start.unwrap_or(&self.proj).underlays.len();
+        let e = self.proj.take_model(project, had, self.run_record.clone());
+        self.push_entry(e);
+        self.run_record = Some(record);
+        let ids: BTreeSet<u64> = self.proj.elements.iter().map(|e| e.id).collect();
+        self.sel.retain(|i| ids.contains(i));
+        self.levels_changed();
+        self.after_apply();
+        Ok(())
+    }
+
+    /// After a run was applied: show the plan view of its first storey (2c 4.3).
+    fn after_apply(&mut self) {
+        if let Some(first) = self.run_record.as_ref().and_then(|r| r.levels.lowest()) {
+            if let Some(v) = self.proj.views.iter().position(|v| v.level == first && !v.ceiling) {
+                self.cur_view = v;
+            }
+        }
+        self.changed();
+    }
+
+    /// The Levels window changed the storeys from `levels`/`views` (or is about to add
+    /// one, `structural`): one undo step of the model part, edits of the same cell in a
+    /// row being one step; unsaved and changed (studio-11, undo-spec 1.3).
+    pub fn record_level_edit(&mut self, levels: Vec<crate::model::Level>, views: Vec<crate::model::ViewDef>, structural: bool) {
+        // the cells that changed: name, elevation and height of each storey
+        let cells = |l: &crate::model::Level| [l.name.clone(), l.elev.to_bits().to_string(), l.height.to_bits().to_string()];
+        let edited: Vec<u64> = (0u64..).zip(levels.iter().flat_map(cells).zip(self.proj.levels.iter().flat_map(cells))).filter(|(_, (a, b))| a != b).map(|x| x.0).collect();
+        if edited.is_empty() && !structural {
+            return;
+        }
+        // (however long one cell takes: the window has no clock)
+        let (joins, mark) = self.joins_last_edit("levels", edited, 0.0);
+        if structural || !joins {
+            let snap = crate::model::ModelSnap { levels, views, ..crate::model::ModelSnap::of(&self.proj, self.run_record.clone()) };
+            self.push_entry(crate::model::UndoEntry::Model(Box::new(snap)));
+        }
+        self.dirty = true;
+        self.changed();
+        self.last_edit = (!structural).then(|| crate::undo::EditMark { seq: self.undo_seq, ..mark });
+    }
+
+    /// One undo step from `before` to the project now, when something changed (the MEP
+    /// window's buttons, studio-11); marks the project unsaved and changed.
+    pub fn push_undo_from(&mut self, before: &Project) {
+        let elements = serde_json::to_string(&before.elements).ok() != serde_json::to_string(&self.proj.elements).ok();
+        if let Some(e) = crate::model::UndoEntry::for_change(before, &self.proj, elements, self.cur_view, self.run_record.clone()) {
+            self.push_entry(e);
+            self.levels_changed();
+            self.changed();
+        }
     }
 
     pub fn open_project(&mut self) {
@@ -895,7 +1512,8 @@ impl App {
         }
         // a Navisworks model can be opened too: it asks what to do with it
         let filter: crate::platform::Filter = (t("PlanBOM 프로젝트 또는 NWD 모델", "PlanBOM project or NWD model"), &["pbom", "json", "nwd", "nwc"]);
-        if let Some(r) = crate::platform::pick(Purpose::Project, t("프로젝트 열기", "Open project"), filter) {
+        let id = self.file_requests.start_open();
+        if let Some(r) = crate::platform::pick(Purpose::OpenProject(id), t("프로젝트 열기", "Open project"), filter) {
             self.file_opened(r);
         }
     }
@@ -914,19 +1532,20 @@ impl App {
             self.nwin.agreed = true;
             return;
         }
-        match std::str::from_utf8(bytes).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str::<Project>(s).map_err(|e| e.to_string())) {
-            Ok(mut p) => {
-                if p.views.is_empty() {
-                    p.make_default_views();
-                }
-                if p.levels.is_empty() {
-                    p.levels.push(Level { name: t("1층", "Level 1").into(), elev: 0.0, height: 4000.0 });
-                }
+        match crate::model::read_project_report(bytes) {
+            Ok((mut p,lost)) => {
                 if let Some(path) = &path {
                     self.note_recent(path);
                 }
-                self.replace_project(p, path);
+                // the file that is open, as it is now: nothing to undo or lose (tests-20)
+                p.web_file = path.is_none().then(|| name.to_string());
+                if path == self.file && (path.is_some() || self.proj.web_file == p.web_file) && same_as_file(&self.proj, &p) {
+                    self.dirty = false;
+                } else {
+                    self.replace_project(p, path);
+                }
                 self.status = format!("{} {}", t("열었습니다:", "Opened:"), name);
+                if lost { self.status.push_str(crate::model::RUN_WARNING);self.file=None;self.dirty=true; }
             }
             Err(e) => {
                 self.status = format!("{} {}", t("파일을 열 수 없습니다:", "Could not open the file:"), e);
@@ -935,7 +1554,7 @@ impl App {
     }
 
     pub fn save_project(&mut self, save_as: bool) {
-        let text = match serde_json::to_string_pretty(&self.proj) {
+        let text = match self.proj.as_saved(serde_json::to_string_pretty) {
             Ok(s) => s,
             Err(e) => {
                 self.status = format!("{} {}", t("저장할 수 없습니다:", "Could not save:"), e);
@@ -948,6 +1567,9 @@ impl App {
             Ok(Some(w)) => {
                 self.status = format!("{} {}", if crate::platform::WEB { t("내려받았습니다:", "Downloaded:") } else { t("저장했습니다:", "Saved:") }, w);
                 self.file = crate::platform::saved_path(&w);
+                if crate::platform::WEB && self.proj.web_file.is_none() {
+                    self.proj.web_file = Some(w.clone());
+                }
                 self.dirty = false;
                 if let Some(f) = self.file.clone() {
                     self.note_recent(&f);
@@ -1404,7 +2026,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame_no += 1;
         #[cfg(not(target_arch = "wasm32"))]
-        self.poll_mcp_bridge();
+        self.poll_mcp_bridge(ctx);
         // Walkthroughs click spots laid out for a 1600×900 window. On a smaller
         // screen draw smaller, so the layout (in points) stays the same.
         if self.demo.is_some() && self.shot.is_some() {
@@ -1467,6 +2089,7 @@ impl eframe::App for App {
         crate::drawcheck::lap("views");
         self.windows(ctx);
         self.copilot_window(ctx);
+        self.cli_approval(ctx);
         crate::drawcheck::lap("windows");
 
         let pending = std::mem::take(&mut self.pending);
@@ -1484,7 +2107,79 @@ impl eframe::App for App {
         }
         self.drew_less = less;
         self.drew_points = points;
+        // after everything this frame changed or saved
+        crate::platform::set_unsaved(self.dirty);
     }
+}
+
+/// The bytes that make a file reader panic in tests (5A-3).
+#[cfg(test)]
+const TEST_PANIC: &[u8] = b"__TEST_PANIC__";
+
+/// 5A-3: run a file reader so that a panic inside it (a fault of the program,
+/// like the one `xmlmini::unescape` had) comes back as an error, as MCP does.
+/// The reader only returns what it read; the caller changes the app after it
+/// returns, so a caught panic leaves the model, the selection and the undo
+/// history as they were. A web build (wasm32) cannot catch a panic: it aborts
+/// there, and the page has to be loaded again.
+pub(crate) fn read_guarded<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|p| {
+        let why = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+        Err(format!("{} ({})", t("파일을 읽다가 앱 내부 오류가 났습니다. 모델은 그대로입니다.", "An internal error stopped the reading. The model is unchanged."), crate::p21::clip(&why)))
+    })
+}
+
+/// Establish a usable viewport before comparing files or changing editor history.
+pub(crate) fn prepare_editor_project(mut p: Project) -> Result<Project, String> {
+    if p.levels.is_empty() {
+        p.levels.push(Level { name: t("1층", "Level 1").into(), elev: 0.0, height: 4000.0 });
+    }
+    if p.views.is_empty() {
+        p.make_default_views();
+    }
+    if let Some(view) = p.views.iter().find(|v| v.level >= p.levels.len()) {
+        return Err(format!("{} {}", t("없는 층을 참조하는 뷰입니다.", "View refers to a missing level."), view.name));
+    }
+    if let Some(e) = p.elements.iter().find(|e| e.level >= p.levels.len()) {
+        return Err(format!("{} #{} (level={})", t("없는 층을 참조하는 요소입니다.", "Element refers to a missing level."), e.id, e.level));
+    }
+    Ok(p)
+}
+
+/// Two projects with the same content; their views (how they are shown) are left out.
+pub fn same_content(a: &Project, b: &Project) -> bool {
+    let strip = |p: &Project| {
+        let mut v = serde_json::to_value(p).unwrap_or_default();
+        if let Some(o) = v.as_object_mut() {
+            o.remove("views");
+            // Read GUIDs of removed elements stay until the next save or load
+            // (stage 5 O1); they are not content.
+            let ids: std::collections::BTreeSet<String> = o.get("elements").and_then(|e| e.as_array()).into_iter().flatten()
+                .filter_map(|e| e.get("id").map(|i| i.to_string())).collect();
+            if let Some(g) = o.get_mut("ifc_guids").and_then(|g| g.as_object_mut()) {
+                g.retain(|id, _| ids.contains(id));
+            }
+            if o.get("ifc_guids").and_then(|g| g.as_object()).is_some_and(|g| g.is_empty()) {
+                o.remove("ifc_guids");
+            }
+        }
+        v
+    };
+    strip(a) == strip(b)
+}
+
+/// `open` is what reading its file again gives: `read` (views and all; numbers as a file
+/// keeps them).
+pub(crate) fn same_as_file(open: &Project, read: &Project) -> bool {
+    let mut again = serde_json::to_string(open).ok().and_then(|s| serde_json::from_str::<Project>(&s).ok());
+    // Reading prunes stale read GUIDs and gives a GUID-less file one (stage 5 O1).
+    if let Some(p) = again.as_mut() {
+        p.prune_ifc_guids();
+        if p.guid.is_empty() {
+            p.guid = read.guid.clone();
+        }
+    }
+    again.and_then(|p| serde_json::to_string(&p).ok()).is_some_and(|s| Some(s) == serde_json::to_string(read).ok())
 }
 
 pub fn save_png(path: &Path, img: &egui::ColorImage) -> Result<(), String> {
@@ -1506,4 +2201,961 @@ pub fn save_png(path: &Path, img: &egui::ColorImage) -> Result<(), String> {
     }
     writer.write_image_data(&data).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+#[path = "undo_tests.rs"]
+mod undo_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An App with no window (tests-14).
+    fn headless() -> App {
+        let cc = eframe::CreationContext::_new_kittest(eframe::egui::Context::default());
+        App::new(&cc, Some("x.png".into()), None, None)
+    }
+
+    /// A headless App with a blank, saved project and no undo history.
+    fn blank_app() -> App {
+        let mut app = headless();
+        app.swap_project(Project::blank(), None);
+        app.undo_stack.clear();
+        app.redo_stack.clear();
+        app
+    }
+
+    /// 3.3, records-10, -12, 3.4: the MCP bridge judges tools by name; a run lands as one
+    /// `Whole` undo entry with its record; undo brings the old model and record back;
+    /// load_project drops the record; a macro keeps the selection; BIMCHECK in
+    /// run_planscript scores with the record; a macro that changes nothing adds no step.
+    #[test]
+    fn the_mcp_bridge_carries_the_run_record() {
+        let call = |app: &mut App, name: &str, args: serde_json::Value| -> serde_json::Value {
+            let raw = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } }).to_string();
+            let v: serde_json::Value = serde_json::from_str(&app.bridge_request(&raw).expect("reply")).unwrap();
+            serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{name}: {v}"))).unwrap()
+        };
+        let mut app = blank_app();
+        // a name with `undo` in it is not an undo (Gyundong)
+        let r = call(&mut app, "run_autonomous_bim", serde_json::json!({ "brief": { "preset": "office", "project_name": "Gyundong", "budget_krw": 1e8 } }));
+        assert_eq!(r["verdict"], "미달");
+        let rec = app.run_record.clone().expect("record in the App");
+        assert_eq!(rec.brief.brief.project_name, "Gyundong");
+        assert!(app.proj.elements.len() > 100);
+        assert!(matches!(app.undo_stack.last(), Some(crate::model::UndoEntry::Whole(_, _, None))));
+        // BIMCHECK through run_planscript scores with the record (budget 1억: 미달)
+        let r = call(&mut app, "run_planscript", serde_json::json!({ "script": "BIMCHECK" }));
+        assert!(r["messages"][0]["message"].as_str().unwrap().contains("미달"), "{r}");
+        // a macro keeps the selection; one that changes nothing adds no undo step
+        let id = app.proj.elements.iter().find(|e| matches!(e.kind, Kind::Wall { .. })).unwrap().id;
+        app.sel = [id].into_iter().collect();
+        let steps = app.undo_stack.len();
+        let r = call(&mut app, "run_auto_bim_macro", serde_json::json!({ "macro": "auto_sleeves", "level": 0 }));
+        assert_eq!(r["changed"], false, "{r}");
+        assert!(r["summary"].as_str().unwrap().contains("바뀐 것 없음"));
+        assert_eq!(app.undo_stack.len(), steps);
+        assert!(app.sel.contains(&id));
+        // undo: the blank model and no record; redo: the run and its record
+        call(&mut app, "undo", serde_json::json!({}));
+        assert!(app.proj.elements.is_empty() && app.run_record.is_none());
+        call(&mut app, "redo", serde_json::json!({}));
+        assert!(app.run_record.as_ref().is_some_and(|r| std::sync::Arc::ptr_eq(r, &rec)));
+        // load_project drops the record
+        let dir = std::env::temp_dir().join(format!("planbom-bridge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.planbom");
+        std::fs::write(&path, serde_json::to_string(&Project::blank()).unwrap()).unwrap();
+        // 2c records-2: not over unsaved work; once saved, it opens as one undo step
+        app.dirty = false;
+        call(&mut app, "load_project", serde_json::json!({ "path": path.to_string_lossy() }));
+        assert!(app.run_record.is_none() && app.proj.elements.is_empty());
+        assert_eq!(app.file.as_deref(), Some(path.as_path()));
+        assert!(!app.dirty, "a file just opened is saved");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Frames of the App with no window, drawn to a picture (stage 5: screens are
+    /// checked from PNGs); the picture holds the last frame.
+    pub(crate) fn shot(app: &mut App, w: f32, h: f32, frames: usize) -> crate::uipng::Shot {
+        let ctx = eframe::egui::Context::default();
+        crate::theme::setup_fonts(&ctx);
+        crate::theme::apply_style(&ctx);
+        let mut f = eframe::Frame::_new_kittest();
+        let mut shot = crate::uipng::Shot::new(w as usize, h as usize);
+        for _ in 0..frames {
+            let out = ctx.run(crate::uipng::input(w, h), |ctx| <App as eframe::App>::update(app, ctx, &mut f));
+            shot.clear();
+            shot.draw(&ctx, out);
+        }
+        shot
+    }
+
+    /// Stage 5 O8: the COBie contact is entered in the OpenBIM window; a wrong address
+    /// is flagged there (orange text) and applying the contact is one undo step.
+    #[test]
+    fn o8_openbim_window_takes_the_cobie_contact() {
+        let mut app = blank_app();
+        app.start.open = false;
+        app.openbim.open = true;
+        app.proj.cobie.email = "not-an-address".into();
+        let bad = shot(&mut app, 1280., 860., 3);
+        bad.save("o8-openbim-bad-email.png");
+        app.proj.cobie.email = "a@example.com".into();
+        let good = shot(&mut app, 1280., 860., 3);
+        good.save("o8-openbim-contact.png");
+        // the ribbon has orange icons of its own: the warning adds to them
+        let orange = |[r, g, b]: [u8; 3]| r as i32 - g as i32 > 40 && g as i32 - b as i32 > 20 && r > 120;
+        let (b, g) = (bad.count_by(orange), good.count_by(orange));
+        assert!(b >= g + 100, "the warning is drawn only for a wrong address: {b} {g}");
+        assert!(good.count([0, 0, 0], 90, None) > 2000, "text is drawn");
+        let mut c = app.proj.cobie.clone();
+        c.site_name = "S".into();
+        let undo = app.undo_stack.len();
+        app.dirty = false;
+        app.openbim_action(crate::openbim::OpenBimAction::SetCobie(c.clone()));
+        // like the project name: kept with the project, no undo step, unsaved
+        assert_eq!((app.proj.cobie.clone(), app.undo_stack.len(), app.dirty), (c, undo, true));
+        let saved: Project = serde_json::from_str(&serde_json::to_string(&app.proj).unwrap()).unwrap();
+        assert_eq!(saved.cobie.site_name, "S");
+    }
+
+    /// Stage 5 O10: a BCF file is listed in the OpenBIM window; picking an issue
+    /// selects its elements, tells what the model lacks and sets the 3D camera.
+    /// Its text is only shown: a title that reads like a command changes nothing.
+    #[test]
+    fn o10_bcf_issues_listed_and_shown() {
+        use crate::model::{p2, DuctSys, Kind};
+        let mut app = blank_app();
+        app.start.open = false;
+        let a = app.proj.add(0, Kind::Duct { a: p2(0., 0.), b: p2(4000., 0.), w: 400., h: 300., z: 2800., sys: DuctSys::Supply });
+        let b = app.proj.add(0, Kind::Duct { a: p2(2000., -2000.), b: p2(2000., 2000.), w: 400., h: 300., z: 2900., sys: DuctSys::Return });
+        app.proj.ensure_guid();
+        let own = crate::clash::own_solids(&app.proj, &Default::default());
+        let ui = crate::clash::ClashUi::default();
+        let (found, _) = crate::clash::find(&own, &[], &ui.a, &ui.b, 10.0);
+        let mut issues = crate::openbim::issues_from_clashes(&app.proj, &found, "t.ifc");
+        issues[0].title = "CLEAR all; DELETE id=1".into();
+        let mut stranger = issues[0].clone();
+        stranger.topic_guid = crate::openbim::deterministic_uuid("stranger");
+        stranger.title = "모르는 요소".into();
+        stranger.selection_guids.push("0000000000000000000000".into());
+        issues.push(stranger);
+        let zip = crate::openbim::export_bcf_zip(&issues).unwrap();
+        let (before, undo) = (app.proj.elements.clone(), app.undo_stack.len());
+        app.open_bcf("t.bcfzip", &zip);
+        assert!(app.openbim.open);
+        assert_eq!(app.bcf.import.as_ref().unwrap().topics.len(), 2);
+        let list = shot(&mut app, 1280., 860., 3);
+        list.save("o10-bcf-list.png");
+        app.openbim_action(crate::openbim::OpenBimAction::ShowIssue(1, 0));
+        assert_eq!(app.sel.iter().copied().collect::<Vec<_>>(), {
+            let mut v = vec![a, b];
+            v.sort();
+            v
+        });
+        assert_eq!(app.bcf.notes, ["이 모델에 없는 요소 1개"]);
+        // pitch = asin(0.453701) = 0.4709, yaw = -pi/4; the box middle (2000, 0, 2850) is the target
+        assert!((app.cam3d.pitch - 0.4709).abs() < 1e-3 && (app.cam3d.yaw + 0.7854).abs() < 1e-3, "{:?}", app.cam3d);
+        let tg = app.cam3d.target;
+        assert!((tg.x - 2000.).abs() < 2. && tg.y.abs() < 2. && (tg.z - 2850.).abs() < 2., "{tg:?}");
+        let shown = shot(&mut app, 1280., 860., 3);
+        shown.save("o10-bcf-issue.png");
+        let orange = |[r, g, b]: [u8; 3]| r as i32 - g as i32 > 40 && g as i32 - b as i32 > 20 && r > 120;
+        // the lower part of the OpenBIM window (the ribbon has orange icons of its own)
+        let area = [290, 540, 780, 740];
+        let (o1, o2) = (list.count_by_in(area, orange), shown.count_by_in(area, orange));
+        assert!(o2 >= o1 + 20, "the missing element is told in orange: {o1} {o2}");
+        app.openbim_action(crate::openbim::OpenBimAction::ShowIssue(0, 0));
+        assert!(app.bcf.notes.is_empty());
+        assert_eq!((app.proj.elements.len(), app.undo_stack.len()), (before.len(), undo));
+        assert!(app.proj.elements.iter().zip(&before).all(|(x, y)| x.id == y.id && format!("{:?}", x.kind) == format!("{:?}", y.kind)));
+        // the imported issues are not saved with the project
+        assert!(!serde_json::to_string(&app.proj).unwrap().contains("모르는 요소"));
+    }
+
+    /// One frame of the App with no window.
+    fn frame(app: &mut App) {
+        let ctx = eframe::egui::Context::default();
+        crate::theme::setup_fonts(&ctx);
+        let mut f = eframe::Frame::_new_kittest();
+        let _ = ctx.run(Default::default(), |ctx| <App as eframe::App>::update(app, ctx, &mut f));
+    }
+
+    fn bridge(app: &mut App, name: &str, args: serde_json::Value) -> serde_json::Value {
+        let raw = serde_json::json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": { "name": name, "arguments": args } }).to_string();
+        serde_json::from_str(&app.bridge_request(&raw).expect("reply")).unwrap()
+    }
+
+    /// 2c records-0: a new model or an IFC through MCP with any view open: no panic on
+    /// the next frame, no file (Ctrl+S cannot write over the one that was open), the
+    /// screen state of the old project gone; undo brings the path back.
+    #[test]
+    fn mcp_new_model_is_swapped_in_like_a_new_file() {
+        let dir = std::env::temp_dir().join(format!("planbom-2c-r0-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hospital.pbom");
+        let mut start = Project::blank();
+        start.name = "강남병원 본관".into();
+        start.add(0, Kind::Wall { a: crate::model::p2(0.0, 0.0), b: crate::model::p2(5000.0, 0.0), t: 200.0, h: 4000.0, wt: crate::model::WallType::Int200 });
+        std::fs::write(&path, serde_json::to_string_pretty(&start).unwrap()).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let views = start.views.len();
+        assert!(views >= 12, "{views}");
+        let ifc = crate::openbim::export_ifc4(&crate::sample::sample_project(), "x");
+        for (tool, args) in [("run_autonomous_bim", serde_json::json!({ "brief": { "preset": "office" }, "base": "new" })), ("import_ifc", serde_json::json!({ "ifc": ifc }))] {
+            for v in 0..views {
+                let mut app = headless();
+                app.swap_project(start.clone(), Some(path.clone()));
+                app.dirty = false;
+                app.cur_view = v;
+                app.temp_hidden = [1].into_iter().collect();
+                app.sched_level = Some(1);
+                // stage 5 decision 8: import_ifc is a tool again
+                let r=bridge(&mut app,tool,args.clone());
+                assert!(r.get("error").is_none(), "{tool}: {r}");
+                frame(&mut app);
+                assert_eq!(app.file, None, "{tool} view {v}");
+                assert!(app.cur_view < app.proj.views.len() && app.temp_hidden.is_empty(), "{tool} view {v}");
+                if v == 0 {
+                    // Ctrl+S has no file to write to (it asks where, a dialog the test
+                    // cannot open); the one that was open is as it was
+                    assert_eq!(std::fs::read(&path).unwrap(), bytes, "{tool}");
+                    bridge(&mut app, "undo", serde_json::json!({}));
+                    frame(&mut app);
+                    assert_eq!(app.file.as_deref(), Some(path.as_path()), "{tool}: undo brings the path back");
+                    assert_eq!(app.proj.name, "강남병원 본관");
+                }
+            }
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 2c records-2: load_project over unsaved work is refused and changes nothing;
+    /// saved, it opens as one undo step that brings the old project back.
+    #[test]
+    fn mcp_load_project_keeps_unsaved_work() {
+        let dir = std::env::temp_dir().join(format!("planbom-2c-r2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let other = dir.join("other.pbom");
+        let mut o = Project::blank();
+        o.add(0, Kind::Column { p: crate::model::p2(0.0, 0.0), w: 400.0, d: 400.0, h: 4000.0 });
+        std::fs::write(&other, serde_json::to_string(&o).unwrap()).unwrap();
+        let mut app = blank_app();
+        for i in 0..10 {
+            run(&mut app, &format!("WALL p1=(0,{}) p2=(5000,{})", i * 1000, i * 1000));
+        }
+        app.undo();
+        let state = |a: &App| (serde_json::to_string(&a.proj.elements).unwrap(), a.undo_stack.len(), a.redo_stack.len());
+        let before = state(&app);
+        assert_eq!((app.proj.elements.len(), before.1, before.2), (9, 9, 1));
+        let r = bridge(&mut app, "load_project", serde_json::json!({ "path": other.to_string_lossy() }));
+        assert!(r["result"]["isError"]==true&&r["result"]["content"][0]["text"].as_str().is_some_and(|m| m.contains("저장하지 않은 변경")), "{r}");
+        assert_eq!(state(&app), before, "the model, undo and redo are as they were");
+        assert!(app.dirty);
+        // saved: it opens, unsaved mark off, and one undo brings the nine walls back
+        app.dirty = false;
+        bridge(&mut app, "load_project", serde_json::json!({ "path": other.to_string_lossy() }));
+        assert_eq!(app.proj.elements.len(), 1);
+        assert!(!app.dirty);
+        assert_eq!(app.file.as_deref(), Some(other.as_path()));
+        app.undo();
+        assert_eq!(serde_json::to_string(&app.proj.elements).unwrap(), before.0);
+        assert_eq!(app.file, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn run(app: &mut App, s: &str) {
+        crate::planscript::apply_script(app, s, crate::planscript::EchoSource::User, "test");
+    }
+
+    /// commands-0 and studio-0: UNDO and REDO typed on the command line run first and the
+    /// rest is worked out on the model they leave, so storey changes undo and redo keeps
+    /// its entries.
+    #[test]
+    fn typed_undo_and_redo_after_level_and_shaft() {
+        let mut app = blank_app();
+        let h0 = app.proj.levels[0].height;
+        let name0 = app.proj.levels[0].name.clone();
+        run(&mut app, "WALL p1=(0,0) p2=(5000,0)");
+        run(&mut app, &format!("LEVEL \"{name0}\" h=3000"));
+        assert_eq!(app.proj.levels[0].height, 3000.0);
+        run(&mut app, "UNDO");
+        assert_eq!((app.proj.levels[0].height, app.proj.elements.len()), (h0, 1), "first UNDO undoes the storey height");
+        run(&mut app, "UNDO");
+        assert_eq!((app.proj.levels[0].height, app.proj.elements.len()), (4000.0, 0), "second UNDO removes the wall");
+        assert_eq!(app.redo_stack.len(), 2);
+
+        // SHAFT adds storeys; UNDO takes the elements and the storeys back
+        let mut app = blank_app();
+        let before = serde_json::to_string(&(&app.proj.elements, &app.proj.levels, app.proj.next_id)).unwrap();
+        run(&mut app, "SHAFT pos=(1000,1000) levels=4");
+        assert_eq!(app.proj.levels.len(), 4);
+        assert!(!app.proj.elements.is_empty());
+        let after = serde_json::to_string(&(&app.proj.elements, &app.proj.levels, app.proj.next_id)).unwrap();
+        run(&mut app, "UNDO");
+        assert_eq!(serde_json::to_string(&(&app.proj.elements, &app.proj.levels, app.proj.next_id)).unwrap(), before, "UNDO after SHAFT");
+        // tests-21 U5: redo keeps the storeys SHAFT added, and the same elements
+        run(&mut app, "REDO");
+        assert_eq!(serde_json::to_string(&(&app.proj.elements, &app.proj.levels, app.proj.next_id)).unwrap(), after, "REDO after SHAFT");
+
+        // Ctrl+Z three times, then a typed REDO: one step comes back and two stay to redo
+        let mut app = blank_app();
+        run(&mut app, &format!("LEVEL \"{name0}\" h=3000"));
+        run(&mut app, "WALL p1=(0,0) p2=(5000,0)");
+        run(&mut app, "WALL p1=(0,1000) p2=(5000,1000)");
+        for _ in 0..3 {
+            app.undo();
+        }
+        assert_eq!(app.redo_stack.len(), 3);
+        run(&mut app, "REDO");
+        assert_eq!(app.redo_stack.len(), 2, "REDO must not clear the redo list");
+        assert_eq!((app.proj.levels[0].height, app.proj.elements.len()), (3000.0, 0));
+        app.redo();
+        app.redo();
+        assert_eq!(app.proj.elements.len(), 2);
+        // a script of UNDO with nothing else changes nothing more
+        let n = app.undo_stack.len();
+        run(&mut app, "UNDO\nBIMCHECK");
+        assert_eq!((app.undo_stack.len(), app.redo_stack.len()), (n - 1, 1));
+    }
+
+    /// tests-21 (U2a, U2b, U3, U7, U4, U6): a change of a storey name alone, or its floor
+    /// height alone, is applied and undone; next_id comes back; when storeys go away
+    /// the views and the current storey stay in range.
+    #[test]
+    fn storey_only_changes_undo_and_stay_in_range() {
+        let mut app = blank_app();
+        let name1 = app.proj.levels[1].name.clone();
+        run(&mut app, &format!("LEVEL \"{name1}\"\nLEVEL name=\"{name1}\" elev=4500"));
+        assert_eq!(app.proj.levels[1].elev, 4500.0, "U2b: floor height alone is applied");
+        app.undo();
+        assert_eq!(app.proj.levels[1].elev, 4000.0, "U2b: and undone");
+        let mut p = app.proj.clone();
+        p.levels[1].name = "XX".into();
+        // the name change alone, through the same entry the command line uses
+        let e = crate::model::UndoEntry::for_change(&app.proj, &p, false, 0, None).expect("U2a: a name change is a change");
+        let mut q = p.clone();
+        let (mut cv, mut rec) = (0, None);
+        let back = e.swap_into(&mut q, crate::model::UndoSide { cur_view: &mut cv, run: &mut rec });
+        assert_eq!(q.levels[1].name, name1, "U2a: undone");
+        let mut r = q.clone();
+        back.swap_into(&mut r, crate::model::UndoSide { cur_view: &mut cv, run: &mut rec });
+        assert_eq!(r.levels[1].name, "XX", "U2a: redone");
+        // next_id comes back with the elements (U3) and with the storeys (U7)
+        let id0 = app.proj.next_id;
+        run(&mut app, "WALL p1=(0,0) p2=(5000,0)");
+        assert!(app.proj.next_id > id0);
+        app.undo();
+        assert_eq!(app.proj.next_id, id0, "U3");
+        run(&mut app, "SHAFT pos=(1000,1000) levels=4");
+        // look at the top storey, then undo: the storeys shrink back to 2
+        let top = app.proj.levels.len() - 1;
+        let v = app.cur_view;
+        app.proj.views[v].level = top;
+        for i in 0..app.proj.views.len() {
+            app.proj.views[i].level = top;
+        }
+        app.undo();
+        assert_eq!(app.proj.next_id, id0, "U7");
+        assert_eq!(app.proj.levels.len(), 2);
+        assert!(app.proj.views.iter().all(|v| v.level < 2), "U4: views on a storey that is gone");
+        assert!(app.level() < app.proj.levels.len() && app.cur_view < app.proj.views.len(), "U6: current storey in range");
+    }
+
+    /// 7.4 and 4.2 (studio-2, studio-5): a result is refused when the open project
+    /// changed after the run started, whatever changed (prices, storeys, risers,
+    /// underlays, parts); views alone do not count; nothing of the user's is lost.
+    #[test]
+    fn apply_refuses_a_changed_model() {
+        let mut app = headless();
+        app.swap_project(crate::sample::sample_project(), Some(PathBuf::from("mine.planbom")));
+        let start = app.proj.clone();
+        let mut b = crate::autobim::BimProgramBrief::default();
+        b.level = start.levels.len();
+        let mut rb = crate::brief::ResolvedBrief { brief: b, ..Default::default() };
+        rb.base = Some(crate::brief::BriefBase::Current);
+        let res = crate::autobim::run_autonomous_bim_loop(&start, &rb, &crate::autobim::AutoBimConfig { offline_mode: true, ..Default::default() }, None);
+        assert!(res.built, "{:?}", res.issues);
+        let rec = || std::sync::Arc::new(crate::autobim::RunRecord::of(&res, None, &crate::bimcheck::BimCheckConfig::default()));
+        let edits: Vec<(&str, Box<dyn Fn(&mut Project)>)> = vec![
+            ("price", Box::new(|p: &mut Project| {
+                p.prices.insert("x".into(), 123_456.0);
+            })),
+            ("storey", Box::new(|p: &mut Project| {
+                p.push_level("new".into(), 4_000.0);
+            })),
+            ("riser", Box::new(|p: &mut Project| {
+                crate::mepeng::create_vertical_riser(p, crate::mepeng::RiserKind::Tray, 500.0, 500.0, 0, 1);
+            })),
+        ];
+        for (what, edit) in edits {
+            let mut a = headless();
+            a.swap_project(start.clone(), Some(PathBuf::from("mine.planbom")));
+            edit(&mut a.proj);
+            let mine = serde_json::to_string(&a.proj).unwrap();
+            let r = a.apply_run_result(res.project.clone(), true, Some(&start), rec());
+            assert!(r.is_err(), "{what}: applied over a changed model");
+            assert_eq!(serde_json::to_string(&a.proj).unwrap(), mine, "{what}: the user's work is kept");
+        }
+        // 2c 4.2: an underlay or a part is not the model; applied, and kept
+        let kept: Vec<(&str, Box<dyn Fn(&mut Project)>)> = vec![
+            ("underlay", Box::new(|p: &mut Project| {
+                p.underlays.push(crate::underlay::Underlay { path: "a.dxf".into(), name: "a".into(), level: 0, unit_mm: 1.0, offset: [0.0, 0.0], rot_deg: 0.0, visible: true, halftone: true, snap: true, hidden_layers: vec![] });
+            })),
+            ("part", Box::new(|p: &mut Project| {
+                let part = p.parts.first().cloned().expect("the sample has parts");
+                p.parts.push(part);
+            })),
+        ];
+        for (what, edit) in kept {
+            let mut a = headless();
+            a.swap_project(start.clone(), Some(PathBuf::from("mine.planbom")));
+            edit(&mut a.proj);
+            let (u, pa) = (a.proj.underlays.len(), a.proj.parts.len());
+            a.apply_run_result(res.project.clone(), true, Some(&start), rec()).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!((a.proj.underlays.len(), a.proj.parts.len()), (u, pa), "{what}: kept after apply");
+            assert_eq!(a.proj.elements.len(), res.project.elements.len(), "{what}");
+        }
+        // a view setting only: applied
+        let mut a = headless();
+        a.swap_project(start.clone(), Some(PathBuf::from("mine.planbom")));
+        a.proj.views[0].name.push('*');
+        a.apply_run_result(res.project.clone(), true, Some(&start), rec()).expect("views do not count");
+        assert_eq!(a.file, Some(PathBuf::from("mine.planbom")));
+        assert_eq!(a.proj.elements.len(), res.project.elements.len());
+    }
+
+    /// studio-10, studio-11: a whole new project clears the MEP window's tables and a
+    /// storey choice past its storeys; the recommended sizes change only the pipe they
+    /// were worked out for; the MEP buttons and the Levels window leave undo steps and
+    /// mark the project unsaved.
+    #[test]
+    fn screen_state_cleared_and_window_edits_undo() {
+        let mut app = headless();
+        let mut tagged=crate::sample::sample_project();
+        for e in &mut tagged.elements{if matches!(e.kind,Kind::Pipe{..}){e.note="Q=100LPM".into()}}
+        app.swap_project(tagged.clone(), None);
+        app.mepeng.hydro_report = Some(crate::mepeng::analyze_hydronics(&app.proj, &app.mepeng.hydro_cfg));
+        app.sched_level = Some(2);
+        let mut rep = app.mepeng.hydro_report.clone().unwrap();
+        assert!(!rep.rows.is_empty(), "the sample has pipes");
+        for r in rep.rows.iter_mut() {
+            r.recommended_dn = r.current_dn + 50.0;
+        }
+        let n = rep.rows.len();
+        app.apply_whole_project(Project::blank(), false, None);
+        assert!(app.mepeng.hydro_report.is_none() && app.mepeng.last_bwo.is_empty(), "old tables");
+        assert_eq!(app.sched_level, None, "storey 3 of a 2-storey model");
+        // the old table on a new model with the same ids changes nothing
+        let mut other = tagged.clone();
+        for e in other.elements.iter_mut() {
+            if let Kind::Pipe { dia, .. } = &mut e.kind {
+                *dia += 7.0;
+            }
+        }
+        assert_eq!(crate::mepeng::apply_recommended_pipe_sizes(&mut other, &rep), 0);
+        // on the model it was made for, every row applies
+        assert_eq!(crate::mepeng::apply_recommended_pipe_sizes(&mut tagged, &rep), n);
+        // a MEP button: one undo step, unsaved
+        let mut app = blank_app();
+        app.dirty = false;
+        let before = app.proj.clone();
+        crate::mepeng::create_vertical_riser(&mut app.proj, crate::mepeng::RiserKind::Tray, 500.0, 500.0, 0, 1);
+        app.push_undo_from(&before);
+        assert!(app.dirty && app.undo_stack.len() == 1);
+        app.undo();
+        assert!(app.proj.elements.is_empty());
+        // the Levels window: three edits in a row are one step; adding is another
+        let mut app = blank_app();
+        app.dirty = false;
+        for h in [3_000.0, 3_100.0, 3_200.0] {
+            let (l, v) = (app.proj.levels.clone(), app.proj.views.clone());
+            app.proj.levels[0].height = h;
+            app.record_level_edit(l, v, false);
+        }
+        assert!(app.dirty);
+        assert_eq!(app.undo_stack.len(), 1, "edits in a row are one step");
+        let (l, v) = (app.proj.levels.clone(), app.proj.views.clone());
+        app.record_level_edit(l, v, true);
+        app.proj.push_level("3F".into(), 4_000.0);
+        assert_eq!(app.undo_stack.len(), 2);
+        app.undo();
+        assert_eq!((app.proj.levels.len(), app.proj.levels[0].height), (2, 3_200.0));
+        app.undo();
+        assert_eq!(app.proj.levels[0].height, 4_000.0);
+    }
+
+    /// studio-18: undo after applying keeps the read file of a link the project brings back.
+    #[test]
+    fn swap_keeps_link_files_undo_can_bring_back() {
+        let mut app = blank_app();
+        app.proj.nwlinks.push(serde_json::from_value(serde_json::json!({ "path": "web:x.nwd", "name": "x", "unit_mm": 1.0, "offset": [0.0, 0.0, 0.0] })).expect("link"));
+        let f = std::sync::Arc::new(crate::nwlink::Loaded::read(&crate::examples::builtin("coordination.nwd").unwrap()).unwrap());
+        app.nw.put("web:x.nwd", f.clone());
+        app.nw.put("web:gone.nwd", f);
+        app.apply_whole_project(Project::blank(), false, None);
+        // undo can bring back x.nwd: its file stays read; the other one is let go
+        assert!(matches!(app.nw.file("web:x.nwd"), Some(Ok(_))), "the file of a link undo brings back");
+        assert!(matches!(app.nw.file("web:gone.nwd"), Some(Err(_))), "a file no project has");
+        app.undo();
+        assert_eq!(app.proj.nwlinks.len(), 1);
+        assert!(matches!(app.nw.file("web:x.nwd"), Some(Ok(_))), "after undo");
+    }
+
+    /// tests-14 (501 to 503) and item 2: applying a new model clears the file path and
+    /// keeps the run record; undo brings back the model, its levels, file path and
+    /// record; redo the applied ones; BIMCHECK scores with the record.
+    #[test]
+    fn apply_undo_redo_keep_file_levels_and_run_record() {
+        let mut app = headless();
+        let mut first = Project::blank();
+        first.levels.push(crate::model::Level { name: "L2".into(), elev: 4000.0, height: 4000.0 });
+        first.levels.push(crate::model::Level { name: "L3".into(), elev: 8000.0, height: 4000.0 });
+        first.add(0, Kind::Wall { a: crate::model::p2(-9000.0, 0.0), b: crate::model::p2(-9000.0, 5000.0), t: 200.0, h: 4000.0, wt: crate::model::WallType::Ext300 });
+        app.swap_project(first.clone(), Some(PathBuf::from("mine.planbom")));
+        app.dirty = false;
+        let json0 = serde_json::to_string(&app.proj).unwrap();
+        let mut b = crate::autobim::BimProgramBrief::from_preset(crate::autobim::BriefPreset::OfficeStandard);
+        b.budget_krw = Some(100_000_000.0);
+        let rb = crate::brief::ResolvedBrief { brief: b, ..Default::default() };
+        let res = crate::autobim::run_autonomous_bim_loop(&Project::blank(), &rb, &crate::autobim::AutoBimConfig { offline_mode: true, ..Default::default() }, None);
+        let rec = crate::autobim::RunRecord::of(&res, None, &crate::bimcheck::BimCheckConfig::default());
+        let built = serde_json::to_string(&res.project).unwrap();
+        app.apply_whole_project(res.project.clone(), false, Some(std::sync::Arc::new(rec)));
+        assert_eq!(app.file, None, "501: a new model must not keep the old file");
+        assert!(app.dirty && app.run_record.is_some());
+        // BIMCHECK with the record: the run's verdict (budget over)
+        let out = crate::planscript::preview_script_with(&app.proj, 0, "BIMCHECK", app.run_record.as_deref());
+        let line = out.outcomes.iter().map(|o| o.message.clone()).collect::<Vec<_>>().join(" ");
+        assert!(line.contains("verdict=미달") && line.contains("quality_score=") && line.contains("grade="), "{line}");
+        app.undo();
+        assert_eq!(serde_json::to_string(&app.proj).unwrap(), json0);
+        assert_eq!(app.proj.levels.len(), first.levels.len(), "502: the levels come back");
+        assert_eq!(app.file, Some(PathBuf::from("mine.planbom")), "503: the file path comes back");
+        assert!(app.run_record.is_none());
+        let out = crate::planscript::preview_script_with(&app.proj, 0, "BIMCHECK", app.run_record.as_deref());
+        assert!(out.outcomes.iter().any(|o| o.message.contains(crate::autobim::NO_BRIEF_LINE)), "{:?}", out.outcomes.iter().map(|o| &o.message).collect::<Vec<_>>());
+        app.redo();
+        assert_eq!(serde_json::to_string(&app.proj).unwrap(), built);
+        assert_eq!(app.file, None);
+        assert!(app.run_record.is_some());
+        // opening another project drops the record
+        app.swap_project(Project::blank(), None);
+        assert!(app.run_record.is_none());
+    }
+
+    /// What undo must never touch (2c 3.1): prices, underlays, links, parts, name, path.
+    fn settings_of(app: &App) -> String {
+        let p = &app.proj;
+        serde_json::to_string(&(&p.prices, &p.underlays, &p.nwlinks, &p.parts, &p.name, &app.file)).unwrap()
+    }
+
+    /// Everything else done between the steps of (가) and (나): save as, a price, an
+    /// underlay, a link, a part, a new name.
+    fn other_work(app: &mut App) {
+        app.file = Some(PathBuf::from("B.planbom"));
+        app.proj.prices.insert("WALL".into(), 77_000.0);
+        app.proj.underlays.push(crate::underlay::Underlay { path: "a.dxf".into(), name: "a".into(), level: 0, unit_mm: 1.0, offset: [0.0, 0.0], rot_deg: 0.0, visible: true, halftone: true, snap: true, hidden_layers: vec![] });
+        app.proj.nwlinks.push(serde_json::from_value(serde_json::json!({ "path": "web:y.nwd", "name": "y", "unit_mm": 1.0, "offset": [0.0, 0.0, 0.0] })).unwrap());
+        let part = crate::sample::sample_project().parts.first().cloned().expect("the sample has parts");
+        app.proj.parts.push(part);
+        app.proj.name = "renamed".into();
+    }
+
+    /// cli-6: the checked assertions on undo, the apply record, storey edits, push_undo_from
+    /// and swapping the project (numbers as the review gave them).
+    #[test]
+    fn undo_record_and_level_edit_values() {
+        // UNDO and REDO on several lines each count
+        let mut app = blank_app();
+        run(&mut app, "WALL p1=(0,0) p2=(5000,0)");
+        run(&mut app, "WALL p1=(0,1000) p2=(5000,1000)");
+        run(&mut app, "UNDO\nUNDO");
+        assert_eq!((app.proj.elements.len(), app.redo_stack.len()), (0, 2));
+        run(&mut app, "REDO\nREDO");
+        assert_eq!((app.proj.elements.len(), app.undo_stack.len()), (2, 2));
+        // the record goes with the model a script undoes to (budget 1억: 미달)
+        let mut app = blank_app();
+        bridge(&mut app, "run_autonomous_bim", serde_json::json!({ "brief": { "preset": "office", "budget_krw": 1e8 } }));
+        assert!(app.run_record.is_some(), "apply_run_result keeps the record");
+        run(&mut app, "WALL p1=(0,0) p2=(5000,0)");
+        let r = crate::planscript::apply_script(&mut app, "UNDO\nBIMCHECK", crate::planscript::EchoSource::User, "test");
+        assert!(r.outcomes.iter().any(|o| o.message.contains("verdict=미달")), "{:?}", r.outcomes.iter().map(|o| &o.message).collect::<Vec<_>>());
+        // same_content sees the name, the links and storey values
+        let a = Project::blank();
+        let mut b = a.clone();
+        b.name.push('x');
+        assert!(!same_content(&a, &b));
+        let mut b = a.clone();
+        b.nwlinks.push(serde_json::from_value(serde_json::json!({ "path": "web:y.nwd", "name": "y", "unit_mm": 1.0, "offset": [0.0, 0.0, 0.0] })).unwrap());
+        assert!(!same_content(&a, &b));
+        let a = blank_app().proj;
+        let mut b = a.clone();
+        b.levels[1].height += 100.0;
+        assert!(!same_content(&a, &b));
+        // a height edit after an undo is a step of its own; undoing it keeps the file
+        let edit = |app: &mut App, i: usize, h: f32| {
+            let (l, v) = (app.proj.levels.clone(), app.proj.views.clone());
+            app.proj.levels[i].height = h;
+            app.record_level_edit(l, v, false);
+        };
+        let mut app = blank_app();
+        app.file = Some(PathBuf::from("A.planbom"));
+        let rev = app.rev;
+        edit(&mut app, 0, 3_000.0);
+        assert!(app.rev > rev, "the first edit is a change");
+        run(&mut app, "WALL p1=(0,0) p2=(5000,0)");
+        app.undo();
+        edit(&mut app, 0, 3_500.0);
+        assert_eq!((app.undo_stack.len(), app.redo_stack.len()), (2, 0));
+        app.undo();
+        assert_eq!(app.proj.levels[0].height, 3_000.0);
+        assert_eq!(app.file, Some(PathBuf::from("A.planbom")));
+        // after removing a storey, an edit is its own step
+        let mut app = blank_app();
+        app.proj.levels.push(crate::model::Level { name: "3층".into(), elev: 99_000.0, height: 4_000.0 });
+        let n = app.undo_stack.len();
+        app.remove_level(app.proj.levels.len() - 1);
+        edit(&mut app, 0, 3_300.0);
+        assert_eq!(app.undo_stack.len(), n + 2);
+        // edit, undo, redo, edit: two steps
+        let mut app = blank_app();
+        edit(&mut app, 0, 3_000.0);
+        app.undo();
+        app.redo();
+        edit(&mut app, 0, 3_200.0);
+        assert_eq!(app.undo_stack.len(), 2);
+        // an edit after an apply, undone: the record stays
+        let mut app = blank_app();
+        bridge(&mut app, "run_autonomous_bim", serde_json::json!({ "brief": { "preset": "office" } }));
+        edit(&mut app, 0, 3_700.0);
+        app.undo();
+        assert!(app.run_record.is_some());
+        // push_undo_from with nothing changed adds no step and keeps the redo list
+        let mut app = blank_app();
+        run(&mut app, "WALL p1=(0,0) p2=(5000,0)");
+        app.undo();
+        let same = app.proj.clone();
+        app.push_undo_from(&same);
+        assert_eq!((app.undo_stack.len(), app.redo_stack.len()), (0, 1));
+        let before = app.proj.clone();
+        let rev = app.rev;
+        app.proj.add(0, Kind::Pipe { a: crate::model::p2(0.0, 0.0), b: crate::model::p2(0.0, 0.0), dia: 100.0, z: 0.0, sys: crate::model::PipeSys::ColdWater });
+        app.push_undo_from(&before);
+        assert_eq!((app.undo_stack.len(), app.redo_stack.len()), (1, 0));
+        assert!(app.rev > rev);
+        // swapping the project clears typing and the crossing table
+        let mut app = blank_app();
+        app.text_input = Some((crate::model::p2(0.0, 0.0), "x".into(), true));
+        app.mepeng.last_crossing = Some(Default::default());
+        app.swap_project(Project::blank(), None);
+        assert!(app.text_input.is_none() && app.mepeng.last_crossing.is_none());
+    }
+
+    /// 2c 3.1 (가): a storey height edit and a wall undone; the other work and the path stay.
+    #[test]
+    fn undo_of_a_level_edit_keeps_settings_and_path() {
+        let mut app = blank_app();
+        app.file = Some(PathBuf::from("A.planbom"));
+        let h0 = app.proj.levels[0].height;
+        let (l, v) = (app.proj.levels.clone(), app.proj.views.clone());
+        app.proj.levels[0].height = 3_600.0;
+        app.record_level_edit(l, v, false);
+        other_work(&mut app);
+        let kept = settings_of(&app);
+        run(&mut app, "WALL p1=(0,0) p2=(5000,0)");
+        assert_eq!(app.proj.elements.len(), 1);
+        app.undo();
+        app.undo();
+        assert_eq!((app.proj.levels[0].height, app.proj.elements.len()), (h0, 0), "the height and the wall come back");
+        assert_eq!(settings_of(&app), kept, "prices, underlays, links, parts, name and path stay");
+        app.redo();
+        assert_eq!(app.proj.levels[0].height, 3_600.0);
+        assert_eq!(settings_of(&app), kept);
+    }
+
+    /// A finished `현재 모델` run on `start` (2F on its top).
+    fn current_run(start: &Project) -> (Project, std::sync::Arc<crate::autobim::RunRecord>) {
+        let mut b = crate::autobim::BimProgramBrief::default();
+        b.level = start.levels.len();
+        let mut rb = crate::brief::ResolvedBrief { brief: b, ..Default::default() };
+        rb.base = Some(crate::brief::BriefBase::Current);
+        let res = crate::autobim::run_autonomous_bim_loop(start, &rb, &crate::autobim::AutoBimConfig { offline_mode: true, ..Default::default() }, None);
+        assert!(res.built, "{:?}", res.issues);
+        let rec = std::sync::Arc::new(crate::autobim::RunRecord::of(&res, None, &crate::bimcheck::BimCheckConfig::default()));
+        (res.project, rec)
+    }
+
+    /// 2c 3.1 (나): the same with a `base=current` apply; also 4.2 (the views and their
+    /// settings stay, views for new storeys are added) and 4.3 (the plan of the first
+    /// target storey is shown).
+    #[test]
+    fn undo_of_a_current_apply_keeps_settings_and_path() {
+        let mut app = blank_app();
+        app.file = Some(PathBuf::from("A.planbom"));
+        app.proj.views[0].hidden.push(crate::model::Cat::Duct);
+        let start = app.proj.clone();
+        let before = serde_json::to_string(&(&app.proj.elements, &app.proj.levels, &app.proj.views)).unwrap();
+        let (p, rec) = current_run(&start);
+        let first = rec.levels.lowest().unwrap();
+        app.apply_run_result(p.clone(), true, Some(&start), rec).expect("applies");
+        assert!(app.proj.views[0].hidden.contains(&crate::model::Cat::Duct), "4.2: view settings stay");
+        assert_eq!(serde_json::to_string(&app.proj.views[..start.views.len()]).unwrap(), serde_json::to_string(&start.views).unwrap(), "4.2: the views stay");
+        assert!(app.proj.views.iter().all(|v| v.level < app.proj.levels.len()));
+        assert!((0..app.proj.levels.len()).all(|l| app.proj.views.iter().any(|v| v.level == l)), "every storey has a view");
+        assert_eq!((app.view().level, app.view().ceiling), (first, false), "4.3: the plan of the first target storey");
+        assert_eq!(app.file, Some(PathBuf::from("A.planbom")));
+        other_work(&mut app);
+        let kept = settings_of(&app);
+        run(&mut app, "WALL p1=(0,0) p2=(5000,0)");
+        app.undo();
+        app.undo();
+        assert_eq!(serde_json::to_string(&(&app.proj.elements, &app.proj.levels, &app.proj.views)).unwrap(), before, "the model before the run");
+        assert!(app.run_record.is_none());
+        assert_eq!(settings_of(&app), kept, "prices, underlays, links, parts, name and path stay");
+        app.redo();
+        assert_eq!(app.proj.elements.len(), p.elements.len());
+        assert!(app.run_record.is_some());
+        assert_eq!(settings_of(&app), kept);
+    }
+
+    /// 2c 3.1 (다): open A, save as B, undo everything, save: A is not written.
+    #[test]
+    fn undo_after_save_as_does_not_write_the_old_file() {
+        let dir = std::env::temp_dir().join(format!("planbom-2c-saveas-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("A.planbom"), dir.join("B.planbom"));
+        std::fs::write(&a, serde_json::to_string_pretty(&Project::blank()).unwrap()).unwrap();
+        let a_bytes = std::fs::read(&a).unwrap();
+        let mut app = blank_app();
+        app.file = Some(a.clone());
+        let (l, v) = (app.proj.levels.clone(), app.proj.views.clone());
+        app.proj.levels[1].height = 3_300.0;
+        app.record_level_edit(l, v, false);
+        let (p, rec) = current_run(&app.proj.clone());
+        let start = app.proj.clone();
+        app.apply_run_result(p, true, Some(&start), rec).unwrap();
+        app.file = Some(b.clone());
+        while !app.undo_stack.is_empty() {
+            app.undo();
+        }
+        assert_eq!(app.file.as_deref(), Some(b.as_path()), "undo keeps the path saved last");
+        std::fs::write(app.file.as_ref().unwrap(), serde_json::to_string_pretty(&app.proj).unwrap()).unwrap();
+        assert_eq!(std::fs::read(&a).unwrap(), a_bytes, "A is unchanged");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 2c 3.1 (라): SHAFT levels=4, undo, redo: the views match a saved copy.
+    #[test]
+    fn shaft_undo_redo_brings_views_back() {
+        let mut app = blank_app();
+        let views = |a: &App| a.proj.views.iter().map(|v| (v.name.clone(), v.level)).collect::<Vec<_>>();
+        let before = views(&app);
+        run(&mut app, "SHAFT pos=(1000,1000) levels=4");
+        let after = views(&app);
+        assert!(after.len() > before.len(), "SHAFT made views for its storeys");
+        app.undo();
+        assert_eq!(views(&app), before);
+        app.redo();
+        assert_eq!(views(&app), after);
+    }
+
+    /// 2c 3.2, 3.3: removing an empty storey below moves the run record with the model:
+    /// same verdict and score before, after and after undo; the schedule storey and the
+    /// view shown stay in range.
+    #[test]
+    fn removing_an_empty_storey_keeps_the_run_record() {
+        let mut app = blank_app();
+        // an empty storey below: B1 under 1F
+        app.proj.levels.insert(0, crate::model::Level { name: "B1".into(), elev: -4_000.0, height: 4_000.0 });
+        app.proj.make_default_views();
+        app.proj.add(1, Kind::Wall { a: crate::model::p2(0.0, 0.0), b: crate::model::p2(5000.0, 0.0), t: 200.0, h: 4000.0, wt: crate::model::WallType::Ext300 });
+        let (p, rec) = current_run(&app.proj.clone());
+        let start = app.proj.clone();
+        app.apply_run_result(p, true, Some(&start), rec).unwrap();
+        let card = |a: &App| {
+            let r = a.run_record.as_ref().expect("record");
+            let out = crate::planscript::preview_script_with(&a.proj, 0, "BIMCHECK", Some(r));
+            out.outcomes.iter().map(|o| o.message.clone()).collect::<Vec<_>>().join(" ")
+        };
+        let c0 = card(&app);
+        let lv0 = app.run_record.as_ref().unwrap().levels.clone();
+        app.sched_level = Some(app.proj.levels.len() - 1);
+        app.cur_view = app.proj.views.len() - 1;
+        app.remove_level(0);
+        assert_eq!(app.run_record.as_ref().unwrap().levels, crate::model::Storeys::from(lv0.lowest().unwrap() - 1..lv0.top().unwrap()), "the run's storeys move down");
+        // tests-1: scored again on the model without B1: the same verdict and score, the
+        // B1 riser warning gone, and the card one more edit would give
+        let head = |c: &str| c.split(" defects=").next().unwrap().to_string();
+        let c1 = card(&app);
+        assert_eq!(head(&c1), head(&c0), "same verdict and score after");
+        let r = app.run_record.as_ref().unwrap();
+        assert!(!r.scorecard.defects.iter().any(|d| d.message.contains("B1")), "{:?}", r.scorecard.defects.iter().map(|d| &d.message).collect::<Vec<_>>());
+        let mut edited = app.proj.clone();
+        edited.add(0, Kind::Text { p: crate::model::p2(0.0, 0.0), s: "x".into(), size: 300.0 });
+        let fresh = r.card_for(&edited);
+        assert_eq!((fresh.verdict, fresh.defects.len()), (r.scorecard.verdict, r.scorecard.defects.len()));
+        assert!(app.sched_level.is_none_or(|l| l < app.proj.levels.len()));
+        assert!(app.cur_view < app.proj.views.len());
+        assert!(app.proj.views.iter().all(|v| v.level < app.proj.levels.len()));
+        app.undo();
+        assert_eq!(app.run_record.as_ref().unwrap().levels, lv0);
+        assert_eq!(card(&app), c0, "and after undo");
+        // 2f 1.5: a record whose table has only the storey removed is dropped
+        let r = (**app.run_record.as_ref().unwrap()).clone();
+        assert_eq!(r.model.run_table.rows.len(), 1);
+        assert!(r.without_level(r.levels.lowest().unwrap()).is_none());
+    }
+
+    /// 2c 3.4: Levels window edits merge only while nothing else happens; undo starts
+    /// a new step; a script that changes nothing adds none; deleted elements leave the
+    /// selection.
+    #[test]
+    fn level_edits_merge_by_step_number() {
+        let mut app = blank_app();
+        let edit = |app: &mut App, h: f32| {
+            let (l, v) = (app.proj.levels.clone(), app.proj.views.clone());
+            app.proj.levels[0].height = h;
+            app.record_level_edit(l, v, false);
+        };
+        edit(&mut app, 3_000.0);
+        edit(&mut app, 3_100.0);
+        assert_eq!(app.undo_stack.len(), 1);
+        run(&mut app, "WALL p1=(0,0) p2=(5000,0)");
+        app.undo();
+        // the stack is back to 1 deep, as after the edits; the next edit is a new step
+        edit(&mut app, 3_200.0);
+        assert_eq!(app.undo_stack.len(), 2, "an undo in between starts a new step");
+        app.undo();
+        assert_eq!(app.proj.levels[0].height, 3_100.0);
+        let n = app.undo_stack.len();
+        run(&mut app, "BIMCHECK");
+        assert_eq!(app.undo_stack.len(), n, "no change, no step");
+        run(&mut app, "WALL p1=(0,0) p2=(5000,0)");
+        let id = app.proj.elements[0].id;
+        app.sel = [id].into_iter().collect();
+        run(&mut app, &format!("DELETE id={id}"));
+        assert!(app.proj.elements.is_empty(), "the wall is deleted");
+        assert!(app.sel.is_empty(), "and leaves the selection");
+    }
+
+    /// 2c 3.5: apply a model with a link, read its file, undo, redo: still read.
+    #[test]
+    fn link_file_survives_undo_and_redo_of_an_apply() {
+        let mut app = blank_app();
+        let mut p = Project::blank();
+        p.nwlinks.push(serde_json::from_value(serde_json::json!({ "path": "web:z.nwd", "name": "z", "unit_mm": 1.0, "offset": [0.0, 0.0, 0.0] })).unwrap());
+        app.apply_whole_project(p, false, None);
+        let f = std::sync::Arc::new(crate::nwlink::Loaded::read(&crate::examples::builtin("coordination.nwd").unwrap()).unwrap());
+        app.nw.put("web:z.nwd", f);
+        app.undo();
+        assert!(matches!(app.nw.file("web:z.nwd"), Some(Ok(_))), "after undo (redo can bring it back)");
+        app.redo();
+        assert!(matches!(app.nw.file("web:z.nwd"), Some(Ok(_))), "after redo");
+    }
+
+    /// 5A-1 review A1, reproduction 2: two start-ups of the program are two models; their
+    /// files share no GlobalId.
+    #[test]
+    fn a1_two_start_ups_share_no_global_ids() {
+        let gids = |ifc: &str| -> std::collections::BTreeSet<String> {
+            ifc.lines()
+                .filter_map(|l| l.split_once("('").map(|(_, r)| r))
+                .filter_map(|r| r.split_once('\'').map(|(g, _)| g.to_string()))
+                .filter(|g| crate::openbim::valid_ifc_guid(g))
+                .collect()
+        };
+        let (a, b) = (headless(), headless());
+        assert!(crate::openbim::valid_ifc_guid(&a.proj.guid));
+        let (fa, fb) = (gids(&crate::openbim::export_ifc4(&a.proj, "x")), gids(&crate::openbim::export_ifc4(&b.proj, "x")));
+        assert!(fa.len() > 1000, "{}", fa.len());
+        assert_eq!(fa.intersection(&fb).count(), 0);
+    }
+
+    /// 5A-1 review A1: a project the editor takes in without a GUID (a generated one)
+    /// gets one; one with a GUID keeps it.
+    #[test]
+    fn a1_a_project_taken_in_gets_a_guid() {
+        let mut app = blank_app();
+        app.apply_whole_project(Project::blank(), false, None);
+        let g = app.proj.guid.clone();
+        assert!(crate::openbim::valid_ifc_guid(&g), "{g}");
+        let mut kept = Project::blank();
+        kept.guid = "2pgsvCrk7sG5DDih57SI5k".into();
+        app.apply_whole_project(kept, false, None);
+        assert_eq!(app.proj.guid, "2pgsvCrk7sG5DDih57SI5k");
+        app.undo();
+        assert_eq!(app.proj.guid, g);
+    }
+
+    /// 5A-3 (review, must fix): a file reader that panics is an error on the
+    /// status line, as MCP answers it; the model, the selection, both undo
+    /// lists, the unsaved mark and the BCF list read before are as they were.
+    /// The two files that made the app stop before the fix open now.
+    #[test]
+    fn f5a3_a_reader_panic_is_an_error_and_changes_nothing() {
+        use crate::model::{p2, DuctSys, Kind};
+        let mut app = blank_app();
+        app.start.open = false;
+        app.snapshot();
+        let a = app.proj.add(0, Kind::Duct { a: p2(0., 0.), b: p2(4000., 0.), w: 400., h: 300., z: 2800., sys: DuctSys::Supply });
+        app.snapshot();
+        app.proj.add(0, Kind::Duct { a: p2(0., 2000.), b: p2(4000., 2000.), w: 400., h: 300., z: 2800., sys: DuctSys::Supply });
+        app.undo();
+        app.sel.insert(a);
+        app.proj.ensure_guid();
+        let issue = crate::openbim::issue_of_view(&app.proj, &app.cam3d, 600.0, &[a], "t.ifc");
+        app.open_bcf("first.bcfzip", &crate::openbim::export_bcf_zip(&[issue]).unwrap());
+        assert_eq!(app.bcf.import.as_ref().map(|b| b.topics.len()), Some(1));
+        app.dirty = false;
+        let state = |app: &App| (serde_json::to_string(&app.proj).unwrap(), app.sel.clone(), app.undo_stack.len(), app.redo_stack.len(), app.undo_seq, app.dirty, app.bcf.file.clone(), app.bcf.import.as_ref().map(|b| b.topics.len()));
+        let before = state(&app);
+        assert!(before.2 >= 1 && before.3 == 1, "{:?}", (before.2, before.3));
+        app.open_bcf("bad.bcfzip", TEST_PANIC);
+        assert!(app.status.contains("BCF를 읽지 못함") && app.status.contains("앱 내부 오류") && app.status.contains("모델은 그대로") && app.status.contains("test fault"), "{}", app.status);
+        assert_eq!(state(&app), before);
+        app.open_ifc("bad.ifc", TEST_PANIC);
+        assert!(app.status.contains("IFC를 열 수 없습니다") && app.status.contains("앱 내부 오류"), "{}", app.status);
+        assert_eq!(state(&app), before);
+        // the guard passes a reader's answer through
+        assert_eq!(read_guarded(|| Ok::<_, String>(7)), Ok(7));
+        assert_eq!(read_guarded(|| Err::<u8, _>("no".to_string())), Err("no".to_string()));
+        // the review's valid file 28 (title 전기&amp;통신실 확인) opens
+        let v = r#"<?xml version="1.0" encoding="UTF-8"?><Version VersionId="2.1"><DetailedVersion>2.1</DetailedVersion></Version>"#;
+        let m = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Markup><Topic Guid=\"000005a3-0000-4000-8000-00000000001f\" TopicType=\"Clash\" TopicStatus=\"Open\"><Title>전기&amp;통신실 확인</Title></Topic></Markup>";
+        let z = crate::ziputil::build_stored_zip(&[("bcf.version", v.as_bytes()), ("000005a3-0000-4000-8000-00000000001f/markup.bcf", m.as_bytes())], None).unwrap();
+        app.open_bcf("28.bcfzip", &z);
+        assert_eq!(app.bcf.import.as_ref().unwrap().topics[0].title, "전기&통신실 확인");
+        assert_eq!((serde_json::to_string(&app.proj).unwrap(), app.sel.clone(), app.undo_stack.len()), (before.0, before.1, before.2));
+    }
+
+    /// 5A-1 review B3: import, delete, save, undo: the element keeps the GlobalId it
+    /// was read with; the file holds no GlobalId for the deleted element.
+    #[test]
+    fn b3_undo_after_save_keeps_the_read_global_id() {
+        let mut src = Project::blank();
+        src.add(0, Kind::Column { p: p2(0., 0.), w: 400., d: 400., h: 3000. });
+        let read = crate::openbim::import_ifc(&crate::openbim::export_ifc4(&src, "x")).unwrap();
+        let (id, gid) = read.ifc_guids.iter().next().map(|(i, g)| (*i, g.clone())).unwrap();
+        let dir = std::env::temp_dir().join(format!("planbom-b3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.pbom");
+        let mut app = blank_app();
+        app.swap_project(read, None);
+        app.undo_stack.clear();
+        app.file = Some(file.clone());
+        app.sel = [id].into_iter().collect();
+        app.delete_selected();
+        app.save_project(false);
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(!saved.contains(&gid), "the file holds only GlobalIds of elements it has");
+        app.undo();
+        assert!(app.proj.elements.iter().any(|e| e.id == id));
+        assert_eq!(app.proj.ifc_guids.get(&id), Some(&gid));
+        assert!(crate::openbim::export_ifc4(&app.proj, "x").contains(&format!("('{gid}'")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -744,8 +744,10 @@ fn bom_draft_script() -> Vec<Step> {
             has(t("덕트 행거", "Duct hanger"))
                 && has(t("덕트 보온재", "Duct insulation"))
                 && has(t("풍량조절 댐퍼 (VD)", "Volume damper (VD)"))
-                && has(t("방화댐퍼", "Fire damper"))
-                && has(t("덕트 점검구", "Duct access door"))
+                && {
+                    let fd=!crate::fabspool::damper_locations(&a.proj).0.is_empty();
+                    has(t("방화댐퍼","Fire damper"))==fd && has(t("덕트 점검구","Duct access door"))==fd
+                }
                 && has(t("게이트밸브", "Gate valve"))
                 && has(t("배관 지지 (행거)", "Pipe support (hanger)"))
                 && has(t("콘크리트 기초 패드", "Concrete housekeeping pad"))

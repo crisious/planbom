@@ -142,6 +142,8 @@ pub struct Settings {
     pub ai_mode: crate::aicli::AiMode,
     /// Per-CLI configuration (Claude, Codex, Antigravity)
     pub cli: [crate::aicli::CliConfig; 3],
+    /// Stage 5 O8: the COBie contact of the last export, the start value of a new project
+    pub cobie: crate::model::CobieInfo,
 }
 
 impl Default for Settings {
@@ -164,6 +166,7 @@ impl Default for Settings {
             ai_verified: String::new(),
             ai_mode: crate::aicli::AiMode::LocalCli,
             cli: Default::default(),
+            cobie: Default::default(),
         }
     }
 }
@@ -431,7 +434,8 @@ impl App {
 
     /// Replace the project with a new one made from `f`.
     pub fn create_project(&mut self, f: &NewProj) {
-        let p = build_project(f);
+        let mut p = build_project(f);
+        p.cobie = self.settings.cobie.clone();
         let walls = p.elements.iter().filter(|e| matches!(e.kind, Kind::Wall { .. })).count();
         let grids = p.elements.iter().filter(|e| matches!(e.kind, Kind::Grid { .. })).count();
         self.replace_project(p, None);

@@ -1224,7 +1224,7 @@ pub fn add_runs(proj: &mut Project, level: usize, u: &Underlay, r: &[Run], to: T
             // a round duct: the square duct of the same size
             Target::Duct(sys) => Kind::Duct { a, b, w, h: if q.w > 0.0 && q.h <= 0.0 && s.h > w { w } else { h }, z: s.z, sys },
             Target::Pipe(sys) => Kind::Pipe { a, b, dia: w, z: s.z, sys },
-            Target::Tray => Kind::Tray { a, b, w, h, z: s.z },
+            Target::Tray => Kind::Tray { a, b, w, h, z: s.z, sys: crate::model::TraySys::Power },
             _ => Kind::Wall { a, b, t: w, h: wall_h, wt: wall_type(w as f64) },
         };
         n.other += 1;

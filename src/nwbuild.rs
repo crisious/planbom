@@ -600,7 +600,7 @@ pub fn build(proj: &mut Project, s: &Scene, want: &dyn Fn(usize) -> bool, dflt: 
                 unknown += sys.is_none() as usize;
                 Kind::Pipe { a, b, dia: w, z, sys: sys.unwrap_or(PipeSys::ColdWater) }
             }
-            _ => Kind::Tray { a, b, w, h, z },
+            _ => Kind::Tray { a, b, w, h, z, sys: crate::model::TraySys::Power },
         };
         put(proj, &mut out, r.item, l, kind);
     }

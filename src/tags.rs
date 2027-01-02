@@ -200,7 +200,8 @@ impl App {
         let full = 7.5 / (1.8 * scale);
         let step = ((self.plan_cam.scale / full).ln() / 1.25f32.ln()).floor().clamp(-12.0, 0.0);
         let sh = Sheet { scale, px: full * 1.25f32.powf(step), flows: self.tags_on && v.detail == Detail::Fine };
-        let stamp = format!("{}|{}|{}|{:?}|{:?}|{}|{}|{}|{}", self.rev, self.cur_view, v.scale, v.detail, v.hidden, self.temp_hidden.len(), self.tags_on, step, self.underlay_stamp());
+        let stamp = format!("{}|{}|{}|{:?}|{:?}|{}|{}|{}|{}", self.rev, self.cur_view, v.scale, v.detail, v.hidden, self.hidden_stamp(), self.tags_on,
+ step, self.underlay_stamp());
         if stamp != self.room_tags.stamp {
             let at = room_tags(&self.proj, &self.joins, &sh, self.underlay_words(sh.px), &|e| self.visible_in_plan(e));
             self.room_tags = RoomTags { at, stamp };

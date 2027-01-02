@@ -57,7 +57,7 @@ fn clash_floor(a: &mut App) {
     p.add(0, Kind::Terminal { p: p2(5000.0, 4000.0), size: 600.0, flow: 500.0, z: 2500.0, sys: s });
     p.add(0, Kind::Pipe { a: p2(2000.0, -2000.0), b: p2(2000.0, 2000.0), dia: 100.0, z: 2800.0, sys: PipeSys::ColdWater });
     p.add(0, Kind::Pipe { a: p2(3000.0, -2000.0), b: p2(3000.0, 2000.0), dia: 100.0, z: 2400.0, sys: PipeSys::ColdWater });
-    p.add(0, Kind::Tray { a: p2(3000.0, 2000.0), b: p2(7000.0, 2000.0), w: 300.0, h: 100.0, z: 2850.0 });
+    p.add(0, Kind::Tray { a: p2(3000.0, 2000.0), b: p2(7000.0, 2000.0), w: 300.0, h: 100.0, z: 2850.0, sys: crate::model::TraySys::Power });
     p.add(0, Kind::Column { p: p2(8000.0, 0.0), w: 500.0, d: 500.0, h: 4000.0 });
     a.changed();
 }

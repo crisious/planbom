@@ -72,19 +72,74 @@ fn dump(name: &str, m: &NwModel) -> String {
     s + &format!("notes {:?} source {:?} parts {:?}\n", m.warns, m.source, m.sources.iter().map(|s| (&s.loader, s.unit)).collect::<Vec<_>>())
 }
 
-fn read_nwd_list() -> Vec<(String, String)> {
-    let Ok(list) = std::env::var("NWD_FILES") else { return vec![] };
-    let text = std::fs::read_to_string(list).unwrap_or_default();
-    text.strip_prefix('\u{feff}')
+/// The files named in the list file NWD_FILES points to (`name|path` per line). Not set:
+/// none, the tests pass without files. Set: the list must be readable, name at least one
+/// file and every file must open, or the test fails and says why (4C W4c: a list given as
+/// its contents instead of its path opened nothing and 32 tests passed). Prints how many
+/// files were opened either way.
+pub(super) fn read_nwd_list() -> Vec<(String, String)> {
+    match nwd_list_from(std::env::var_os("NWD_FILES").map(|v| v.to_string_lossy().into_owned())) {
+        Ok(files) => {
+            println!("NWD_FILES: {} files opened", files.len());
+            files
+        }
+        Err(why) => panic!("NWD_FILES: {why}"),
+    }
+}
+
+fn nwd_list_from(var: Option<String>) -> Result<Vec<(String, String)>, String> {
+    let Some(list) = var else { return Ok(vec![]) };
+    let text = std::fs::read_to_string(&list).map_err(|e| format!("the list {list:?} cannot be read ({e}); NWD_FILES is the path of a file with one name|path per line, not the list itself"))?;
+    let files: Vec<(String, String)> = text
+        .strip_prefix('\u{feff}')
         .unwrap_or(&text)
         .lines()
-        .filter_map(|line| line.split_once('|').map(|(a, b)| (a.to_string(), b.to_string())))
-        .collect()
+        .filter_map(|line| line.split_once('|').map(|(a, b)| (a.to_string(), b.trim().to_string())))
+        .collect();
+    if files.is_empty() {
+        return Err(format!("the list {list:?} names no file (one name|path per line)"));
+    }
+    let bad: Vec<String> = files.iter().filter_map(|(n, p)| std::fs::File::open(p).err().map(|e| format!("{n} ({p}): {e}"))).collect();
+    if !bad.is_empty() {
+        return Err(format!("{} of {} files cannot be opened: {}", bad.len(), files.len(), bad.join("; ")));
+    }
+    Ok(files)
+}
+
+/// A listed file's bytes; a file that opened in [`read_nwd_list`] but cannot be read fails.
+pub(super) fn read_file(path: &str) -> Vec<u8> {
+    std::fs::read(path).unwrap_or_else(|e| panic!("NWD_FILES: {path} cannot be read: {e}"))
+}
+
+#[test]
+fn nwd_list_fails_loudly_when_given() {
+    let dir = std::env::temp_dir().join(format!("planbom_nwd_list_test_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.nwd");
+    std::fs::write(&file, b"x").unwrap();
+    let list = |name: &str, text: &str| {
+        let p = dir.join(name);
+        std::fs::write(&p, text).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+    let good = list("good.txt", &format!("a.nwd|{}\n", file.display()));
+    let empty = list("empty.txt", "\n");
+    let missing = list("missing.txt", &format!("a.nwd|{}\nb.nwd|{}\n", file.display(), dir.join("b.nwd").display()));
+    assert_eq!(nwd_list_from(None), Ok(vec![]));
+    assert_eq!(nwd_list_from(Some(good)).map(|v| v.len()), Ok(1));
+    // the contents of the list instead of its path
+    let e = nwd_list_from(Some(format!("a.nwd|{}", file.display()))).unwrap_err();
+    assert!(e.contains("cannot be read") && e.contains("not the list itself"), "{e}");
+    let e = nwd_list_from(Some(empty)).unwrap_err();
+    assert!(e.contains("names no file"), "{e}");
+    let e = nwd_list_from(Some(missing)).unwrap_err();
+    assert!(e.contains("1 of 2 files cannot be opened") && e.contains("b.nwd"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn read_nwd_list_strips_utf8_bom() {
-    let tmp = std::env::temp_dir().join("planbom_nwd_bom_test.txt");
+    let tmp = std::env::temp_dir().join(format!("planbom_nwd_bom_test_{}.txt", std::process::id()));
     std::fs::write(&tmp, "\u{feff}first.nwd|C:\\a\\first.nwd\nsecond.nwd|C:\\b\\second.nwd\n").unwrap();
     let text = std::fs::read_to_string(&tmp).unwrap();
     let _ = std::fs::remove_file(&tmp);
@@ -101,7 +156,7 @@ fn read_nwd_list_strips_utf8_bom() {
 #[ignore = "needs NWD_FILES"]
 fn figures_of_real_files() {
     for (name, path) in read_nwd_list() {
-        let Ok(d) = std::fs::read(&path) else { continue };
+        let d = read_file(&path);
         let t = std::time::Instant::now();
         match load(&d) {
             Ok(m) => {
@@ -118,7 +173,7 @@ fn figures_of_real_files() {
 #[ignore = "needs NWD_FILES"]
 fn structure_of_real_files() {
     for (name, path) in read_nwd_list() {
-        let Some(m) = std::fs::read(&path).ok().and_then(|d| load(&d).ok()) else { continue };
+        let m = load(&read_file(&path)).unwrap_or_else(|e| panic!("NWD_FILES: {path} cannot be loaded: {e:?} {}", e.text(true)));
         println!("FILE {name}: {} loader {} source {}", m.nodes.len(), m.loader, m.source);
         let mut seen: std::collections::BTreeMap<String, (usize, String)> = Default::default();
         for f in &m.frags {
@@ -153,7 +208,7 @@ fn properties_of_real_files() {
     let mut all: std::collections::BTreeMap<(String, String, String), (usize, String, String, Vec<String>)> = Default::default();
     let mut cats: std::collections::BTreeMap<String, usize> = Default::default();
     for (_, path) in read_nwd_list() {
-        let Some(m) = std::fs::read(&path).ok().and_then(|d| load(&d).ok()) else { continue };
+        let m = load(&read_file(&path)).unwrap_or_else(|e| panic!("NWD_FILES: {path} cannot be loaded: {e:?} {}", e.text(true)));
         for (i, n) in m.nodes.iter().enumerate() {
             let tabs = m.node_tabs(i as u32);
             let is = |t: &u32| m.book.s(m.book.tabs[*t as usize].internal) == "LcRevitData_Element";
@@ -211,7 +266,7 @@ fn damaged_files_do_not_crash() {
     };
     let (mut ok, mut err) = (0, 0);
     for (_, path) in read_nwd_list() {
-        let Ok(d) = std::fs::read(&path) else { continue };
+        let d = read_file(&path);
         if d.len() > 1_500_000 {
             continue;
         }
@@ -260,7 +315,10 @@ fn loaded() -> Vec<(String, std::sync::Arc<crate::nwlink::Loaded>)> {
     read_nwd_list()
         .into_iter()
         .filter(|(n, _)| only.is_empty() || only.split(',').any(|o| o == n))
-        .filter_map(|(n, p)| Some((n, std::sync::Arc::new(crate::nwlink::Loaded::read(&std::fs::read(&p).ok()?).ok()?))))
+        .map(|(n, p)| {
+            let f = crate::nwlink::Loaded::read(&read_file(&p)).unwrap_or_else(|e| panic!("NWD_FILES: {n} ({p}) cannot be loaded: {e:?}"));
+            (n, std::sync::Arc::new(f))
+        })
         .collect()
 }
 
@@ -341,7 +399,7 @@ fn pictures_of_real_files() {
             let mut ms = vec![];
             for (ss, least) in [(1usize, 0.0f32), (1, 2.0), (2, 0.0)] {
                 let shot = Shot { eye, w, h, mid: [w as f32 * 0.5, h as f32 * 0.5], ss, style, dark: false, least };
-                let b = Batch { geos: &f.m.geos, parts: &s.parts, shown: &s.shown, org: s.org, base: 1, slices };
+                let b = Batch { geos: &f.m.geos, parts: &s.parts, shown: &s.shown, org: s.org, base: 1, slices, clip: None };
                 let t = std::time::Instant::now();
                 fr.draw(&[b], &[], &shot, threads);
                 let a = t.elapsed().as_secs_f64() * 1e3;
@@ -386,7 +444,7 @@ fn pictures_of_real_files() {
 fn tabs_of_real_files() {
     use std::collections::BTreeMap;
     for (name, path) in read_nwd_list() {
-        let Some(m) = std::fs::read(&path).ok().and_then(|d| load(&d).ok()) else { continue };
+        let m = load(&read_file(&path)).unwrap_or_else(|e| panic!("NWD_FILES: {path} cannot be loaded: {e:?} {}", e.text(true)));
         // tab → (nodes, depths, tags, examples, keys → (count, examples))
         type Keys = BTreeMap<String, (usize, Vec<String>)>;
         let mut tabs: BTreeMap<String, (usize, BTreeMap<u16, usize>, BTreeMap<String, usize>, Vec<String>, Keys)> = Default::default();
@@ -451,7 +509,7 @@ fn tabs_of_real_files() {
 fn types_of_real_files() {
     use std::collections::BTreeMap;
     for (name, path) in read_nwd_list() {
-        let Some(m) = std::fs::read(&path).ok().and_then(|d| load(&d).ok()) else { continue };
+        let m = load(&read_file(&path)).unwrap_or_else(|e| panic!("NWD_FILES: {path} cannot be loaded: {e:?} {}", e.text(true)));
         let mut ty = vec![NONE; m.nodes.len()];
         for i in 0..m.nodes.len() {
             for t in m.node_tabs(i as u32) {
@@ -650,7 +708,7 @@ fn costs_of_real_files() {
     use crate::view3d::{v3, Cam3d};
     for (name, path) in read_nwd_list() {
         let t = std::time::Instant::now();
-        let Ok(d) = std::fs::read(&path) else { continue };
+        let d = read_file(&path);
         let ms = |t: &std::time::Instant| t.elapsed().as_millis();
         println!("FILE {name}: read {} ms, memory {:?} MB", ms(&t), memory());
         let t = std::time::Instant::now();
@@ -696,7 +754,7 @@ fn costs_of_real_files() {
         let mut fr = Frame::default();
         for (ss, least) in [(1usize, 2.0f32), (1, 0.0), (2, 0.0)] {
             let shot = Shot { eye, w, h, mid: [w as f32 * 0.5, h as f32 * 0.5], ss, style: Style::Shaded, dark: false, least };
-            let b = Batch { geos: &f.m.geos, parts: &s.parts, shown: &s.shown, org: s.org, base: 1, slices: [Slice::ALL; 2] };
+            let b = Batch { geos: &f.m.geos, parts: &s.parts, shown: &s.shown, org: s.org, base: 1, slices: [Slice::ALL; 2], clip: None };
             let t = std::time::Instant::now();
             fr.draw(&[b], &[], &shot, raster::threads());
             println!("  draw ss {ss} least {least}: {} ms", ms(&t));

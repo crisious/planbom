@@ -700,7 +700,9 @@ mod tests {
     #[test]
     #[ignore = "needs NWD_FILES"]
     fn damaged_records_do_not_crash() {
-        let Ok(list) = std::env::var("NWD_FILES") else { return };
+        // 4C W6: the same list reading as nwd::check (fails and says why when NWD_FILES is
+        // given but cannot be used)
+        let files = super::super::check::read_nwd_list();
         let mut seed = 0x9E37_79B9_7F4A_7C15u64;
         let mut rnd = move || {
             seed ^= seed << 13;
@@ -710,10 +712,12 @@ mod tests {
         };
         let (mut ok, mut bad) = (0, 0);
         let mut s = Scratch::default();
-        for line in std::fs::read_to_string(list).unwrap_or_default().lines() {
-            let Some(d) = line.split_once('|').and_then(|l| std::fs::read(l.1).ok()) else { continue };
+        let mut with_geometry = 0;
+        for (_, path) in &files {
+            let d = super::super::check::read_file(path);
             let Ok(c) = super::super::container::open(&d) else { continue };
             let Some((data, starts, lens)) = c.entry(&["LcOpNwdGeometry"]).and_then(|e| records(&c, e).ok()) else { continue };
+            with_geometry += 1;
             let few = starts.len().div_ceil(400);
             for i in (0..starts.len()).step_by(few) {
                 let whole = &data[starts[i]..starts[i] + lens[i]];
@@ -740,7 +744,7 @@ mod tests {
                 }
             }
         }
-        println!("{ok} read, {bad} refused");
+        println!("{} files opened, {with_geometry} with geometry records: {ok} read, {bad} refused", files.len());
     }
 
     #[test]

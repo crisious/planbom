@@ -11,11 +11,8 @@ use crate::i18n::t;
 use crate::model::*;
 use crate::planscript::{self, EchoSource, ScriptPreview};
 use eframe::egui::{self, Color32, RichText, Stroke};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    mpsc::Receiver,
-    Arc,
-};
+use crate::aicli::CliCancelHandle;
+use crate::platform::Job;
 
 /// Before/after quantity and engineering delta for a ScriptPreview.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -99,6 +96,10 @@ pub fn is_better_candidate(baseline: SandboxScore, candidate: SandboxScore) -> b
     candidate < baseline
 }
 
+fn viable(best:Option<(SandboxScore,usize)>,score:SandboxScore,ok:usize,n:usize)->bool{
+    ok>0 && n>0 && best.is_none_or(|(old,count)| n*2>=count && is_better_candidate(old,score))
+}
+
 fn count_open_ends(proj: &Project) -> usize {
     let mut ends = Vec::new();
     for e in &proj.elements {
@@ -152,6 +153,20 @@ pub struct AutoDesignOutput {
     pub logs: Vec<String>,
 }
 
+fn checked_commands(v:&serde_json::Value)->Result<String,String>{
+    let mut script=vec![];
+    for line in v["commands"].as_array().ok_or("commands 누락")?{
+        let text=line.as_str().ok_or("문자열 명령이 필요합니다.")?;
+        if text.contains(['\n','\r',';']){return Err("한 줄에 한 명령만 주세요.".into());}
+        // Invalid syntax is passed only to the local preview for a line-numbered retry.
+        let Ok(cmd)=planscript::parse_line(text) else {script.push(text);continue;};
+        if matches!(cmd.spec.name,"CLEAR"|"UNDO"|"REDO"|"LEVEL"|"EXPORT"|"PDFPLOT")||cmd.kv.contains_key("note")||cmd.kv.contains_key("mark"){
+            return Err("허용하지 않는 명령입니다.".into());
+        }
+        script.push(text);
+    }
+    Ok(script.join("\n"))
+}
 pub struct AiCopilotUi {
     pub open: bool,
     pub prompt: String,
@@ -160,10 +175,12 @@ pub struct AiCopilotUi {
     pub multi_cli_auto: bool,
     pub include_selection: bool,
     pub busy: bool,
-    pub cancel_flag: Option<Arc<AtomicBool>>,
-    pub rx: Option<Receiver<Result<AutoDesignOutput, String>>>,
+    pub cancel_flag: Option<CliCancelHandle>,
+    generation: Option<(u64,usize)>,
+    pub rx: Option<Job<Result<AutoDesignOutput, String>>>,
     pub status_msg: String,
     pub preview: Option<ScriptPreview>,
+    preview_at:Option<(u64,usize,String)>,
     pub delta_report: Option<BeforeAfterDelta>,
     pub pipeline_logs: Vec<String>,
 }
@@ -179,9 +196,11 @@ impl Default for AiCopilotUi {
             include_selection: true,
             busy: false,
             cancel_flag: None,
+            generation: None,
             rx: None,
             status_msg: String::new(),
             preview: None,
+            preview_at:None,
             delta_report: None,
             pipeline_logs: Vec::new(),
         }
@@ -218,34 +237,33 @@ pub fn build_copilot_prompt_with_selection(
     selected_ids: &[u64],
     user_request: &str,
 ) -> String {
-    let lv_name = proj.levels.get(cur_level).map(|l| l.name.as_str()).unwrap_or("Level 1");
     let mut ctx = String::new();
     ctx.push_str("You are a CAD/MEP drafting copilot for PlanBOM.\n");
-    ctx.push_str("Output ONLY a ```planscript ... ``` code block containing valid PlanScript commands (mm units).\n");
+    ctx.push_str("Return structured commands in mm. No CLEAR, UNDO, REDO, LEVEL, EXPORT, PDFPLOT, note or mark.\n");
     ctx.push_str("Syntax:\n");
     ctx.push_str(planscript::help_text());
     if !selected_ids.is_empty() {
         ctx.push_str(&format!("\n\nSelected viewport elements ({}):\n", selected_ids.len()));
         for id in selected_ids {
             if let Some(e) = proj.elements.iter().find(|el| el.id == *id) {
-                ctx.push_str(&format!("  * id={} {:?} mark=\"{}\" {}\n", e.id, e.cat(), e.mark, e.describe()));
+                ctx.push_str(&format!("  * id={} {:?}\n",e.id,e.cat()));
             }
         }
     }
-    ctx.push_str(&format!("\n\nCurrent Level: {lv_name} (index {cur_level})\nExisting elements (up to 40):\n"));
+    ctx.push_str(&format!("\n\nCurrent level index {cur_level}\nExisting elements (up to 40):\n"));
     for e in proj.elements.iter().filter(|e| e.level == cur_level).take(40) {
         let desc = match &e.kind {
             Kind::Wall { a, b, t, h, .. } => format!("WALL ({:.0},{:.0})->({:.0},{:.0}) t={:.0} h={:.0}", a.x, a.y, b.x, b.y, t, h),
             Kind::Duct { a, b, w, h, z, sys } => format!("DUCT ({:.0},{:.0})->({:.0},{:.0}) {w:.0}x{h:.0} z={z:.0} {sys:?}", a.x, a.y, b.x, b.y),
             Kind::Pipe { a, b, dia, z, sys } => format!("PIPE ({:.0},{:.0})->({:.0},{:.0}) DN{dia:.0} z={z:.0} {sys:?}", a.x, a.y, b.x, b.y),
-            Kind::Equip { p, name, .. } => format!("EQUIP {name} ({:.0},{:.0})", p.x, p.y),
+            Kind::Equip { p, .. } => format!("EQUIP ({:.0},{:.0})", p.x, p.y),
             Kind::Terminal { p, flow, z, .. } => format!("TERMINAL ({:.0},{:.0}) z={z:.0} flow={flow:.0}", p.x, p.y),
             _ => format!("{:?}", e.cat()),
         };
         ctx.push_str(&format!("  id={} {desc}\n", e.id));
     }
     ctx.push_str("\nUser Request:\n");
-    ctx.push_str(user_request.trim());
+    ctx.push_str(user_request);
     ctx
 }
 
@@ -272,24 +290,26 @@ PIPE from=(1000,1500,3100) to=(10000,1500,3100) dn=50 sys=fire
 
 impl App {
     pub fn open_copilot(&mut self) {
+        if self.settings.ai_enabled&&self.settings.ai_mode==crate::aicli::AiMode::LocalCli{self.aicli.ensure_detected(&self.settings.cli);}
         self.copilot.open = true;
     }
 
     pub fn copilot_poll(&mut self) {
-        let done = if let Some(rx) = self.copilot.rx.as_ref() {
-            rx.try_recv().ok()
-        } else {
-            None
-        };
+        let done=self.copilot.rx.as_mut().and_then(|job|job.poll()).map(|v|v.unwrap_or_else(||Err("작업 종료".into())));
         if let Some(res) = done {
             self.copilot.busy = false;
             self.copilot.rx = None;
-            self.copilot.cancel_flag = None;
+            if self.copilot.cancel_flag.take().is_some_and(|c|c.is_cancelled()){
+                self.copilot.generation=None;
+                self.copilot.status_msg="취소됨".into();
+                return;
+            }
+            if self.copilot.generation.take()!=Some((self.rev,self.level())){self.copilot.status_msg="모델이 변경되어 다시 요청해야 합니다.".into();return;}
             match res {
                 Ok(out) => {
-                    let script = extract_planscript_block(&out.script);
+                    let script = out.script;
                     self.copilot.script_draft = script.clone();
-                    let prev = planscript::preview_script(&self.proj, self.level(), &script);
+                    let prev = planscript::preview_editor(self,&script);
                     let d = BeforeAfterDelta::compute(&self.proj, &prev.proj);
                     self.copilot.status_msg = format!(
                         "{} ({}, {} err)",
@@ -299,7 +319,8 @@ impl App {
                     );
                     self.copilot.pipeline_logs = out.logs;
                     self.copilot.delta_report = Some(d);
-                    self.copilot.preview = Some(prev);
+                    self.copilot.preview_at=Some((self.rev,self.level(),self.copilot.script_draft.clone()));
+            self.copilot.preview = Some(prev);
                 }
                 Err(e) => {
                     self.copilot.status_msg = format!("Error: {e}");
@@ -309,165 +330,54 @@ impl App {
     }
 
     pub fn copilot_generate(&mut self, ctx: &egui::Context) {
-        let req = self.copilot.prompt.trim().to_string();
-        if req.is_empty() {
-            self.copilot.status_msg = t("요청 내용을 입력하세요.", "Enter a drafting request.").into();
-            return;
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = ctx;
-            self.copilot.status_msg = t(
-                "웹판에서는 로컬 CLI 호출이 비활성화되어 있습니다. 아래 예제 또는 직접 스크립트를 편집해 미리보기하세요.",
-                "Local CLI calls are disabled on the web. Use the presets or edit PlanScript directly below to preview.",
-            )
-            .into();
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let selected = CliKind::ALL.get(self.copilot.selected_cli).copied().unwrap_or(CliKind::Claude);
-            let enabled_clis: Vec<(CliKind, String)> = CliKind::ALL
-                .iter()
-                .copied()
-                .filter(|k| self.settings.cli[k.index()].enabled)
-                .map(|k| (k, self.settings.cli[k.index()].path.clone()))
-                .collect();
-            let cli_plan = if self.copilot.multi_cli_auto && !enabled_clis.is_empty() {
-                enabled_clis
-            } else {
-                vec![(selected, self.settings.cli[selected.index()].path.clone())]
-            };
-            let multi = self.copilot.multi_cli_auto;
-            let base_proj = self.proj.clone();
-            let cur_lv = self.level();
-            let sel_ids: Vec<u64> = if self.copilot.include_selection {
-                self.sel.iter().copied().collect()
-            } else {
-                Vec::new()
-            };
-            let prompt = build_copilot_prompt_with_selection(&base_proj, cur_lv, &sel_ids, &req);
-            let cancel = Arc::new(AtomicBool::new(false));
-            let cancel_t = Arc::clone(&cancel);
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.copilot.busy = true;
-            self.copilot.cancel_flag = Some(cancel);
-            self.copilot.rx = Some(rx);
-            self.copilot.pipeline_logs.clear();
-            self.copilot.status_msg = if multi {
-                t("3종 CLI 자율 설계 및 자가 교정 실행 중...", "Running Multi-CLI auto-design & self-healing...").into()
-            } else {
-                format!("{} {}...", selected.name(), t("호출 중", "generating"))
-            };
-            let ctx_c = ctx.clone();
-            std::thread::spawn(move || {
-                let mut logs = Vec::new();
-                // Step 1: initial draft generation
-                let (first_kind, first_cfg) = cli_plan[0].clone();
-                let first_path = match crate::aicli::resolve_cli_path(first_kind, first_cfg.trim()) {
-                    Some(p) => p,
-                    None => {
-                        let _ = tx.send(Err(format!("{} not found", first_kind.name())));
-                        ctx_c.request_repaint();
-                        return;
-                    }
+        use crate::aicli::*;
+        if self.copilot.busy{return;}
+        if !self.settings.ai_enabled||self.settings.ai_mode!=AiMode::LocalCli{self.copilot.status_msg="로컬 AI 설정이 꺼져 있습니다.".into();return;}
+        if self.settings.ai_enabled&&self.settings.ai_mode==crate::aicli::AiMode::LocalCli{self.aicli.ensure_detected(&self.settings.cli);}
+        let Some(cli)=self.aicli.ready(&self.settings.cli).into_iter().find(|c|c.kind.index()==self.copilot.selected_cli&&c.can_edit())
+            else{self.copilot.status_msg="선택한 프로그램의 확인과 활성화가 필요합니다.".into();return;};
+        let level=self.level();
+        let ids=if self.copilot.include_selection{self.sel.iter().copied().collect::<Vec<_>>()}else{vec![]};
+        let prompt=build_copilot_prompt_with_selection(&self.proj,level,&ids,&self.copilot.prompt);
+        let proj=self.proj.clone();
+        let retry=self.copilot.multi_cli_auto;
+        let consent=self.aicli.consent(self.file.clone(),ctx);
+        let cancel=CliCancelHandle::new();
+        self.copilot.generation=Some((self.rev,level));
+        self.copilot.cancel_flag=Some(cancel.clone());
+        self.copilot.busy=true;
+        self.copilot.rx=Some(Job::new(move||{
+            let mut logs=vec![format!("{} {} 초안",cli.kind.name(),cli.version)];
+            let mut best=None;
+            let mut next=prompt.clone();
+            for _ in 0..=usize::from(retry){
+                let req=CliRequest{cli:cli.clone(),system:"PlanScript only. No tools.".into(),prompt:next,schema:COMMAND_SCHEMA,timeout:CLI_TIMEOUT};
+                let reply=consent.send(&req,&cancel);
+                let v=match reply.outcome{
+                    CliOutcome::Reply(v)=>v,
+                    CliOutcome::Cancelled=>return Err("취소됨".into()),
+                    CliOutcome::TimedOut=>return Err("시간 초과".into()),
+                    CliOutcome::Failed(e)=>return Err(e)
                 };
-                if cancel_t.load(Ordering::Relaxed) {
-                    let _ = tx.send(Err("Cancelled".into()));
-                    ctx_c.request_repaint();
-                    return;
+                let script=checked_commands(&v)?;
+                let result=planscript::preview_script(&proj,level,&script);
+                let score=score_preview(&result);
+                let changes=result.delta.added.len()+result.delta.modified.len()+result.delta.deleted.len();
+                logs.push(format!("{} {}",cli.kind.name(),result.delta.summary()));
+                if viable(best.as_ref().map(|(_,old,n)|(*old,*n)),score,result.ok_count,changes){
+                    best=Some((script,score,changes));
                 }
-                let r1 = crate::aicli::run_cli_blocking(first_kind, &first_path, &prompt, std::time::Duration::from_secs(90));
-                if !r1.ok {
-                    let _ = tx.send(Err(r1.error));
-                    ctx_c.request_repaint();
-                    return;
-                }
-                let mut best_script = extract_planscript_block(&r1.text);
-                let mut best_prev = planscript::preview_script(&base_proj, cur_lv, &best_script);
-                let mut best_score = score_preview(&best_prev);
-                logs.push(format!(
-                    "[1] {} draft: err={} clash={} vel>8={} open={}",
-                    first_kind.name(),
-                    best_score.err_count,
-                    best_score.clash_count,
-                    best_score.over_velocity_count,
-                    best_score.open_ends
-                ));
-
-                // Step 2 & 3: Self-healing audit/repair if multi-CLI mode is enabled
-                if multi && !cancel_t.load(Ordering::Relaxed) && (best_score.has_issues() || cli_plan.len() >= 2) {
-                    let (audit_kind, audit_cfg) = if cli_plan.len() >= 2 { cli_plan[1].clone() } else { cli_plan[0].clone() };
-                    if let Some(audit_path) = crate::aicli::resolve_cli_path(audit_kind, audit_cfg.trim()) {
-                        let repair_prompt = format!(
-                            "Audit and fix this PlanScript for PlanBOM. Issues found: err={}, clash={}, over_velocity={}, open_ends={}.\nOutput ONLY a ```planscript ... ``` block.\n\n{}",
-                            best_score.err_count,
-                            best_score.clash_count,
-                            best_score.over_velocity_count,
-                            best_score.open_ends,
-                            best_script
-                        );
-                        let r2 = crate::aicli::run_cli_blocking(audit_kind, &audit_path, &repair_prompt, std::time::Duration::from_secs(90));
-                        if r2.ok {
-                            let cand_script = extract_planscript_block(&r2.text);
-                            let cand_prev = planscript::preview_script(&base_proj, cur_lv, &cand_script);
-                            let cand_score = score_preview(&cand_prev);
-                            if is_better_candidate(best_score, cand_score) {
-                                best_script = cand_script;
-                                best_prev = cand_prev;
-                                best_score = cand_score;
-                                logs.push(format!(
-                                    "[2] {} repaired (adopted): err={} clash={} vel>8={} open={}",
-                                    audit_kind.name(),
-                                    best_score.err_count,
-                                    best_score.clash_count,
-                                    best_score.over_velocity_count,
-                                    best_score.open_ends
-                                ));
-                            } else {
-                                logs.push(format!(
-                                    "[2] {} audited (kept draft): cand err={} clash={} vel>8={} open={}",
-                                    audit_kind.name(),
-                                    cand_score.err_count,
-                                    cand_score.clash_count,
-                                    cand_score.over_velocity_count,
-                                    cand_score.open_ends
-                                ));
-                            }
-                        }
-                    }
-                }
-
-                // Step 4: Constructability summary from last active CLI
-                if multi && cli_plan.len() >= 3 && !cancel_t.load(Ordering::Relaxed) {
-                    let (rev_kind, rev_cfg) = cli_plan.last().cloned().unwrap();
-                    if let Some(rev_path) = crate::aicli::resolve_cli_path(rev_kind, rev_cfg.trim()) {
-                        let rev_prompt = format!(
-                            "Give a 1-sentence constructability review for this MEP PlanScript ({} elements, {} clashes, {} open ends).",
-                            best_prev.proj.elements.len(),
-                            best_score.clash_count,
-                            best_score.open_ends
-                        );
-                        let r3 = crate::aicli::run_cli_blocking(rev_kind, &rev_path, &rev_prompt, std::time::Duration::from_secs(45));
-                        if r3.ok {
-                            let one_line = r3.text.lines().next().unwrap_or("").trim().to_string();
-                            if !one_line.is_empty() {
-                                logs.push(format!("[3] {}: {one_line}", rev_kind.name()));
-                            }
-                        }
-                    }
-                }
-
-                if cancel_t.load(Ordering::Relaxed) {
-                    let _ = tx.send(Err("Cancelled".into()));
-                } else {
-                    let _ = tx.send(Ok(AutoDesignOutput { script: best_script, logs }));
-                }
-                ctx_c.request_repaint();
-            });
-        }
+                if !score.has_issues(){break;}
+                let details=result.outcomes.iter().filter(|o|!o.ok||o.warn).map(|o|format!("{} {} {}",o.line_no,o.raw,o.message)).collect::<Vec<_>>();
+                next=format!("{prompt}\nRepair these rejected lines: {}",details.join("\n"));
+            }
+            let (script,_,_)=best.ok_or("실제 변화가 있는 초안이 없습니다.")?;
+            Ok(AutoDesignOutput{script,logs})
+        }));
     }
 
     pub fn copilot_window(&mut self, ctx: &egui::Context) {
+        if self.copilot.open{if self.settings.ai_enabled&&self.settings.ai_mode==crate::aicli::AiMode::LocalCli{self.aicli.ensure_detected(&self.settings.cli);}}
         self.copilot_poll();
         if !self.copilot.open {
             return;
@@ -476,6 +386,7 @@ impl App {
         let mut do_gen = false;
         let mut do_preview = false;
         let mut do_apply = false;
+        let mut partial=false;
         let mut do_discard = false;
 
         egui::Window::new(t("AI 제도 코파일럿 (Text-to-MEP)", "AI CAD Copilot (Text-to-MEP)"))
@@ -530,15 +441,12 @@ impl App {
                     if ui.add_enabled(!self.copilot.busy, egui::Button::new(t("AI로 생성", "Generate"))).clicked() {
                         do_gen = true;
                     }
-                    ui.checkbox(&mut self.copilot.multi_cli_auto, t("3종 CLI 자율 설계", "Multi-CLI Auto-Design"));
+                    ui.checkbox(&mut self.copilot.multi_cli_auto, t("같은 프로그램에 수정 요청", "Retry with this program"));
                     if self.copilot.busy && ui.button(t("중단", "Cancel")).clicked() {
                         if let Some(flag) = &self.copilot.cancel_flag {
-                            flag.store(true, Ordering::Relaxed);
+                            flag.cancel();
                         }
-                        self.copilot.busy = false;
-                        self.copilot.rx = None;
-                        self.copilot.cancel_flag = None;
-                        self.copilot.status_msg = t("작업을 취소했습니다.", "Cancelled.").into();
+                        self.copilot.status_msg=t("취소하는 중","Cancelling").into();
                     }
                     if ui.button(t("예제: 사무실 공조", "Preset: Office HVAC")).clicked() {
                         self.copilot.script_draft = PRESET_OFFICE_HVAC.into();
@@ -556,7 +464,8 @@ impl App {
                 });
 
                 if !self.copilot.status_msg.is_empty() {
-                    ui.label(RichText::new(&self.copilot.status_msg).size(11.5).color(Color32::from_rgb(0x7D, 0xE6, 0xA8)));
+                    let col = if self.copilot.status_msg.contains("결과 문제") { planscript::WARN_COLOR } else { Color32::from_rgb(0x7D, 0xE6, 0xA8) };
+                    ui.label(RichText::new(&self.copilot.status_msg).size(11.5).color(col));
                 }
 
                 ui.separator();
@@ -572,6 +481,7 @@ impl App {
                     if ui.button(t("고스트 프리뷰", "Preview Diff")).clicked() {
                         do_preview = true;
                     }
+                    if let Some(v)=&self.copilot.preview{ui.strong(format!("삭제 {} · 변경 {} · 추가 {}",v.delta.deleted.len(),v.delta.modified.len(),v.delta.added.len()));}
                     let has_prev = self.copilot.preview.is_some();
                     if ui
                         .add_enabled(
@@ -583,6 +493,9 @@ impl App {
                         .clicked()
                     {
                         do_apply = true;
+                    }
+                    if self.copilot.preview.as_ref().is_some_and(|p|p.err_count>0&&p.ok_count>0)&&ui.button(t("오류 줄 빼고 적용","Apply valid lines only")).clicked(){
+                        do_apply=true;partial=true;
                     }
                     if ui.add_enabled(has_prev, egui::Button::new(t("취소", "Discard"))).clicked() {
                         do_discard = true;
@@ -611,6 +524,11 @@ impl App {
                     for line in &self.copilot.pipeline_logs {
                         ui.label(RichText::new(line).size(10.5).color(Color32::from_rgb(0xC4, 0xB5, 0xFD)));
                     }
+                    // what the generating commands will make, and why not everything
+                    for (text, warn) in planscript::result_lines(&prev.outcomes) {
+                        let col = if warn { planscript::WARN_COLOR } else { Color32::from_rgb(0xBB, 0xF7, 0xD0) };
+                        ui.label(RichText::new(text).size(11.0).color(col));
+                    }
                     if prev.err_count > 0 {
                         for o in prev.outcomes.iter().filter(|o| !o.ok).take(5) {
                             ui.label(
@@ -629,7 +547,7 @@ impl App {
             self.copilot_generate(ctx);
         }
         if do_preview {
-            let prev = planscript::preview_script(&self.proj, self.level(), &self.copilot.script_draft);
+            let prev = planscript::preview_editor(self,&self.copilot.script_draft);
             let dr = BeforeAfterDelta::compute(&self.proj, &prev.proj);
             self.copilot.status_msg = format!(
                 "{} ({}, {} err)",
@@ -638,14 +556,28 @@ impl App {
                 prev.err_count
             );
             self.copilot.delta_report = Some(dr);
+            self.copilot.preview_at=Some((self.rev,self.level(),self.copilot.script_draft.clone()));
             self.copilot.preview = Some(prev);
         }
         if do_apply {
             let script = self.copilot.script_draft.clone();
-            planscript::apply_script(self, &script, EchoSource::Ai, "AI Copilot");
+            if self.copilot.preview_at!=Some((self.rev,self.level(),script.clone())) {
+                self.copilot.status_msg=t("모델이나 초안이 바뀌었습니다. 다시 미리 보세요.","Preview the changed draft or model again.").into();return;
+            }
+            let Some(prev)=self.copilot.preview.take() else{return};
+            if !partial&&prev.err_count!=0{self.copilot.status_msg=format!("오류 {}줄, 적용하지 않음",prev.err_count);self.copilot.preview=Some(prev);return;}
+            let res=planscript::apply_preview(self,&script,prev,EchoSource::Ai,"AI Copilot",partial);
             self.copilot.preview = None;
             self.copilot.delta_report = None;
-            self.copilot.status_msg = t("단일 Undo 트랜잭션으로 적용되었습니다.", "Applied in a single Undo transaction.").into();
+            let results = planscript::result_lines(&res.outcomes);
+            let warns = results.iter().filter(|(_, w)| *w).count();
+            let mut msg: String = t("단일 Undo 트랜잭션으로 적용되었습니다.", "Applied in a single Undo transaction.").into();
+            msg.push_str(&format!(" {} / 오류 {}",res.delta.summary(),res.err_count));
+            if res.outcomes.iter().any(|o|o.artifact.is_some()){msg.push_str(" 파일은 명령줄에서 저장하세요.");}
+            if warns > 0 {
+                msg.push_str(&format!(" (결과 문제 {warns}건: {})", results.iter().filter(|(_, w)| *w).map(|(s, _)| s.as_str()).collect::<Vec<_>>().join("; ")));
+            }
+            self.copilot.status_msg = msg;
         }
         if do_discard {
             self.copilot.preview = None;
@@ -709,6 +641,16 @@ impl App {
         }
     }
 
+    /// 5B V7: the ghost of an element is made of the faces the 3D view would show, cut by the
+    /// section box.
+    pub(crate) fn ghost_faces(&self, proj: &Project, el: &Element) -> Vec<crate::view3d::Face> {
+        let faces = self.preview_faces(proj, el);
+        if self.section_box.enabled {
+            return crate::view3d::clip_faces(&faces, &self.section_box);
+        }
+        faces
+    }
+
     /// Draw translucent ghost preview wireframe/markers on the 3D view.
     pub fn paint_copilot_ghost_3d(&self, painter: &egui::Painter, rect: egui::Rect) {
         let Some(prev) = &self.copilot.preview else { return };
@@ -717,50 +659,35 @@ impl App {
         let del_set: std::collections::BTreeSet<u64> = prev.delta.deleted.iter().copied().collect();
         let cam = self.cam3d;
         let cur_lv = self.level();
-        let elev = |lv: usize| self.proj.levels.get(lv).map(|l| l.elev).unwrap_or(0.0);
-        let proj_pt = |p: P2, z: f32| cam.project(rect, crate::view3d::V3 { x: p.x, y: p.y, z });
 
-        let draw_3d = |el: &Element, col: Color32| {
-            let base = elev(el.level);
-            let st = Stroke::new(2.0, col);
-            match &el.kind {
-                Kind::Wall { a, b, h, .. } => {
-                    let (a0, b0) = (proj_pt(*a, base), proj_pt(*b, base));
-                    let (a1, b1) = (proj_pt(*a, base + *h), proj_pt(*b, base + *h));
-                    painter.line_segment([a0, b0], st);
-                    painter.line_segment([a1, b1], st);
-                    painter.line_segment([a0, a1], st);
-                    painter.line_segment([b0, b1], st);
-                }
-                Kind::Duct { a, b, z, .. } | Kind::Tray { a, b, z, .. } | Kind::Pipe { a, b, z, .. } => {
-                    painter.line_segment([proj_pt(*a, base + *z), proj_pt(*b, base + *z)], Stroke::new(3.0, col));
-                }
-                Kind::Equip { p, w, d, h, rot, .. } => {
-                    let c = rect_corners(*p, *w, *d, *rot);
-                    for i in 0..4 {
-                        let (p0, p1) = (c[i], c[(i + 1) % 4]);
-                        painter.line_segment([proj_pt(p0, base), proj_pt(p1, base)], st);
-                        painter.line_segment([proj_pt(p0, base + *h), proj_pt(p1, base + *h)], st);
-                        painter.line_segment([proj_pt(p0, base), proj_pt(p0, base + *h)], st);
+        let draw_3d = |proj: &Project, el: &Element, col: Color32| {
+            let faces = self.ghost_faces(proj, el);
+            let st = Stroke::new(1.6, col);
+            for f in &faces {
+                let pts: Vec<egui::Pos2> = f.pts.iter().map(|p| cam.project(rect, *p)).collect();
+                let n = pts.len();
+                for k in 0..n {
+                    if k < 16 && f.edges & (1 << k) != 0 {
+                        painter.line_segment([pts[k], pts[(k + 1) % n]], st);
                     }
                 }
-                Kind::Terminal { p, z, .. } | Kind::Sprinkler { p, z } | Kind::Light { p, z, .. } => {
-                    painter.circle_filled(proj_pt(*p, base + *z), 5.0, col);
+                for l in f.lines.iter().flatten() {
+                    painter.line_segment([cam.project(rect, l[0]), cam.project(rect, l[1])], st);
                 }
-                _ => {}
             }
         };
 
         for e in prev.proj.elements.iter().filter(|e| self.all_levels_3d || e.level == cur_lv) {
             if add_set.contains(&e.id) {
-                draw_3d(e, Color32::from_rgba_unmultiplied(0x10, 0xB9, 0x81, 210));
+                draw_3d(&prev.proj, e, Color32::from_rgba_unmultiplied(0x10, 0xB9, 0x81, 210));
             } else if mod_set.contains(&e.id) {
-                draw_3d(e, Color32::from_rgba_unmultiplied(0xF5, 0x9E, 0x0B, 210));
+                draw_3d(&prev.proj, e, Color32::from_rgba_unmultiplied(0xF5, 0x9E, 0x0B, 210));
             }
         }
         for e in self.proj.elements.iter().filter(|e| (self.all_levels_3d || e.level == cur_lv) && del_set.contains(&e.id)) {
-            draw_3d(e, Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 210));
+            draw_3d(&self.proj, e, Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 210));
         }
+
     }
 }
 
@@ -812,6 +739,9 @@ mod tests {
         let better = SandboxScore { err_count: 0, clash_count: 2, over_velocity_count: 0, open_ends: 4 };
         let worse = SandboxScore { err_count: 1, clash_count: 3, over_velocity_count: 0, open_ends: 4 };
         assert!(bad.has_issues());
+        assert!(!viable(Some((bad,3)),better,0,0));
+        assert!(!viable(Some((bad,3)),better,1,1));
+        assert!(viable(Some((bad,3)),better,2,2));
         assert!(is_better_candidate(bad, better));
         assert!(!is_better_candidate(bad, worse));
     }

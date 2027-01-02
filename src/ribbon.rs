@@ -71,6 +71,8 @@ pub enum Cmd {
     PartExport(crate::parts::Fmt),
     Export3d,
     ExportStep,
+    /// stage 5 O7: the COBie 2.4 ZIP (10 CSV sheets and the JSON)
+    ExportCobie,
     PartImport,
     PartSave,
     /// open the start screen
@@ -240,10 +242,12 @@ impl App {
             Cmd::CadScale => self.open_cad_scale(),
             Cmd::ExportDxf => self.export_dxf(),
             Cmd::ExportPdf => {
-                let mut cfg = crate::pdfplot::PdfPlotConfig::default();
-                cfg.project_title = self.proj.name.clone();
-                let bytes = crate::pdfplot::export_project_pdf(&self.proj, &cfg);
-                let pages = crate::pdfplot::count_pdf_pages(&bytes);
+                // the same sheets as MCP, PDFPLOT and the delivery package (5B-2 V10)
+                let opts = crate::pdfplot::PdfPlotExtOptions { project_name: self.proj.name.clone(), ..Default::default() };
+                let out = crate::pdfplot::export_pdf(&self.proj, &opts);
+                let pages = out.sheets.len();
+                let notes = out.notes_text();
+                let bytes = out.bytes;
                 let fname = format!("{}_drawings.pdf", self.proj.name.replace(' ', "_"));
                 match crate::platform::save(
                     t("PDF 도면 내보내기", "Export PDF Drawings"),
@@ -253,7 +257,7 @@ impl App {
                     &bytes,
                 ) {
                     Ok(Some(msg)) => {
-                        self.status = format!("PDF 도면 저장 ({pages}페이지, {} bytes): {msg}", bytes.len());
+                        self.status = format!("PDF 도면 저장 ({pages}페이지, {} bytes){notes}: {msg}", bytes.len());
                     }
                     Ok(None) => {}
                     Err(e) => {
@@ -290,6 +294,7 @@ impl App {
             Cmd::PartExport(f) => self.part_export(f),
             Cmd::Export3d => self.export_building_glb(),
             Cmd::ExportStep => self.export_building_step(),
+            Cmd::ExportCobie => self.openbim_action(crate::openbim::OpenBimAction::ExportCobie),
             Cmd::PartImport => self.part_import(),
             Cmd::PartSave => self.part_save(),
             Cmd::Undo => self.undo(),
@@ -632,7 +637,7 @@ impl App {
                             t("BOM\n초안", "BOM\nDraft"),
                             Icon::BomDraft,
                             A::Cmd(Cmd::BomDraft),
-                            t("지금까지 그린 모델로 물량표 초안을 바로 작성 (실측 물량 + 행거·보온·댐퍼·밸브 등, AI 사용 안 함)", "Builds a BOM draft from the model so far (measured quantities plus hangers, insulation, dampers, valves...; no AI)"),
+                            t("지금까지 그린 모델로 물량표 초안을 바로 작성 (모델 산출 물량 + 행거·보온·댐퍼·밸브 등, AI 사용 안 함)", "Builds a BOM draft from the model so far (model-derived quantities plus hangers, insulation, dampers, valves...; no AI)"),
                         )),
                         Big(self.btn(t("덕트\n집계", "Duct\nSchedule"), Icon::Schedule, A::Cmd(Cmd::Schedule(Sched::Ducts)), "")),
                         Big(self.btn(t("배관\n집계", "Pipe\nSchedule"), Icon::Schedule, A::Cmd(Cmd::Schedule(Sched::Pipes)), "")),
@@ -725,7 +730,7 @@ impl App {
                         Big(self.btn(t("물량표", "BOM"), Icon::Schedule, A::Cmd(Cmd::Schedule(Sched::Bom)), "")),
                         Big(self.btn(t("BOM\n초안", "BOM\nDraft"), Icon::BomDraft, A::Cmd(Cmd::BomDraft), t("지금까지 그린 모델로 물량표 초안 작성 (AI 사용 안 함)", "BOM draft from the model so far (no AI)"))),
                         Big(self.btn(t("AI\n자동화", "AI\nAuto"), Icon::Settings, A::Cmd(Cmd::AiAuto), t("Claude·Codex·Antigravity 멀티 CLI 역할 분담·교차 검증", "Multi-CLI role-based cross-check (Claude, Codex, Antigravity)"))),
-                        Big(self.btn(t("BIM\n스튜디오", "BIM\nStudio"), Icon::Settings, A::Cmd(Cmd::AutoBim), t("자율 BIM 설계 및 7대 품질 게이트 검증 스튜디오", "Autonomous BIM design and 7-gate quality verification studio"))),
+                        Big(self.btn(t("BIM\n스튜디오", "BIM\nStudio"), Icon::Settings, A::Cmd(Cmd::AutoBim), t("자동 BIM 설계와 품질 게이트 검증 스튜디오", "Automatic BIM design and quality gate verification studio"))),
                         Big(self.btn(t("AI\n코파일럿", "AI\nCopilot"), Icon::BomDraft, A::Cmd(Cmd::AiCopilot), t("자연어→PlanScript 작도 및 고스트 프리뷰", "Natural language to PlanScript drafting with ghost preview"))),
                         Big(self.btn(t("CSV\n내보내기", "Export\nCSV"), Icon::Export, A::Cmd(Cmd::ExportBom), "")),
                     ],
@@ -1008,7 +1013,7 @@ impl App {
         }
         egui::popup_below_widget(ui, popup_id, &fresp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
             ui.set_min_width(220.0);
-            let items: [(Icon, &str, Cmd); 22] = [
+            let items: [(Icon, &str, Cmd); 23] = [
                 (Icon::Home, t("시작 화면...", "Start Screen..."), Cmd::Start),
                 (Icon::New, t("새로 만들기   Ctrl+N", "New   Ctrl+N"), Cmd::New),
                 (Icon::Open, t("열기...   Ctrl+O", "Open...   Ctrl+O"), Cmd::Open),
@@ -1026,7 +1031,8 @@ impl App {
                 (Icon::Export3d, t("3D 모델 내보내기 (glTF)...", "Export 3D model (glTF)..."), Cmd::Export3d),
                 (Icon::Export3d, t("3D 모델 내보내기 (STEP)...", "Export 3D model (STEP)..."), Cmd::ExportStep),
                 (Icon::BomDraft, t("한국형 일위대가/C3R...", "Korean Estimate/C3R..."), Cmd::KEstimate),
-                (Icon::Export3d, t("OpenBIM (IFC4/BCF)...", "OpenBIM (IFC4/BCF)..."), Cmd::OpenBim),
+                (Icon::Export3d, t("OpenBIM (IFC4/BCF/COBie)...", "OpenBIM (IFC4/BCF/COBie)..."), Cmd::OpenBim),
+                (Icon::Export, t("COBie 2.4 내보내기 (ZIP)...", "Export COBie 2.4 (ZIP)..."), Cmd::ExportCobie),
                 (Icon::Clash, t("배관/전장/자동우회...", "Hydronics/Tray/Crossing..."), Cmd::MepEng),
                 (Icon::Examples, t("도면인식/리비전 비교...", "Raster/Revision Diff..."), Cmd::RevDiff),
                 (Icon::Settings, t("환경 설정...", "Options..."), Cmd::Options),
@@ -1264,6 +1270,11 @@ impl App {
                     dv(ui, t("간격띄우기:", "Offset:"), &mut d.pipe_z, 0.0, 10000.0);
                 }
                 Tool::Tray => {
+                    egui::ComboBox::from_id_salt("opt_tsys").selected_text(d.tray_sys.name()).width(80.0).show_ui(ui, |ui| {
+                        for s in crate::model::TraySys::ALL {
+                            ui.selectable_value(&mut d.tray_sys, s, s.name());
+                        }
+                    });
                     dv(ui, t("폭:", "Width:"), &mut d.tray_w, 50.0, 1500.0);
                     dv(ui, t("높이:", "Height:"), &mut d.tray_h, 25.0, 300.0);
                     dv(ui, t("간격띄우기:", "Offset:"), &mut d.tray_z, 0.0, 10000.0);

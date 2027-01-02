@@ -15,7 +15,9 @@ pub const WEB: bool = cfg!(target_arch = "wasm32");
 pub enum Purpose {
     Project,
     Cad,
-    /// pick the drawing of linked drawing `i` again
+    /// Asynchronous chooser replies carry a single-use request number, never a list index.
+    OpenProject(usize),
+    ImportCad(usize),
     CadRelink(usize),
     /// part definitions (.json) to add to the part library
     Parts,
@@ -23,6 +25,10 @@ pub enum Purpose {
     Nwd,
     /// pick the file of linked model `i` again
     NwdRelink(usize),
+    /// stage 5 O10: a BCF file to read and list
+    Bcf,
+    /// stage 5 O10: an IFC file to open as the project
+    Ifc,
 }
 
 /// A file the person picked.
@@ -45,10 +51,21 @@ mod imp {
 
     pub fn set_ctx(_ctx: &eframe::egui::Context) {}
 
+    /// The window asks itself before it closes (`App::handle_close`).
+    pub fn set_unsaved(_on: bool) {}
+
     /// Milliseconds on a clock that only moves forward, for measuring how long something takes.
     pub fn millis() -> f64 {
         static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1e3
+    }
+
+    /// Seconds since 1970-01-01 UTC by the system clock, or `None` if the clock is before 1970.
+    pub fn unix_time_secs() -> Option<i64> {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_secs() as i64)
     }
 
     /// Ask for a file to open. On the desktop it is returned at once.
@@ -133,6 +150,12 @@ mod imp {
             Job(rx)
         }
 
+        #[cfg(test)]
+        pub fn disconnected() -> Self {
+            let (_tx,rx)=std::sync::mpsc::channel();
+            Self(rx)
+        }
+
         /// None while it runs, `Some(None)` when it broke off.
         pub fn poll(&mut self) -> Option<Option<T>> {
             match self.0.try_recv() {
@@ -202,13 +225,34 @@ pub type HttpResult = Result<(u16, String), String>;
 #[cfg(target_arch = "wasm32")]
 mod imp {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use wasm_bindgen::prelude::*;
     use wasm_bindgen::JsCast;
 
     thread_local! {
         static INBOX: RefCell<Vec<Picked>> = const { RefCell::new(Vec::new()) };
         static CTX: RefCell<Option<eframe::egui::Context>> = const { RefCell::new(None) };
+        static UNSAVED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Something in the project is not saved: `ask_before_leaving` asks while it is so.
+    pub fn set_unsaved(on: bool) {
+        UNSAVED.with(|u| u.set(on));
+    }
+
+    /// Make the browser ask before the page is closed or loaded again with something not
+    /// saved (undo-6). Called once, when the page starts.
+    pub fn ask_before_leaving() {
+        let Some(w) = web_sys::window() else { return };
+        let ask = Closure::<dyn FnMut(web_sys::BeforeUnloadEvent)>::new(|e: web_sys::BeforeUnloadEvent| {
+            if UNSAVED.with(Cell::get) {
+                // the browser asks in its own words; older ones only with a text here
+                e.prevent_default();
+                e.set_return_value(crate::i18n::t("저장하지 않은 변경이 있습니다.", "There are unsaved changes."));
+            }
+        });
+        w.set_onbeforeunload(Some(ask.as_ref().unchecked_ref()));
+        ask.forget();
     }
 
     /// Remember the UI context so a file that arrives later can wake it up.
@@ -219,6 +263,13 @@ mod imp {
     /// Milliseconds on the browser's clock, for measuring how long something takes.
     pub fn millis() -> f64 {
         js_sys::Date::now()
+    }
+
+    /// Seconds since 1970-01-01 UTC by the browser clock. `std::time::SystemTime`
+    /// panics on wasm32-unknown-unknown, so the JavaScript clock is used.
+    pub fn unix_time_secs() -> Option<i64> {
+        let ms = js_sys::Date::now();
+        (ms.is_finite() && ms >= 0.0).then(|| (ms / 1000.0) as i64)
     }
 
     fn doc() -> Option<web_sys::Document> {

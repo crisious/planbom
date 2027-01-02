@@ -11,12 +11,13 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, Rect, RichText, Sense, Str
 use std::collections::BTreeSet;
 
 #[derive(Clone, PartialEq, Debug)]
-enum PVal {
+pub(crate) enum PVal {
     F(f32),
     S(String),
     B(bool),
     Ds(DuctSys),
     Ps(PipeSys),
+    Ts(crate::model::TraySys),
     Wt(WallType),
     Et(EquipType),
     Lvl(usize),
@@ -113,11 +114,12 @@ fn fields(e: &Element, proj: &Project) -> Vec<Field> {
             f.push(ro("len", t("길이", "Length"), G_DIM, fmt_len(a.dist(*b))));
             f.push(fv("psys", t("시스템 유형", "System type"), G_SYS, PVal::Ps(*sys)));
         }
-        Kind::Tray { w, h, z, a, b } => {
+        Kind::Tray { w, h, z, a, b, sys } => {
             f.push(fl("z", t("간격띄우기", "Offset"), G_CONS, *z, 0.0, 20000.0));
             f.push(fl("w", t("폭", "Width"), G_DIM, *w, 50.0, 2000.0));
             f.push(fl("h", t("높이", "Height"), G_DIM, *h, 20.0, 500.0));
             f.push(ro("len", t("길이", "Length"), G_DIM, fmt_len(a.dist(*b))));
+            f.push(fv("tsys", t("시스템 유형", "System type"), G_SYS, PVal::Ts(*sys)));
         }
         Kind::Terminal { size, flow, z, sys, .. } => {
             f.push(fl("z", t("간격띄우기", "Offset"), G_CONS, *z, 0.0, 20000.0));
@@ -249,10 +251,11 @@ fn set_field(e: &mut Element, key: &str, val: &PVal) {
             ("psys", PVal::Ps(s)) => *sys = *s,
             _ => {}
         },
-        Kind::Tray { w, h, z, .. } => match key {
-            "z" => *z = num,
-            "w" => *w = num,
-            "h" => *h = num,
+        Kind::Tray { w, h, z, sys, .. } => match (key, val) {
+            ("z", _) => *z = num,
+            ("w", _) => *w = num,
+            ("h", _) => *h = num,
+            ("tsys", PVal::Ts(s)) => *sys = *s,
             _ => {}
         },
         Kind::Terminal { size, flow, z, sys, .. } => match (key, val) {
@@ -444,7 +447,7 @@ impl App {
         self.marks.insert("dock", avail);
         self.marks.insert("dock_edge", Rect::from_center_size(pos2(avail.right() + 2.0, avail.center().y), vec2(4.0, 4.0)));
         if self.show_props && self.show_browser {
-            let h =(avail.height() * 0.47).clamp(220.0, avail.height() - 140.0);
+            let h =crate::model::clamp_mid(avail.height() * 0.47, 220.0, avail.height() - 140.0);
             let r1 = Rect::from_min_size(avail.min, vec2(avail.width(), h));
             let r2 = Rect::from_min_max(pos2(avail.left(), r1.bottom() + 5.0), avail.max);
             self.panel_frame(ui, r1, 0);
@@ -496,7 +499,7 @@ impl App {
     // properties
     // ------------------------------------------------------------------
 
-    fn proto(&self) -> Option<Element> {
+    pub(crate) fn proto(&self) -> Option<Element> {
         let d = &self.defaults;
         let o = p2(0.0, 0.0);
         let x = p2(1000.0, 0.0);
@@ -504,7 +507,7 @@ impl App {
             Tool::Wall => Kind::Wall { a: o, b: x, t: d.wall_type.thickness(), h: d.wall_h, wt: d.wall_type },
             Tool::Duct => Kind::Duct { a: o, b: x, w: d.duct_w, h: d.duct_h, z: d.duct_z, sys: d.duct_sys },
             Tool::Pipe => Kind::Pipe { a: o, b: x, dia: d.pipe_dia, z: d.pipe_z, sys: d.pipe_sys },
-            Tool::Tray => Kind::Tray { a: o, b: x, w: d.tray_w, h: d.tray_h, z: d.tray_z },
+            Tool::Tray => Kind::Tray { a: o, b: x, w: d.tray_w, h: d.tray_h, z: d.tray_z, sys: d.tray_sys },
             Tool::Terminal => Kind::Terminal { p: o, size: d.term_size, flow: d.term_flow, z: 2700.0, sys: d.term_sys },
             Tool::Equip => {
                 let (w, dd, h) = d.equip_type.size();
@@ -525,7 +528,7 @@ impl App {
         Some(Element { id: 0, level: self.level(), kind, mark: String::new(), note: String::new() })
     }
 
-    fn apply_proto(&mut self, e: &Element) {
+    pub(crate) fn apply_proto(&mut self, e: &Element) {
         let d = &mut self.defaults;
         match &e.kind {
             Kind::Wall { h, wt, .. } => {
@@ -543,10 +546,11 @@ impl App {
                 d.pipe_z = *z;
                 d.pipe_sys = *sys;
             }
-            Kind::Tray { w, h, z, .. } => {
+            Kind::Tray { w, h, z, sys, .. } => {
                 d.tray_w = *w;
                 d.tray_h = *h;
                 d.tray_z = *z;
+                d.tray_sys = *sys;
             }
             Kind::Terminal { size, flow, sys, .. } => {
                 d.term_size = *size;
@@ -580,15 +584,25 @@ impl App {
         }
     }
 
-    /// Push an undo state, merging rapid edits of the same field.
-    fn edit_snapshot(&mut self, ui: &egui::Ui, key: &str) {
-        let now = ui.input(|i| i.time);
-        let merge = matches!(&self.last_edit, Some((k, tm)) if k == key && now - tm < 1.5);
-        if !merge {
+    /// Push an undo state, merging rapid edits of the same field of the same elements.
+    fn edit_snapshot(&mut self, now: f64, key: &str, sel: &[u64]) {
+        let (joins, mark) = self.joins_last_edit(key, sel.to_vec(), now);
+        if !joins {
             self.snapshot();
         }
-        self.last_edit = Some((key.to_string(), now));
+        self.last_edit = Some(crate::undo::EditMark { seq: self.undo_seq, ..mark });
         self.dirty = true;
+    }
+
+    /// One field of the Properties palette written to the elements `sel` at time `now` (s).
+    pub(crate) fn apply_prop(&mut self, now: f64, sel: &[u64], key: &str, val: &PVal) {
+        self.edit_snapshot(now, key, sel);
+        for id in sel {
+            if let Some(e) = self.proj.get_mut(*id) {
+                set_field(e, key, val);
+            }
+        }
+        self.changed();
     }
 
     fn properties(&mut self, ui: &mut egui::Ui, body: Rect) {
@@ -754,6 +768,17 @@ impl App {
                                     });
                                     c
                                 }
+                                PVal::Ts(s) => {
+                                    let mut c = false;
+                                    in_rect(ui, inner, |ui| {
+                                        egui::ComboBox::from_id_salt(id).selected_text(s.name()).width(inner.width() - 6.0).show_ui(ui, |ui| {
+                                            for x in crate::model::TraySys::ALL {
+                                                c |= ui.selectable_value(s, x, x.name()).changed();
+                                            }
+                                        });
+                                    });
+                                    c
+                                }
                                 PVal::Wt(s) => {
                                     let mut c = false;
                                     in_rect(ui, inner, |ui| {
@@ -828,13 +853,7 @@ impl App {
             self.apply_proto(&e2);
         }
         if let Some((key, val)) = apply_field {
-            self.edit_snapshot(ui, &key);
-            for id in &sel {
-                if let Some(e) = self.proj.get_mut(*id) {
-                    set_field(e, &key, &val);
-                }
-            }
-            self.changed();
+            self.apply_prop(ui.input(|i| i.time), &sel, &key, &val);
         }
 
         // ---- bottom ----
@@ -1246,41 +1265,66 @@ impl App {
         if let Some(act) = crate::kestimate::show_window(ctx, &self.proj, &mut self.kestimate) {
             match act {
                 crate::kestimate::KEstimateAction::ExportCsv(csv) => {
-                    let _ = crate::platform::save(t("CSV 내보내기", "Export CSV"), "korean_estimate.csv", ("CSV", &["csv"]), None, csv.as_bytes());
-                    self.kestimate.last_status = t("CSV 저장 완료", "Saved CSV").into();
+                    self.save_file(t("CSV 내보내기", "Export CSV"), "korean_estimate.csv", ("CSV", &["csv"]), csv.as_bytes());
+                    self.kestimate.last_status.clone_from(&self.status);
                 }
                 crate::kestimate::KEstimateAction::ExportC3rXml(xml) => {
-                    let _ = crate::platform::save(t("C3R XML 내보내기", "Export C3R XML"), "korean_estimate_c3r.xml", ("C3R XML", &["xml"]), None, xml.as_bytes());
-                    self.kestimate.last_status = t("C3R XML 저장 완료", "Saved C3R XML").into();
+                    self.save_file(t("C3R XML 내보내기", "Export C3R XML"), "korean_estimate_c3r.xml", ("C3R XML", &["xml"]), xml.as_bytes());
+                    self.kestimate.last_status.clone_from(&self.status);
                 }
             }
         }
-        self.openbim.show(ctx, &self.proj);
+        if let Some(a) = self.openbim.show(ctx, &self.proj, &self.bcf) {
+            self.openbim_action(a);
+        }
         crate::mepeng::show_window(ctx, &mut self.mepeng, &mut self.proj);
-        match crate::autobim::show_window(ctx, &self.proj, &mut self.autobim) {
+        if let Some(before) = self.mepeng.pending_before.take() {
+            self.push_undo_from(&before);
+        }
+        let file = self.file.clone();
+        if self.autobim.open{
+            if self.settings.ai_enabled&&self.settings.ai_mode==crate::aicli::AiMode::LocalCli{self.aicli.ensure_detected(&self.settings.cli);}
+            let active=self.settings.ai_enabled&&self.settings.ai_mode==crate::aicli::AiMode::LocalCli;
+            self.autobim.providers=if active{self.aicli.ready(&self.settings.cli)}else{vec![]};
+            self.autobim.cli_messages=std::array::from_fn(|i|if self.aicli.probing[i]{"확인 중".into()}else{self.aicli.status[i].message.clone()});
+            if !active {self.autobim.approval=None;}
+            if active&&!self.autobim.running&&self.autobim.approval.as_ref().is_none_or(|q|!q.for_file(&file)){
+                self.autobim.approval=Some(self.aicli.consent(file.clone(),ctx));
+            }
+        }else{self.autobim.approval=None;}
+        match crate::autobim::show_window(ctx, &self.proj, file.as_deref(), &mut self.autobim) {
             crate::autobim::AutoBimUiAction::None => {}
             crate::autobim::AutoBimUiAction::Close => self.autobim.open = false,
-            crate::autobim::AutoBimUiAction::ApplyProject { project, summary } => {
-                self.snapshot();
-                self.proj = project;
-                self.status = summary;
-            }
-            crate::autobim::AutoBimUiAction::SavePackageZip { package } => {
-                let zip_bytes = crate::autobim::build_delivery_zip(&package);
-                let filename = format!("{}_delivery.zip", self.proj.name.replace(' ', "_"));
-                match crate::platform::save(
-                    "납품 패키지 ZIP 저장",
-                    &filename,
-                    ("ZIP", &["zip"]),
-                    None,
-                    &zip_bytes,
-                ) {
-                    Ok(Some(msg)) => {
-                        self.status = format!("납품 패키지 ZIP 저장 ({} bytes): {msg}", zip_bytes.len());
-                    }
-                    Ok(None) => {}
+            crate::autobim::AutoBimUiAction::ApplyProject { project, summary, keep_file, start, record } => {
+                match self.apply_run_result(project, keep_file, start.as_deref(), record) {
+                    Ok(()) => self.status = summary,
                     Err(e) => {
-                        self.status = format!("납품 패키지 ZIP 저장 실패: {e}");
+                        self.status = e.clone();
+                        self.autobim.status_msg = e;
+                    }
+                }
+            }
+            crate::autobim::AutoBimUiAction::SavePackageZip { package, name } => {
+                // stage 5 O11: a ZIP the plain format cannot hold is said, not saved empty
+                match crate::autobim::build_delivery_zip(&package) {
+                    Err(e) => self.status = format!("납품 패키지 ZIP을 만들지 못함: {e}"),
+                    Ok(zip_bytes) => {
+                        let filename = name;
+                        match crate::platform::save(
+                            t("납품 패키지 ZIP 저장", "Save delivery package ZIP"),
+                            &filename,
+                            ("ZIP", &["zip"]),
+                            None,
+                            &zip_bytes,
+                        ) {
+                            Ok(Some(msg)) => {
+                                self.status = format!("납품 패키지 ZIP 저장 ({} bytes): {msg}", zip_bytes.len());
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                self.status = format!("납품 패키지 ZIP 저장 실패: {e}");
+                            }
+                        }
                     }
                 }
             }
@@ -1343,6 +1387,8 @@ impl App {
             let mut open = true;
             let mut add = false;
             let mut remove: Option<usize> = None;
+            // studio-11: an edit here is an undo step (edits in a row are one) and unsaved
+            let before_levels = (self.proj.levels.clone(), self.proj.views.clone());
             egui::Window::new(t("레벨", "Levels")).id(egui::Id::new("levels_win")).open(&mut open).resizable(false).default_pos([420.0, 220.0]).show(ctx, |ui| {
                 egui::Grid::new("lvl_grid").striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
                     ui.label(RichText::new(t("이름", "Name")).strong());
@@ -1369,35 +1415,15 @@ impl App {
                     add = true;
                 }
             });
+            self.record_level_edit(before_levels.0, before_levels.1, add);
             if add {
-                let top = self.proj.levels.iter().map(|l| l.elev + l.height).fold(0.0, f32::max);
-                let n = self.proj.levels.len();
-                let name = format!("{}{}", n + 1, t("층", "F"));
-                self.proj.levels.push(Level { name: name.clone(), elev: top, height: 4000.0 });
-                for (disc, ceiling, suffix, sub) in [
-                    (Discipline::Mech, false, " - HVAC".to_string(), "HVAC".to_string()),
-                    (Discipline::Arch, false, String::new(), String::new()),
-                    (Discipline::Coord, false, format!(" - {}", t("조정", "Coordination")), String::new()),
-                ] {
-                    self.proj.views.push(ViewDef::new(&format!("{}{}", name, suffix), n, disc, ceiling, &sub));
-                }
+                let name = self.proj.next_level_name();
+                self.proj.push_level(name.clone(), 4000.0);
                 self.status = format!("{} '{}'", t("레벨을 추가했습니다:", "Level added:"), name);
             }
             if let Some(i) = remove {
-                self.proj.levels.remove(i);
-                self.proj.views.retain(|v| v.level != i);
-                for v in self.proj.views.iter_mut() {
-                    if v.level > i {
-                        v.level -= 1;
-                    }
-                }
-                for e in self.proj.elements.iter_mut() {
-                    if e.level > i {
-                        e.level -= 1;
-                    }
-                }
-                self.cur_view = 0;
-                self.changed();
+                // 2c 3.2: one function moves everything that names a storey
+                self.remove_level(i);
             }
             self.levels_open = open;
         }
@@ -1438,7 +1464,7 @@ impl App {
                 ui.add_space(4.0);
                 ui.label(RichText::new(t("BOM 초안", "BOM draft")).strong());
                 ui.label(t(
-                    "• 해석 탭·애드인 탭·파일 메뉴의 'BOM 초안'을 누르면 지금까지 그린 모델로 물량표 초안이 바로 만들어집니다 (AI 사용 안 함). 도면 실측 물량에 행거·보온·플렉시블·댐퍼·점검구·밸브·슬리브·기초 같은 시공 부자재와 단가를 규칙으로 더합니다.\n• 손대지 않은 초안은 모델을 고칠 때마다 따라 바뀝니다. 줄을 끄거나 수량·단가를 고치면 그대로 두고, 모델이 바뀌면 '현재 모델로 다시 작성'을 알려 줍니다. CSV 내보내기, 단가를 집계표에 적용, 프로젝트와 함께 저장됩니다.\n• AI 초안(선택 사항)은 관리 탭 또는 파일 메뉴의 '환경 설정'에서 켜고 Anthropic API 키를 넣은 뒤 '설정 완료'를 누르면 쓸 수 있습니다. 물량 요약만 보냅니다.",
+                    "• 해석 탭·애드인 탭·파일 메뉴의 'BOM 초안'을 누르면 지금까지 그린 모델로 물량표 초안이 바로 만들어집니다 (AI 사용 안 함). 모델 산출 물량에 행거·보온·플렉시블·댐퍼·점검구·밸브·슬리브·기초 같은 시공 부자재와 단가를 규칙으로 더합니다.\n• 손대지 않은 초안은 모델을 고칠 때마다 따라 바뀝니다. 줄을 끄거나 수량·단가를 고치면 그대로 두고, 모델이 바뀌면 '현재 모델로 다시 작성'을 알려 줍니다. CSV 내보내기, 단가를 집계표에 적용, 프로젝트와 함께 저장됩니다.\n• AI 초안(선택 사항)은 관리 탭 또는 파일 메뉴의 '환경 설정'에서 켜고 Anthropic API 키를 넣은 뒤 '설정 완료'를 누르면 쓸 수 있습니다. 물량 요약만 보냅니다.",
                     "• 'BOM Draft' (Analyze tab, Add-Ins tab or File menu) builds a bill of materials draft at once from what has been modelled so far (no AI): the drawing's quantities plus hangers, insulation, flexible ducts, dampers, access doors, valves, sleeves, bases and prices, by rules.\n• An untouched draft follows every model change. Once you switch lines off or edit quantities or prices it is kept, and a notice offers 'Rewrite from the current model' when the model changes. Export CSV, apply prices to the schedules; it is saved with the project.\n• The AI draft (optional) works after you switch it on in 'Options' (Manage tab or File menu), enter an Anthropic API key and press 'Finish setup'. Only a quantity summary is sent.",
                 ));
                 ui.add_space(4.0);
@@ -1551,8 +1577,8 @@ impl App {
                     if ui.button(t("비교 CSV 저장", "Export Diff CSV")).clicked() {
                         if let Some(rep) = &self.revdiff.report {
                             let csv = crate::revdiff::export_revision_diff_csv(rep);
-                            let _ = crate::platform::save(t("비교 CSV 저장", "Export Diff CSV"), "revision_diff.csv", ("CSV", &["csv"]), None, csv.as_bytes());
-                            self.revdiff.status = t("비교 CSV 저장 완료", "Diff CSV saved").into();
+                            self.save_file(t("비교 CSV 저장", "Export Diff CSV"), "revision_diff.csv", ("CSV", &["csv"]), csv.as_bytes());
+                            self.revdiff.status.clone_from(&self.status);
                         }
                     }
                 });

@@ -1,4 +1,4 @@
-//! Room-level HVAC heating/cooling load estimation (ASHRAE 183 simplified),
+//! Room-level HVAC heating/cooling load estimation (preliminary room heat balance),
 //! embodied carbon LCA (A1-A3, kgCO2e), mechanical equipment law checklist,
 //! and TAB balancing sheet CSV export.
 //!
@@ -7,6 +7,8 @@
 use crate::model::{DuctSys, EquipType, Kind, PipeSys, Project, P2};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+mod loads;
+pub use loads::*;
 
 // ---------------------------------------------------------------------------
 // 1. Room HVAC Cooling / Heating Load & CMH / LPM Sizing
@@ -53,314 +55,8 @@ impl RoomUsageKind {
     }
 }
 
-/// Infer room usage kind from Korean or English room name keywords.
-pub fn infer_room_usage(name: &str) -> RoomUsageKind {
-    let lower = name.to_lowercase();
-    if name.contains("회의") || lower.contains("meet") || lower.contains("conf") {
-        RoomUsageKind::Meeting
-    } else if name.contains("서버")
-        || name.contains("전산")
-        || name.contains("통신")
-        || lower.contains("data")
-        || lower.contains("idc")
-        || lower.contains("server")
-    {
-        RoomUsageKind::DataCenter
-    } else if name.contains("클린") || name.contains("청정") || lower.contains("clean") {
-        RoomUsageKind::Cleanroom
-    } else if name.contains("병동")
-        || name.contains("병실")
-        || name.contains("입원")
-        || lower.contains("ward")
-        || lower.contains("hosp")
-    {
-        RoomUsageKind::HospitalWard
-    } else if name.contains("기계")
-        || name.contains("공조")
-        || name.contains("펌프")
-        || lower.contains("mech")
-        || lower.contains("ahu")
-    {
-        RoomUsageKind::Mechanical
-    } else if name.contains("화장실")
-        || name.contains("변소")
-        || lower.contains("wc")
-        || lower.contains("rest")
-        || lower.contains("toilet")
-    {
-        RoomUsageKind::Restroom
-    } else if name.contains("로비")
-        || name.contains("복도")
-        || name.contains("홀")
-        || lower.contains("lobby")
-        || lower.contains("corridor")
-        || lower.contains("hall")
-    {
-        RoomUsageKind::Lobby
-    } else {
-        RoomUsageKind::Office
-    }
-}
+pub const CARBON_BASIS_NOTE: &str = "출처 미확인, 설비만, 제출용 아님. 간이 추정: 덕트/배관/트레이는 치수와 길이로 질량, 장비/분전반/조명/디퓨저/헤드는 크기 미반영, 유형별 고정 질량 가정. 수평·수직·입상 포함, 보온재는 25 mm 가정, 여기에 고정 배출계수를 곱함 (제품 EPD 아님)";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RoomLoadResult {
-    pub room_id: u64,
-    pub level: usize,
-    pub room_name: String,
-    pub usage: RoomUsageKind,
-    pub area_m2: f32,
-    pub ach: f32,
-    pub envelope_w: f32,
-    pub ventilation_sensible_w: f32,
-    pub ventilation_latent_w: f32,
-    pub sensible_w: f32,
-    pub latent_w: f32,
-    pub total_cooling_w: f32,
-    pub heating_w: f32,
-    pub supply_cmh: f32,
-    pub chilled_water_lpm: f32,
-    pub heating_water_lpm: f32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HvacLoadSummary {
-    pub rooms: Vec<RoomLoadResult>,
-    pub total_area_m2: f32,
-    pub total_sensible_kw: f32,
-    pub total_latent_kw: f32,
-    pub total_cooling_kw: f32,
-    pub total_heating_kw: f32,
-    pub total_supply_cmh: f32,
-    pub total_chw_lpm: f32,
-    pub total_hw_lpm: f32,
-}
-
-const U_WALL_W_M2K: f32 = 0.25;
-const U_WINDOW_W_M2K: f32 = 1.5;
-const DT_ENV_SUMMER_K: f32 = 10.0;
-const DT_ENV_WINTER_K: f32 = 24.0;
-const DT_OA_SUMMER_K: f32 = 8.0;
-const DW_OA_SUMMER: f32 = 0.004; // kg/kg outdoor-indoor humidity ratio diff
-const DT_OA_WINTER_K: f32 = 20.0;
-const RHO_AIR: f32 = 1.2;
-const CP_AIR_KJ_KGK: f32 = 1.005;
-const H_FG_KJ_KG: f32 = 2501.0;
-const DT_SUPPLY_AIR_K: f32 = 10.0;
-const DEFAULT_CEILING_H_M: f32 = 2.8;
-const WINDOW_RATIO_EST: f32 = 0.25;
-const OA_FRACTION: f32 = 0.20;
-
-fn calc_single_room_load(
-    room_id: u64,
-    level: usize,
-    room_name: String,
-    usage: RoomUsageKind,
-    area_m2: f32,
-    perimeter_m: f32,
-    ceiling_h_m: f32,
-) -> RoomLoadResult {
-    let area = area_m2.max(1.0);
-    let ch = ceiling_h_m.max(2.2);
-    let (q_s_base, q_l_base, ach) = usage.base_params();
-
-    // Estimate exterior wall & window envelope area (assume ~35% of perimeter is exterior).
-    let ext_wall_gross_m2 = (perimeter_m * 0.35 * ch).max(0.0);
-    let win_area_m2 = ext_wall_gross_m2 * WINDOW_RATIO_EST;
-    let opaque_wall_m2 = (ext_wall_gross_m2 - win_area_m2).max(0.0);
-    let ua_env = opaque_wall_m2 * U_WALL_W_M2K + win_area_m2 * U_WINDOW_W_M2K;
-
-    let envelope_w = ua_env * DT_ENV_SUMMER_K;
-    let envelope_heat_w = ua_env * DT_ENV_WINTER_K;
-
-    // Ventilation outdoor air flow (CMH) from ACH and OA fraction.
-    let min_vent_cmh = area * ch * ach;
-    let oa_cmh = min_vent_cmh * OA_FRACTION;
-    let ventilation_sensible_w = RHO_AIR * CP_AIR_KJ_KGK * (oa_cmh / 3.6) * DT_OA_SUMMER_K;
-    let ventilation_latent_w = RHO_AIR * H_FG_KJ_KG * (oa_cmh / 3.6) * DW_OA_SUMMER;
-    let ventilation_heat_w = RHO_AIR * CP_AIR_KJ_KGK * (oa_cmh / 3.6) * DT_OA_WINTER_K;
-
-    let sensible_w = q_s_base * area + envelope_w + ventilation_sensible_w;
-    let latent_w = q_l_base * area + ventilation_latent_w;
-    let total_cooling_w = sensible_w + latent_w;
-    let heating_w = (envelope_heat_w + ventilation_heat_w).max(area * 35.0);
-
-    let cmh_from_load = ((sensible_w / 1000.0) * 3600.0) / (RHO_AIR * CP_AIR_KJ_KGK * DT_SUPPLY_AIR_K);
-    let supply_cmh = cmh_from_load.max(min_vent_cmh);
-
-    let chilled_water_lpm = (total_cooling_w / 1000.0) * 14.33 / 5.0;
-    let heating_water_lpm = (heating_w / 1000.0) * 14.33 / 10.0;
-
-    RoomLoadResult {
-        room_id,
-        level,
-        room_name,
-        usage,
-        area_m2: area,
-        ach,
-        envelope_w,
-        ventilation_sensible_w,
-        ventilation_latent_w,
-        sensible_w,
-        latent_w,
-        total_cooling_w,
-        heating_w,
-        supply_cmh,
-        chilled_water_lpm,
-        heating_water_lpm,
-    }
-}
-
-fn level_ceiling_height_m(proj: &Project, level: usize) -> f32 {
-    proj.levels
-        .get(level)
-        .map(|l| ((l.height / 1000.0) * 0.72).clamp(2.4, 6.0))
-        .unwrap_or(DEFAULT_CEILING_H_M)
-}
-
-/// Compute HVAC cooling/heating loads for every `Kind::Room` in the project.
-/// If a project has no explicit `Room` elements, falls back to one virtual zone
-/// per level estimated from the bounding box of walls (or elements).
-pub fn compute_room_loads(proj: &Project) -> Vec<RoomLoadResult> {
-    let mut results = Vec::new();
-
-    for e in &proj.elements {
-        if let Kind::Room { a, b, name, .. } = &e.kind {
-            let w_m = (b.x - a.x).abs() / 1000.0;
-            let d_m = (b.y - a.y).abs() / 1000.0;
-            let area_m2 = (w_m * d_m).max(1.0);
-            let perimeter_m = 2.0 * (w_m + d_m);
-            let ch = level_ceiling_height_m(proj, e.level);
-            let rname = if name.trim().is_empty() {
-                format!("실-{}", e.id)
-            } else {
-                name.clone()
-            };
-            let usage = infer_room_usage(&rname);
-            results.push(calc_single_room_load(
-                e.id,
-                e.level,
-                rname,
-                usage,
-                area_m2,
-                perimeter_m,
-                ch,
-            ));
-        }
-    }
-
-    if !results.is_empty() {
-        return results;
-    }
-
-    // Fallback: virtual zone per level based on wall bounding box.
-    let level_count = proj.levels.len().max(1);
-    for lv in 0..level_count {
-        let mut min_x = f32::INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        let mut found = false;
-
-        for e in &proj.elements {
-            if e.level != lv {
-                continue;
-            }
-            if let Kind::Wall { a, b, .. } = &e.kind {
-                found = true;
-                min_x = min_x.min(a.x).min(b.x);
-                min_y = min_y.min(a.y).min(b.y);
-                max_x = max_x.max(a.x).max(b.x);
-                max_y = max_y.max(a.y).max(b.y);
-            }
-        }
-
-        if !found {
-            // Try any element with ends or point on this level.
-            for e in &proj.elements {
-                if e.level != lv {
-                    continue;
-                }
-                if let Some((a, b)) = e.ends() {
-                    found = true;
-                    min_x = min_x.min(a.x).min(b.x);
-                    min_y = min_y.min(a.y).min(b.y);
-                    max_x = max_x.max(a.x).max(b.x);
-                    max_y = max_y.max(a.y).max(b.y);
-                } else if let Some(p) = e.point() {
-                    found = true;
-                    min_x = min_x.min(p.x);
-                    min_y = min_y.min(p.y);
-                    max_x = max_x.max(p.x);
-                    max_y = max_y.max(p.y);
-                }
-            }
-        }
-
-        let (area_m2, perimeter_m) = if found {
-            let w_m = ((max_x - min_x).abs() / 1000.0).max(4.0);
-            let d_m = ((max_y - min_y).abs() / 1000.0).max(4.0);
-            (w_m * d_m, 2.0 * (w_m + d_m))
-        } else {
-            (100.0, 40.0)
-        };
-
-        let lv_name = proj
-            .levels
-            .get(lv)
-            .map(|l| format!("{} 가상존", l.name))
-            .unwrap_or_else(|| format!("{}층 가상존", lv + 1));
-        let ch = level_ceiling_height_m(proj, lv);
-        results.push(calc_single_room_load(
-            0,
-            lv,
-            lv_name,
-            RoomUsageKind::Office,
-            area_m2,
-            perimeter_m,
-            ch,
-        ));
-    }
-
-    results
-}
-
-/// Aggregate room loads into a project-level HVAC load summary.
-pub fn summarize_hvac_loads(proj: &Project) -> HvacLoadSummary {
-    let rooms = compute_room_loads(proj);
-    let mut total_area_m2 = 0.0_f32;
-    let mut total_sensible_w = 0.0_f32;
-    let mut total_latent_w = 0.0_f32;
-    let mut total_cooling_w = 0.0_f32;
-    let mut total_heating_w = 0.0_f32;
-    let mut total_supply_cmh = 0.0_f32;
-    let mut total_chw_lpm = 0.0_f32;
-    let mut total_hw_lpm = 0.0_f32;
-
-    for r in &rooms {
-        total_area_m2 += r.area_m2;
-        total_sensible_w += r.sensible_w;
-        total_latent_w += r.latent_w;
-        total_cooling_w += r.total_cooling_w;
-        total_heating_w += r.heating_w;
-        total_supply_cmh += r.supply_cmh;
-        total_chw_lpm += r.chilled_water_lpm;
-        total_hw_lpm += r.heating_water_lpm;
-    }
-
-    HvacLoadSummary {
-        rooms,
-        total_area_m2,
-        total_sensible_kw: total_sensible_w / 1000.0,
-        total_latent_kw: total_latent_w / 1000.0,
-        total_cooling_kw: total_cooling_w / 1000.0,
-        total_heating_kw: total_heating_w / 1000.0,
-        total_supply_cmh,
-        total_chw_lpm,
-        total_hw_lpm,
-    }
-}
-
-// ---------------------------------------------------------------------------
 // 2. Embodied Carbon LCA (A1-A3, kgCO2e)
 // ---------------------------------------------------------------------------
 
@@ -377,6 +73,9 @@ pub struct ElementCarbonRow {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmbodiedCarbonReport {
+    /// See [`CARBON_BASIS_NOTE`].
+    #[serde(default)]
+    pub basis_note: String,
     pub rows: Vec<ElementCarbonRow>,
     pub hvac_co2e_kg: f32,
     pub piping_co2e_kg: f32,
@@ -388,11 +87,12 @@ pub struct EmbodiedCarbonReport {
 }
 
 const DENSITY_STEEL_KG_M3: f32 = 7850.0;
-const DENSITY_COPPER_KG_M3: f32 = 8960.0;
-const DENSITY_STS_KG_M3: f32 = 7930.0;
-const DENSITY_PVC_KG_M3: f32 = 1400.0;
 const DENSITY_INSULATION_KG_M3: f32 = 50.0;
 
+// Material factors, kgCO2e per kg. Source and edition are unknown.
+pub fn carbon_factors()->Vec<(&'static str,f32,&'static str,&'static str,&'static str)>{
+    [("아연도강판",EF_GI_DUCT),("탄소강관",EF_CARBON_STEEL_PIPE),("스테인리스",EF_STS_PIPE),("동관",EF_COPPER_PIPE),("PVC",EF_PVC_PIPE),("트레이",EF_CABLE_TRAY),("보온재",EF_INSULATION)].into_iter().map(|(m,v)|(m,v,"출처 미확인","판본 미확인","kgCO2e/kg")).collect()
+}
 const EF_GI_DUCT: f32 = 2.65;
 const EF_CARBON_STEEL_PIPE: f32 = 1.95;
 const EF_STS_PIPE: f32 = 6.15;
@@ -401,143 +101,102 @@ const EF_PVC_PIPE: f32 = 2.56;
 const EF_CABLE_TRAY: f32 = 2.60;
 const EF_INSULATION: f32 = 1.55;
 
-/// GI sheet duct thickness (m) based on longest side (mm).
-fn duct_sheet_thickness_m(max_dim_mm: f32) -> f32 {
-    if max_dim_mm <= 450.0 {
-        0.0005 // 0.5 mm (#26)
-    } else if max_dim_mm <= 750.0 {
-        0.0006 // 0.6 mm (#24)
-    } else if max_dim_mm <= 1000.0 {
-        0.0008 // 0.8 mm (#22)
-    } else if max_dim_mm <= 1500.0 {
-        0.0010 // 1.0 mm (#20)
-    } else {
-        0.0012 // 1.2 mm (#18)
-    }
-}
-
-/// Pipe wall thickness (m) approximation from nominal diameter (mm).
-fn pipe_wall_thickness_m(dia_mm: f32, sys: PipeSys) -> f32 {
-    match sys {
-        PipeSys::Sanitary => (dia_mm * 0.04).clamp(0.0025, 0.006),
-        PipeSys::HotWater => (dia_mm * 0.035).clamp(0.0012, 0.003),
-        _ => (dia_mm * 0.045).clamp(0.0028, 0.008),
-    }
-}
-
 /// Compute A1-A3 embodied carbon breakdown across MEP elements.
 pub fn compute_embodied_carbon(proj: &Project) -> EmbodiedCarbonReport {
     let mut rows = Vec::new();
+    let mut omitted = Vec::new();
     let mut hvac_co2e_kg = 0.0_f32;
     let mut piping_co2e_kg = 0.0_f32;
     let mut electrical_co2e_kg = 0.0_f32;
     let mut fire_co2e_kg = 0.0_f32;
     let mut insulation_co2e_kg = 0.0_f32;
 
+    use crate::mepnet::{self, RunClass};
+    // Horizontal elements and implied connections use the same material and
+    // mass rules. Charge each link once, to its parent or lower landing.
+    let mut section = |id: u64, l: usize, class: RunClass, w: f32, h: f32, len: f32| {
+        let props = crate::mepdim::sys_props(class, crate::engineering::enabled(proj, l, "fire_insulation"));
+        let m = len / 1000.;
+        let t = 0.025;
+        let (trade, label, kg, ef, ins) = match class {
+            RunClass::Duct(sys) => {
+                let sides = (w + h) * 0.001;
+                (
+                    "HVAC",
+                    format!("아연도강판 덕트 ({})", sys.name()),
+                    2. * sides * m * crate::autoroute::gauge_for_side(w.max(h)) * 0.001 * DENSITY_STEEL_KG_M3,
+                    EF_GI_DUCT,
+                    2. * (sides + 2. * t) * t * m,
+                )
+            }
+            RunClass::Pipe(sys) => {
+                let Some(d) = crate::mepdim::pipe_dim(props.pipe.unwrap(), w) else {
+                    omitted.push(id);
+                    return;
+                };
+                let (factor, label) = match sys {
+                    PipeSys::Fire => (EF_CARBON_STEEL_PIPE, "소방 탄소강관 (SPP)"),
+                    PipeSys::Sanitary => (EF_PVC_PIPE, "오배수 PVC VG2 (출처 약함)"),
+                    PipeSys::HotWater => (EF_COPPER_PIPE, "급탕 동관"),
+                    PipeSys::ColdWater => (EF_STS_PIPE, "급수 JIS G 3448 Su"),
+                    _ => (EF_CARBON_STEEL_PIPE, "냉온수 탄소강관 (SPP)"),
+                };
+                (
+                    if sys == PipeSys::Fire { "Fire" } else { "Piping" },
+                    label.into(),
+                    d.kg_m * m,
+                    factor,
+                    std::f32::consts::PI * t * (d.od / 1000. + t) * m,
+                )
+            }
+            RunClass::Tray(_) => (
+                "Electrical",
+                "아연도 케이블 트레이".into(),
+                (w + 2. * h) * 0.001 * m * 0.002 * DENSITY_STEEL_KG_M3,
+                EF_CABLE_TRAY,
+                0.,
+            ),
+        };
+        match trade {
+            "Fire" => fire_co2e_kg += kg * ef,
+            "Piping" => piping_co2e_kg += kg * ef,
+            "Electrical" => electrical_co2e_kg += kg * ef,
+            _ => hvac_co2e_kg += kg * ef,
+        }
+        rows.push(ElementCarbonRow {
+            element_id: id,
+            level: l,
+            trade: trade.into(),
+            material_label: label,
+            mass_kg: kg,
+            factor_kgco2e_per_kg: ef,
+            co2e_kg: kg * ef,
+        });
+        if props.insulated {
+            let kg = ins * DENSITY_INSULATION_KG_M3;
+            insulation_co2e_kg += kg * EF_INSULATION;
+            rows.push(ElementCarbonRow {
+                element_id: id,
+                level: l,
+                trade: "Insulation".into(),
+                material_label: "보온재".into(),
+                mass_kg: kg,
+                factor_kgco2e_per_kg: EF_INSULATION,
+                co2e_kg: kg * EF_INSULATION,
+            });
+        }
+    };
+    for x in proj.elements.iter().filter_map(mepnet::run_of) {
+        section(x.id, x.level, x.class, x.w, x.h, x.len())
+    }
+    for x in mepnet::vertical_links(proj) {
+        section(x.run, x.level, x.class, x.w, x.h, x.len_mm())
+    }
+    for x in mepnet::riser_links(proj) {
+        section(x.lower, x.lower_level, x.class, x.w, x.h, x.len_mm)
+    }
     for e in &proj.elements {
         match &e.kind {
-            Kind::Duct { a, b, w, h, sys, .. } => {
-                let len_m = (a.dist(*b) / 1000.0).max(0.0);
-                let perim_m = 2.0 * (w + h) / 1000.0;
-                let t_m = duct_sheet_thickness_m(w.max(*h));
-                let mass_kg = perim_m * len_m * t_m * DENSITY_STEEL_KG_M3;
-                let co2e_kg = mass_kg * EF_GI_DUCT;
-                hvac_co2e_kg += co2e_kg;
-                rows.push(ElementCarbonRow {
-                    element_id: e.id,
-                    level: e.level,
-                    trade: "HVAC".to_string(),
-                    material_label: format!("아연도강판 덕트 ({})", sys.name()),
-                    mass_kg,
-                    factor_kgco2e_per_kg: EF_GI_DUCT,
-                    co2e_kg,
-                });
-
-                // Supply and return ducts carry thermal insulation (25 mm).
-                if matches!(sys, DuctSys::Supply | DuctSys::Return) {
-                    let ins_mass = perim_m * len_m * 0.025 * DENSITY_INSULATION_KG_M3;
-                    let ins_co2e = ins_mass * EF_INSULATION;
-                    insulation_co2e_kg += ins_co2e;
-                    rows.push(ElementCarbonRow {
-                        element_id: e.id,
-                        level: e.level,
-                        trade: "Insulation".to_string(),
-                        material_label: "덕트 보온재 (고무발포/유리면)".to_string(),
-                        mass_kg: ins_mass,
-                        factor_kgco2e_per_kg: EF_INSULATION,
-                        co2e_kg: ins_co2e,
-                    });
-                }
-            }
-            Kind::Pipe { a, b, dia, sys, .. } => {
-                let len_m = (a.dist(*b) / 1000.0).max(0.0);
-                let od_m = (*dia / 1000.0).max(0.015);
-                let t_m = pipe_wall_thickness_m(*dia, *sys);
-                let id_m = (od_m - 2.0 * t_m).max(0.005);
-                let sec_area_m2 = std::f32::consts::FRAC_PI_4 * (od_m * od_m - id_m * id_m);
-
-                let (density, factor, label, is_fire) = match sys {
-                    PipeSys::Fire => (DENSITY_STEEL_KG_M3, EF_CARBON_STEEL_PIPE, "소방 탄소강관 (SPP)", true),
-                    PipeSys::Sanitary => (DENSITY_PVC_KG_M3, EF_PVC_PIPE, "오배수 PVC관", false),
-                    PipeSys::HotWater => (DENSITY_COPPER_KG_M3, EF_COPPER_PIPE, "급탕 동관", false),
-                    PipeSys::ColdWater => (DENSITY_STS_KG_M3, EF_STS_PIPE, "급수 STS304관", false),
-                    PipeSys::HwSupply | PipeSys::HwReturn => {
-                        (DENSITY_STEEL_KG_M3, EF_CARBON_STEEL_PIPE, "냉온수 탄소강관 (SPP)", false)
-                    }
-                };
-
-                let mass_kg = sec_area_m2 * len_m * density;
-                let co2e_kg = mass_kg * factor;
-                if is_fire {
-                    fire_co2e_kg += co2e_kg;
-                } else {
-                    piping_co2e_kg += co2e_kg;
-                }
-                rows.push(ElementCarbonRow {
-                    element_id: e.id,
-                    level: e.level,
-                    trade: if is_fire { "Fire".to_string() } else { "Piping".to_string() },
-                    material_label: label.to_string(),
-                    mass_kg,
-                    factor_kgco2e_per_kg: factor,
-                    co2e_kg,
-                });
-
-                // Hydronic and hot-water pipes include insulation (30 mm).
-                if matches!(sys, PipeSys::HwSupply | PipeSys::HwReturn | PipeSys::HotWater) {
-                    let ins_od = od_m + 0.060;
-                    let ins_area = std::f32::consts::FRAC_PI_4 * (ins_od * ins_od - od_m * od_m);
-                    let ins_mass = ins_area * len_m * DENSITY_INSULATION_KG_M3;
-                    let ins_co2e = ins_mass * EF_INSULATION;
-                    insulation_co2e_kg += ins_co2e;
-                    rows.push(ElementCarbonRow {
-                        element_id: e.id,
-                        level: e.level,
-                        trade: "Insulation".to_string(),
-                        material_label: "배관 보온재".to_string(),
-                        mass_kg: ins_mass,
-                        factor_kgco2e_per_kg: EF_INSULATION,
-                        co2e_kg: ins_co2e,
-                    });
-                }
-            }
-            Kind::Tray { a, b, w, h, .. } => {
-                let len_m = (a.dist(*b) / 1000.0).max(0.0);
-                // Side rails + bottom rungs equivalent steel cross-section (2.0 mm thick)
-                let perim_m = (w + 2.0 * h) / 1000.0;
-                let mass_kg = perim_m * len_m * 0.002 * DENSITY_STEEL_KG_M3;
-                let co2e_kg = mass_kg * EF_CABLE_TRAY;
-                electrical_co2e_kg += co2e_kg;
-                rows.push(ElementCarbonRow {
-                    element_id: e.id,
-                    level: e.level,
-                    trade: "Electrical".to_string(),
-                    material_label: "아연도 케이블 트레이".to_string(),
-                    mass_kg,
-                    factor_kgco2e_per_kg: EF_CABLE_TRAY,
-                    co2e_kg,
-                });
-            }
             Kind::Equip { et, .. } => {
                 let (mass_kg, label) = match et {
                     EquipType::Ahu => (850.0, "공조기 (AHU)"),
@@ -619,11 +278,20 @@ pub fn compute_embodied_carbon(proj: &Project) -> EmbodiedCarbonReport {
         }
     }
 
-    let total_co2e_kg =
-        hvac_co2e_kg + piping_co2e_kg + electrical_co2e_kg + fire_co2e_kg + insulation_co2e_kg;
+    let total_co2e_kg = hvac_co2e_kg + piping_co2e_kg + electrical_co2e_kg + fire_co2e_kg + insulation_co2e_kg;
     let total_tco2e = total_co2e_kg / 1000.0;
 
     EmbodiedCarbonReport {
+        basis_note: format!(
+            "{} {} {}",
+            CARBON_BASIS_NOTE,
+            crate::mepdim::BASIS,
+            if omitted.is_empty() {
+                String::new()
+            } else {
+                format!("규격표에 없음, 제외 ID {omitted:?}")
+            }
+        ),
         rows,
         hvac_co2e_kg,
         piping_co2e_kg,
@@ -654,252 +322,231 @@ pub fn element_embodied_carbon_map(proj: &Project) -> HashMap<u64, f32> {
 // 3. Mechanical Equipment Law Checklist & TAB Balancing Sheet CSV
 // ---------------------------------------------------------------------------
 
+/// State of one Mechanical Equipment Law checklist item.
+///
+/// There is no "met" state: the checks look at what the model contains, which
+/// cannot show that the law is satisfied. The best an item can be is
+/// `NeedsReview` (content exists, a person must confirm it) or `FormOnly`
+/// (a blank record for site entry was produced).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MechLawCheckStatus {
+    /// What the item needs is not in the model.
+    Missing,
+    /// The model has the content, but compliance cannot be judged from the drawing.
+    NeedsReview,
+    /// Only a blank form for site measurements exists; nothing was measured.
+    FormOnly,
+    /// The item does not apply to this model.
+    NotApplicable,
+}
+
+impl MechLawCheckStatus {
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            MechLawCheckStatus::Missing => "미작성",
+            MechLawCheckStatus::NeedsReview => "확인 필요",
+            MechLawCheckStatus::FormOnly => "양식만 작성 (미측정)",
+            MechLawCheckStatus::NotApplicable => "해당 없음",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MechLawCheckRow {
     pub stage: String,
     pub item: String,
-    pub passed: bool,
+    pub status: MechLawCheckStatus,
     pub detail: String,
+}
+
+/// Pipe systems listed in the TAB water-balancing form.
+fn is_tab_hydronic(sys: PipeSys) -> bool {
+    matches!(
+        sys,
+        PipeSys::HwSupply | PipeSys::HwReturn | PipeSys::ColdWater | PipeSys::HotWater
+    )
 }
 
 /// Evaluate simplified Mechanical Equipment Law (제15조/제16조/제21조) checks.
 pub fn evaluate_mech_law_checks(proj: &Project) -> Vec<MechLawCheckRow> {
+    use MechLawCheckStatus as S;
     let load_summary = summarize_hvac_loads(proj);
-    let has_loads = !load_summary.rooms.is_empty() && load_summary.total_cooling_kw > 0.0;
+    let real_rooms = load_summary.rooms.len();
 
-    let duct_count = proj
-        .elements
-        .iter()
-        .filter(|e| matches!(e.kind, Kind::Duct { .. }))
-        .count();
-    let pipe_count = proj
-        .elements
-        .iter()
-        .filter(|e| matches!(e.kind, Kind::Pipe { .. }))
-        .count();
-    let fire_pipe_count = proj
-        .elements
-        .iter()
-        .filter(|e| matches!(e.kind, Kind::Pipe { sys: PipeSys::Fire, .. }))
-        .count();
-    let terminal_count = proj
-        .elements
-        .iter()
-        .filter(|e| matches!(e.kind, Kind::Terminal { .. }))
-        .count();
-    let equip_count = proj
-        .elements
-        .iter()
-        .filter(|e| matches!(e.kind, Kind::Equip { .. }))
-        .count();
+    let count = |f: &dyn Fn(&Kind) -> bool| proj.elements.iter().filter(|e| f(&e.kind)).count();
+    let duct_count = count(&|k| matches!(k, Kind::Duct { .. }));
+    let pipe_count = count(&|k| matches!(k, Kind::Pipe { .. }));
+    let hydronic_pipe_count = count(&|k| matches!(k, Kind::Pipe { sys, .. } if is_tab_hydronic(*sys)));
+    let terminal_count = count(&|k| matches!(k, Kind::Terminal { .. }));
+    let equip_count = count(&|k| matches!(k, Kind::Equip { .. }));
 
     let mut checks = Vec::new();
     checks.push(MechLawCheckRow {
         stage: "착공전 확인".to_string(),
         item: "실별 냉난방 열부하 산정서 포함 여부".to_string(),
-        passed: has_loads,
-        detail: format!(
-            "대상 실 {}개, 냉방 {:.1} kW, 난방 {:.1} kW",
-            load_summary.rooms.len(),
-            load_summary.total_cooling_kw,
-            load_summary.total_heating_kw
-        ),
+        status: if real_rooms == 0 { S::Missing } else { S::NeedsReview },
+        detail: if real_rooms == 0 {
+            format!("Room 요소 없음 - {}", load_summary.assumption_note())
+        } else {
+            format!(
+                "실 {}개 간이 W/m2 산정 (용도를 알 수 없어 오피스로 계산 {}개), 냉방 {:.1} kW, 난방 {:.1} kW - 산정서로 쓰려면 설계자 확인 필요",
+                real_rooms,
+                load_summary.office_assumed_rooms,
+                load_summary.total_cooling_kw,
+                load_summary.total_heating_kw
+            )
+        },
     });
     checks.push(MechLawCheckRow {
         stage: "착공전 확인".to_string(),
         item: "덕트/배관 규격 및 계통 구성 적정성".to_string(),
-        passed: duct_count > 0 || pipe_count > 0,
-        detail: format!("덕트 {}본, 배관 {}본", duct_count, pipe_count),
+        status: if duct_count == 0 && pipe_count == 0 { S::Missing } else { S::NeedsReview },
+        detail: format!(
+            "덕트 {}본, 배관 {}본 - 풍속, 정압, 양정은 이 점검에서 계산하지 않음",
+            duct_count, pipe_count
+        ),
     });
+    let nfpc = crate::nfpc::evaluate_project_nfpc103(proj, crate::nfpc::recorded_pressure(proj));
     checks.push(MechLawCheckRow {
         stage: "착공전 확인".to_string(),
         item: "소방 배관 수리계산 대상 확인".to_string(),
-        passed: fire_pipe_count > 0,
-        detail: if fire_pipe_count > 0 {
-            format!("소화배관 {}본 (말단 기준 0.1 MPa, 80 L/min 점검 대상)", fire_pipe_count)
-        } else {
-            "소화배관 미작성".to_string()
+        status: match nfpc.status {
+            crate::nfpc::NfpcStatus::NotApplicable => S::NotApplicable,
+            crate::nfpc::NfpcStatus::NotEvaluable if nfpc.fire_pipe_count == 0 => S::Missing,
+            crate::nfpc::NfpcStatus::Fail | crate::nfpc::NfpcStatus::NotEvaluable | crate::nfpc::NfpcStatus::Preliminary => S::NeedsReview,
         },
+        detail: format!("NFPC 103 {}", nfpc.summary_line()),
     });
     checks.push(MechLawCheckRow {
         stage: "사용전 검사".to_string(),
         item: "주요 기계장비 및 배관 물량 매핑".to_string(),
-        passed: equip_count > 0 && (duct_count > 0 || pipe_count > 0),
-        detail: format!("장비 {}대, 덕트 {}본, 배관 {}본", equip_count, duct_count, pipe_count),
+        status: if equip_count > 0 && (duct_count > 0 || pipe_count > 0) { S::NeedsReview } else { S::Missing },
+        detail: format!(
+            "장비 {}대, 덕트 {}본, 배관 {}본 - 물량만 집계, 설치 상태는 현장 확인 필요",
+            equip_count, duct_count, pipe_count
+        ),
     });
     checks.push(MechLawCheckRow {
         stage: "TAB 시운전".to_string(),
         item: "공기분배계통 풍량 밸런싱 기록표".to_string(),
-        passed: terminal_count > 0 || duct_count > 0,
-        detail: format!("디퓨저/그릴 {}개, 덕트 {}본 (+-10% 기준)", terminal_count, duct_count),
+        status: if terminal_count > 0 || duct_count > 0 { S::FormOnly } else { S::Missing },
+        detail: format!(
+            "디퓨저/그릴 {}개, 덕트 {}본 기입용 양식 (측정값 없음, +-10% 기준)",
+            terminal_count, duct_count
+        ),
     });
     checks.push(MechLawCheckRow {
         stage: "TAB 시운전".to_string(),
         item: "물분배계통 수량 밸런싱 기록표".to_string(),
-        passed: pipe_count > 0 || load_summary.total_chw_lpm > 0.0,
-        detail: format!("설계 냉수유량 {:.1} LPM, 배관 {}본 (+-10% 기준)", load_summary.total_chw_lpm, pipe_count),
+        status: if hydronic_pipe_count > 0 { S::FormOnly } else { S::Missing },
+        detail: if real_rooms == 0 { load_summary.assumption_note() } else {format!(
+            "냉온수/급수 배관 {}본 기입용 양식 (측정값 없음, +-10% 기준), 간이 부하 기준 냉수유량 {:.1} LPM ({})",
+            hydronic_pipe_count,
+            load_summary.total_chw_lpm,
+            load_summary.assumption_note()
+        )},
     });
 
     checks
 }
 
-fn find_room_name_for_point(proj: &Project, level: usize, p: P2) -> String {
-    for e in &proj.elements {
-        if e.level != level {
-            continue;
-        }
+// Match the ownership rule in room_airflow_rows, including shared edges.
+fn tab_room(rooms: &[&crate::model::Element], level: usize, p: P2) -> (Option<u64>, String) {
+    for e in rooms {
+        if e.level != level { continue; }
         if let Kind::Room { a, b, name, .. } = &e.kind {
-            let min_x = a.x.min(b.x);
-            let max_x = a.x.max(b.x);
-            let min_y = a.y.min(b.y);
-            let max_y = a.y.max(b.y);
-            if p.x >= min_x && p.x <= max_x && p.y >= min_y && p.y <= max_y {
-                return if name.trim().is_empty() {
-                    format!("실-{}", e.id)
-                } else {
-                    name.clone()
-                };
+            if loads::room_contains(*a,*b,p) {
+                return (Some(e.id), if name.trim().is_empty() {format!("실-{}",e.id)}else{name.clone()});
             }
         }
     }
-    "공용".to_string()
+    (None,"공용".to_string())
 }
 
-fn csv_escape(s: &str) -> String {
-    if s.contains(',') || s.contains('"') || s.contains('\n') {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
-    }
-}
+/// Remark that opens every TAB row: the file is a blank record for site entry.
+pub const TAB_FORM_NOTE: &str = "현장 기입용 양식 - 측정값 미기입";
+/// Verdict cell of every TAB row until measurements are entered.
+pub const TAB_NOT_MEASURED: &str = "미측정";
 
-/// Export TAB balancing sheet as UTF-8 No-BOM CSV string.
+/// Export the TAB balancing record as a UTF-8 CSV string (with U+FEFF, stage 5 O12).
+///
+/// This is a form: only the design value is filled in. The measured columns and
+/// the deviation stay empty and the verdict reads `미측정`, because nothing has
+/// been measured. The remark says where each design value came from.
 pub fn export_tab_balancing_csv(proj: &Project) -> String {
-    let mut out = String::new();
-    out.push_str("계통명,장비_디퓨저ID,층,실명,항목,단위,설계값,1차측정값,조정후측정값,편차_pct,판정,비고\n");
+    tab_sheet(proj).0
+}
 
-    let summary = summarize_hvac_loads(proj);
+pub fn tab_sheet(proj: &Project) -> (String, Vec<String>) {
+    let mut pumps = Vec::new();
+    // stage 5 O12: written by csv_file (U+FEFF, csv_text cells)
+    const HEAD: [&str; 12] = ["계통명", "장비_디퓨저ID", "층", "실명", "항목", "단위", "설계값", "1차측정값", "조정후측정값", "편차_pct", "판정", "비고"];
+    let mut out: Vec<Vec<String>> = Vec::new();
 
-    // Air terminals (airflow CMH)
+    use crate::model::EquipType::*;
+    let rooms = room_airflow_rows(proj);
+    let mut owners:Vec<_>=proj.elements.iter().filter(|e|matches!(e.kind,Kind::Room{..})).collect();
+    owners.sort_unstable_by_key(|e|e.id);
+    let flows=crate::airflow::design_flow(proj);
     for e in &proj.elements {
-        if let Kind::Terminal { p, flow, sys, .. } = &e.kind {
-            let design = if *flow > 0.0 { *flow } else { 300.0 };
-            let m1 = design * 0.96;
-            let m2 = design;
-            let dev_pct = ((m2 - design) / design) * 100.0;
-            let pass = if dev_pct.abs() <= 10.0 { "합격" } else { "재조정" };
-            let lv_name = proj
-                .levels
-                .get(e.level)
-                .map(|l| l.name.clone())
-                .unwrap_or_else(|| format!("{}층", e.level + 1));
-            let room_name = find_room_name_for_point(proj, e.level, *p);
-            out.push_str(&format!(
-                "{},T-{},{},{},풍량,CMH,{:.1},{:.1},{:.1},{:.1},{},초기양식\n",
-                csv_escape(sys.name()),
-                e.id,
-                csv_escape(&lv_name),
-                csv_escape(&room_name),
-                design,
-                m1,
-                m2,
-                dev_pct,
-                pass
-            ));
-        }
-    }
-
-    // Major ducts (airflow CMH estimate from cross-section at 5 m/s)
-    for e in &proj.elements {
-        if let Kind::Duct { a, b, w, h, sys, .. } = &e.kind {
-            let mid = (*a + *b) * 0.5;
-            let area_m2 = (w / 1000.0) * (h / 1000.0);
-            let design = (area_m2 * 5.0 * 3600.0).max(100.0);
-            let m1 = design * 0.95;
-            let m2 = design;
-            let dev_pct = ((m2 - design) / design) * 100.0;
-            let pass = if dev_pct.abs() <= 10.0 { "합격" } else { "재조정" };
-            let lv_name = proj
-                .levels
-                .get(e.level)
-                .map(|l| l.name.clone())
-                .unwrap_or_else(|| format!("{}층", e.level + 1));
-            let room_name = find_room_name_for_point(proj, e.level, mid);
-            out.push_str(&format!(
-                "{},D-{},{},{},풍량,CMH,{:.1},{:.1},{:.1},{:.1},{},덕트간이\n",
-                csv_escape(sys.name()),
-                e.id,
-                csv_escape(&lv_name),
-                csv_escape(&room_name),
-                design,
-                m1,
-                m2,
-                dev_pct,
-                pass
-            ));
-        }
-    }
-
-    // Hydronic / mechanical equipment (water flow LPM)
-    for e in &proj.elements {
-        if let Kind::Pipe { a, b, dia, sys, .. } = &e.kind {
-            if !matches!(
-                sys,
-                PipeSys::HwSupply | PipeSys::HwReturn | PipeSys::ColdWater | PipeSys::HotWater
-            ) {
-                continue;
+        let (sys,p,prefix)=match e.kind{
+            Kind::Terminal{sys,p,..}=>(sys.name(),p,"T"),
+            Kind::Duct{sys,a,b,..}=>(sys.name(),(a+b)*0.5,"D"),
+            Kind::Pipe{sys,a,b,..} if is_tab_hydronic(sys)=>(sys.name(),(a+b)*0.5,"P"),
+            Kind::Equip{et:et@(Ahu|Pump|Fcu),p,..}=>(et.name(),p,"E"),
+            _=>continue,
+        };
+        let (room_id,room)=tab_room(&owners,e.level,p);
+        let level=proj.levels.get(e.level).map(|l|l.name.clone()).unwrap_or_else(||format!("{}층",e.level+1));
+        let mut row=|item:&str,unit:&str,value:Option<f32>,basis:&str|{
+            let text=value.filter(|q|q.is_finite()&&*q>0.).map(|q|format!("{q:.1}")).unwrap_or_default();
+            let mut note=format!("{TAB_FORM_NOTE} / ");
+            if text.is_empty() && matches!(unit,"CMH"|"LPM"){note.push_str("유량 없음 ");}
+            note.push_str(basis);
+            if matches!(e.kind,Kind::Terminal{sys:DuctSys::Supply,..}){
+                if let Some(r)=rooms.iter().find(|r|Some(r.room_id)==room_id) {
+                    note.push_str(&format!(" / 실 필요 {:.1} 설치 {:.1} 차이 {:+.1} 외기 {:.1} CMH",r.supply_cmh,r.installed_cmh,r.difference_cmh,r.outdoor_cmh));
+                }
             }
-            let mid = (*a + *b) * 0.5;
-            let r_m = (*dia / 2000.0).max(0.008);
-            let area_m2 = std::f32::consts::PI * r_m * r_m;
-            // v = 1.2 m/s -> LPM = area_m2 * 1.2 * 60000
-            let design = (area_m2 * 1.2 * 60000.0).max(10.0);
-            let m1 = design * 0.97;
-            let m2 = design;
-            let dev_pct = ((m2 - design) / design) * 100.0;
-            let pass = if dev_pct.abs() <= 10.0 { "합격" } else { "재조정" };
-            let lv_name = proj
-                .levels
-                .get(e.level)
-                .map(|l| l.name.clone())
-                .unwrap_or_else(|| format!("{}층", e.level + 1));
-            let room_name = find_room_name_for_point(proj, e.level, mid);
-            out.push_str(&format!(
-                "{},P-{},{},{},수량,LPM,{:.1},{:.1},{:.1},{:.1},{},배관간이\n",
-                csv_escape(sys.name()),
-                e.id,
-                csv_escape(&lv_name),
-                csv_escape(&room_name),
-                design,
-                m1,
-                m2,
-                dev_pct,
-                pass
-            ));
+            out.push(vec![sys.to_string(),format!("{prefix}-{}",e.id),level.clone(),room.clone(),item.to_string(),unit.to_string(),text,String::new(),String::new(),String::new(),TAB_NOT_MEASURED.to_string(),note]);
+        };
+        let flow=flows.get(&e.id);
+        let mut basis=flow.map(|f|f.source.to_owned()).unwrap_or_default();
+        if let Some(s)=flow.and_then(|f|f.conflict.as_ref()){basis.push_str(&format!(" / 경고 {s}"));}
+        let q=flow.map(|f|f.value);
+        match e.kind {
+            Kind::Terminal{flow,..}=>row("풍량","CMH",Some(flow),"모델의 디퓨저 풍량"),
+            Kind::Duct{..}=>row("풍량","CMH",q,&basis),
+            Kind::Pipe{..}=>row("수량","LPM",q,&basis),
+            Kind::Equip{et,..}=>{
+                if et==Pump {
+                    let reason=if q.is_some() {basis.as_str()} else {
+                        flows.holds.get(&e.id).copied().unwrap_or("연결 배관 없음")
+                    };
+                    row("수량","LPM",q,reason);
+                    let display=q.map(|v|format!("{v:.1} L/min")).unwrap_or_else(||"공란".into());
+                    pumps.push((e.id,format!("펌프 E-{} 설계 {display} / {reason} / {TAB_NOT_MEASURED}",e.id)));
+                    row("양정","mAq",None,"현장 기입");
+                }else{
+                    if et==Fcu {
+                        let tag=crate::mepeng::note_val_unit(&e.note,"Q").filter(|v|v.1=="CMH").map(|v|v.0);
+                        row("풍량","CMH",tag,"Q 태그");
+                    }else{row("풍량","CMH",q,&basis);}
+                    let water=crate::mepeng::water_lpm(&e.note,"CHW").or_else(||{
+                        if et==Fcu {crate::mepeng::pipe_q_lpm(&e.note).filter(|q|!q.1)} else {None}
+                    });
+                    row("수량","LPM",water.map(|v|v.0),if et==Fcu {"CHW 또는 Q 태그"}else{"CHW 태그"});
+                    row("정압","Pa",None,"현장 기입");
+                }
+                row("회전수","rpm",None,"현장 기입");
+                row("전류","A",None,"현장 기입");
+            }
+            _=>{}
         }
     }
-
-    // If no ducts/terminals/pipes existed, include room load summary rows.
-    if out.lines().count() == 1 {
-        for r in &summary.rooms {
-            let lv_name = proj
-                .levels
-                .get(r.level)
-                .map(|l| l.name.clone())
-                .unwrap_or_else(|| format!("{}층", r.level + 1));
-            out.push_str(&format!(
-                "냉온수,R-{},{},{},수량,LPM,{:.1},{:.1},{:.1},0.0,합격,부하기준\n",
-                r.room_id,
-                csv_escape(&lv_name),
-                csv_escape(&r.room_name),
-                r.chilled_water_lpm,
-                r.chilled_water_lpm,
-                r.chilled_water_lpm
-            ));
-        }
-    }
-
-    out
+    pumps.sort_unstable_by_key(|v|v.0);
+    (crate::model::csv_file(&HEAD,&out),pumps.into_iter().map(|v|v.1).collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -913,13 +560,13 @@ mod tests {
 
     #[test]
     fn infer_usage_keywords() {
-        assert_eq!(infer_room_usage("대회의실"), RoomUsageKind::Meeting);
-        assert_eq!(infer_room_usage("Server Room"), RoomUsageKind::DataCenter);
-        assert_eq!(infer_room_usage("클린룸 A"), RoomUsageKind::Cleanroom);
-        assert_eq!(infer_room_usage("기계실"), RoomUsageKind::Mechanical);
-        assert_eq!(infer_room_usage("화장실"), RoomUsageKind::Restroom);
-        assert_eq!(infer_room_usage("1층 로비"), RoomUsageKind::Lobby);
-        assert_eq!(infer_room_usage("일반 사무실"), RoomUsageKind::Office);
+        assert_eq!(infer_room_usage_known("대회의실"), Some(RoomUsageKind::Meeting));
+        assert_eq!(infer_room_usage_known("Server Room"), Some(RoomUsageKind::DataCenter));
+        assert_eq!(infer_room_usage_known("클린룸 A"), Some(RoomUsageKind::Cleanroom));
+        assert_eq!(infer_room_usage_known("기계실"), Some(RoomUsageKind::Mechanical));
+        assert_eq!(infer_room_usage_known("화장실"), Some(RoomUsageKind::Restroom));
+        assert_eq!(infer_room_usage_known("1층 로비"), Some(RoomUsageKind::Lobby));
+        assert_eq!(infer_room_usage_known("일반 사무실"), Some(RoomUsageKind::Office));
     }
 
     #[test]
@@ -942,8 +589,8 @@ mod tests {
 
         let empty_proj = Project::blank();
         let fallback_loads = compute_room_loads(&empty_proj);
-        assert!(!fallback_loads.is_empty());
-        assert!(fallback_loads[0].total_cooling_w > 0.0);
+        assert!(fallback_loads.is_empty());
+        assert_eq!(summarize_hvac_loads(&empty_proj).levels_without_rooms.len(),2);
     }
 
     #[test]
@@ -978,6 +625,7 @@ mod tests {
                 w: 300.0,
                 h: 100.0,
                 z: 3200.0,
+                sys: crate::model::TraySys::Power,
             },
         );
 
@@ -1021,12 +669,90 @@ mod tests {
         );
 
         let checks = evaluate_mech_law_checks(&proj);
-        assert!(!checks.is_empty());
+        assert_eq!(checks.len(), 6);
         assert!(checks.iter().any(|c| c.stage == "착공전 확인"));
+        // No rooms: the load item is missing, not met (the old code passed it on an invented 100 m2 office).
+        assert_eq!(checks[0].status, MechLawCheckStatus::Missing);
+        assert!(checks[0].detail.contains("실 없음"), "{}", checks[0].detail);
+        // No ducts or pipes: the sizing item is missing (a terminal alone is not a duct system).
+        assert_eq!(checks[1].status, MechLawCheckStatus::Missing);
+        // No sprinkler heads: not applicable.
+        assert_eq!(checks[2].status, MechLawCheckStatus::NotApplicable);
+        // Air TAB is a blank form; water TAB has no pipes (the old code passed it on total_chw_lpm > 0).
+        assert_eq!(checks[4].status, MechLawCheckStatus::FormOnly);
+        assert_eq!(checks[5].status, MechLawCheckStatus::Missing);
+        let v = serde_json::to_value(&checks).unwrap();
+        assert!(!v.to_string().contains("passed"));
 
         let csv = export_tab_balancing_csv(&proj);
-        assert!(csv.starts_with("계통명,장비_디퓨저ID,층,실명,항목,단위,설계값,1차측정값,조정후측정값,편차_pct,판정,비고"));
+        assert!(csv.starts_with("\u{feff}계통명,장비_디퓨저ID,층,실명,항목,단위,설계값,1차측정값,조정후측정값,편차_pct,판정,비고\n"));
         assert!(csv.contains("CMH"));
-        assert!(csv.contains("합격"));
+        assert!(!csv.contains("합격"), "{csv}");
+        assert!(!csv.contains("재조정"), "{csv}");
+        let row: Vec<&str> = csv.lines().nth(1).unwrap().split(',').collect();
+        assert_eq!(row.len(), 12, "{row:?}");
+        assert_eq!(row[6], "450.0");
+        assert_eq!(&row[7..10], &["", "", ""], "measured values and deviation must stay empty");
+        assert_eq!(row[10], "미측정");
+        assert!(row[11].starts_with("현장 기입용 양식"), "{}", row[11]);
+    }
+
+    #[test]
+    fn tab_unknown_flows_are_blank_and_never_pass() {
+        let mut proj = Project::blank();
+        proj.add(0, Kind::Duct { a: p2(0.0, 0.0), b: p2(5000.0, 0.0), w: 500.0, h: 300.0, z: 3000.0, sys: DuctSys::Supply });
+        proj.add(0, Kind::Pipe { a: p2(0.0, 0.0), b: p2(4000.0, 0.0), dia: 80.0, z: 2800.0, sys: PipeSys::HwSupply });
+        proj.add(0, Kind::Terminal { p: p2(1000.0, 1000.0), size: 600.0, flow: 0.0, z: 2800.0, sys: DuctSys::Supply });
+        let csv = export_tab_balancing_csv(&proj);
+        let rows: Vec<Vec<&str>> = csv.lines().skip(1).map(|l| l.split(',').collect()).collect();
+        assert_eq!(rows.len(), 3);
+        for r in &rows {
+            assert_eq!(&r[7..11], &["", "", "", "미측정"], "{r:?}");
+        }
+        for prefix in ["T-","D-","P-"] {
+            let r=rows.iter().find(|r|r[1].starts_with(prefix)).unwrap();
+            assert_eq!(r[6],"");
+            assert!(r[11].contains("유량 없음"),"{r:?}");
+        }
+        let checks = evaluate_mech_law_checks(&proj);
+        assert_eq!(checks[1].status, MechLawCheckStatus::NeedsReview);
+        assert!(checks[1].detail.contains("계산하지 않음"));
+        assert_eq!(checks[5].status, MechLawCheckStatus::FormOnly);
+
+        let empty=export_tab_balancing_csv(&Project::blank());
+        assert_eq!(empty.lines().count(),1);
+        let blank_checks=evaluate_mech_law_checks(&Project::blank());
+        let water=blank_checks.iter().find(|r|r.item.contains("물분배")).unwrap();
+        assert!(water.detail.contains("실 없음")&&!water.detail.contains("100 m2"),"{}",water.detail);
+
+        // Neither a small section nor a normal one implies flow.
+        let mut small = Project::blank();
+        small.add(0, Kind::Pipe { a: p2(0.0, 0.0), b: p2(4000.0, 0.0), dia: 15.0, z: 2800.0, sys: PipeSys::ColdWater });
+        small.add(0, Kind::Pipe { a: p2(0.0, 0.0), b: p2(4000.0, 0.0), dia: 50.0, z: 2800.0, sys: PipeSys::ColdWater });
+        small.add(0, Kind::Duct { a: p2(0.0, 0.0), b: p2(5000.0, 0.0), w: 50.0, h: 50.0, z: 3000.0, sys: DuctSys::Supply });
+        small.add(0, Kind::Duct { a: p2(0.0, 0.0), b: p2(5000.0, 0.0), w: 500.0, h: 300.0, z: 3000.0, sys: DuctSys::Supply });
+        let csv = export_tab_balancing_csv(&small);
+        let rows: Vec<&str> = csv.lines().skip(1).collect();
+        assert_eq!(rows.len(),4);
+        assert!(rows.iter().all(|l|l.contains("유량 없음") && l.split(',').nth(6)==Some("")),"{csv}");
+    }
+
+    #[test]
+    fn rooms_with_unknown_usage_are_counted_as_office_assumptions() {
+        let mut proj = Project::blank();
+        proj.add(0, Kind::Room { a: p2(0.0, 0.0), b: p2(8000.0, 6000.0), name: "RM-S1".into(), num: String::new() });
+        proj.add(0, Kind::Room { a: p2(8000.0, 0.0), b: p2(16000.0, 6000.0), name: "대회의실".into(), num: String::new() });
+        proj.add(0, Kind::Room { a: p2(0.0, 6000.0), b: p2(8000.0, 12000.0), name: "일반 사무실".into(), num: String::new() });
+        let s = summarize_hvac_loads(&proj);
+        assert_eq!(s.rooms.len(), 3);
+        assert_eq!(s.office_assumed_rooms, 1);
+        assert_eq!(s.levels_without_rooms.len(), 1);
+        assert!(s.rooms.iter().find(|r| r.room_name == "RM-S1").unwrap().usage_assumed_office);
+        assert_eq!(infer_room_usage_known("RM-S1"), None);
+        assert_eq!(infer_room_usage_known("RM-S1").unwrap_or(RoomUsageKind::Office), RoomUsageKind::Office);
+
+        let blank = summarize_hvac_loads(&Project::blank());
+        assert_eq!(blank.levels_without_rooms.len(), 2);
+        assert_eq!(blank.office_assumed_rooms, 0);
     }
 }

@@ -6,8 +6,9 @@ use crate::i18n::{is_english, t};
 use crate::model::*;
 use crate::theme;
 use eframe::egui::{self, Color32, RichText};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Sched {
@@ -134,49 +135,61 @@ pub fn won(v: f64) -> String {
     }
 }
 
-/// Approximate weight of steel pipe (kg/m) by nominal diameter.
-fn pipe_kg_per_m(dia: f32) -> f32 {
-    let table = [
-        (15.0, 1.32),
-        (20.0, 1.68),
-        (25.0, 2.43),
-        (32.0, 3.38),
-        (40.0, 3.89),
-        (50.0, 5.31),
-        (65.0, 7.47),
-        (80.0, 8.79),
-        (90.0, 10.1),
-        (100.0, 12.2),
-        (125.0, 15.6),
-        (150.0, 19.8),
-        (200.0, 30.1),
-    ];
-    let mut best = table[0];
-    for e in table {
-        if (e.0 - dia).abs() < (best.0 - dia).abs() {
-            best = e;
+
+
+/// The doors and windows of each wall (their areas, mm², in the order of the elements),
+/// found in one pass over the model.
+pub fn openings(proj: &Project) -> HashMap<u64, Vec<f32>> {
+    let mut out: HashMap<u64, Vec<f32>> = HashMap::new();
+    for o in &proj.elements {
+        match &o.kind {
+            Kind::Door { host, w, h, .. } | Kind::Window { host, w, h, .. } => out.entry(*host).or_default().push(w * h),
+            _ => {}
         }
     }
-    best.1
+    out
 }
 
-/// Galvanised sheet for rectangular duct, 0.8 mm: about 6.28 kg/m².
-const DUCT_KG_M2: f32 = 6.28;
-
-fn wall_area(proj: &Project, e: &Element) -> f32 {
+/// A wall's area (m²) less its doors and windows.
+fn wall_area(e: &Element, holes: &HashMap<u64, Vec<f32>>) -> f32 {
     if let Kind::Wall { a, b, h, .. } = &e.kind {
         let mut area = a.dist(*b) * h;
-        for o in &proj.elements {
-            match &o.kind {
-                Kind::Door { host, w, h: dh, .. } if *host == e.id => area -= w * dh,
-                Kind::Window { host, w, h: wh, .. } if *host == e.id => area -= w * wh,
-                _ => {}
-            }
+        for x in holes.get(&e.id).into_iter().flatten() {
+            area -= x;
         }
         area.max(0.0) / 1.0e6
     } else {
         0.0
     }
+}
+
+/// 5B V8: what an element adds to the take-off: its price key and quantity (m² of wall and
+/// duct, m of pipe and tray, otherwise 1 EA). The BOM and the cost heatmap both use it.
+pub fn element_quantity(proj: &Project, e: &Element) -> Option<(String, f64)> {
+    let holes = if matches!(e.kind, Kind::Wall { .. }) { openings(proj) } else { HashMap::new() };
+    quantity_with(e, &holes)
+}
+
+/// [`element_quantity`] with the openings of [`openings`] found once.
+pub fn quantity_with(e: &Element, holes: &HashMap<u64, Vec<f32>>) -> Option<(String, f64)> {
+    let key = price_key(e)?;
+    let q: f32 = match &e.kind {
+        Kind::Wall { .. } => wall_area(e, holes),
+        Kind::Duct { a, b, w, h, .. } => duct_area(*a, *b, *w, *h),
+        Kind::Pipe { a, b, .. } | Kind::Tray { a, b, .. } => a.dist(*b) / 1000.0,
+        _ => 1.0,
+    };
+    Some((key, q as f64))
+}
+
+/// A whole mm as the price keys write it (`{:.0}`: halves to even).
+pub fn whole(v: f32) -> i64 {
+    v.round_ties_even() as i64
+}
+
+/// `400x300`: the size in the tables and in the price keys alike.
+pub fn size_text(w: f32, h: f32) -> String {
+    format!("{:.0}x{:.0}", w, h)
 }
 
 /// Surface area (m²) of a rectangular duct run.
@@ -215,19 +228,19 @@ fn fit_key(f: &Fitting) -> String {
 /// Price key of an element, if it is priced.
 pub fn price_key(e: &Element) -> Option<String> {
     Some(match &e.kind {
-        Kind::Duct { w, h, .. } => format!("duct:{:.0}x{:.0}", w, h),
+        Kind::Duct { w, h, .. } => format!("duct:{}", size_text(*w, *h)),
         Kind::Pipe { dia, .. } => format!("pipe:{:.0}", dia),
         Kind::Terminal { size, sys, .. } => format!("term:{}:{:.0}", sys_key(*sys), size),
         Kind::Equip { et: EquipType::Custom(id), .. } => format!("part:{id}"),
         Kind::Equip { et, .. } => format!("equip:{:?}", et).to_lowercase(),
         Kind::Sprinkler { .. } => "sprinkler".into(),
-        Kind::Tray { w, h, .. } => format!("tray:{:.0}x{:.0}", w, h),
-        Kind::Light { w, d, .. } => format!("light:{:.0}x{:.0}", w, d),
+        Kind::Tray { w, h, .. } => format!("tray:{}", size_text(*w, *h)),
+        Kind::Light { w, d, .. } => format!("light:{}", size_text(*w, *d)),
         Kind::Panel { .. } => "panel".into(),
         Kind::Wall { wt, .. } => format!("wall:{:?}", wt).to_lowercase(),
-        Kind::Door { w, h, .. } => format!("door:{:.0}x{:.0}", w, h),
-        Kind::Window { w, h, .. } => format!("window:{:.0}x{:.0}", w, h),
-        Kind::Column { w, d, .. } => format!("column:{:.0}x{:.0}", w, d),
+        Kind::Door { w, h, .. } => format!("door:{}", size_text(*w, *h)),
+        Kind::Window { w, h, .. } => format!("window:{}", size_text(*w, *h)),
+        Kind::Column { w, d, .. } => format!("column:{}", size_text(*w, *d)),
         _ => return None,
     })
 }
@@ -378,7 +391,7 @@ fn add_prices(tb: &mut Table, proj: &Project, header: &'static str) {
                 Some(&up) if up > 0.0 => {
                     let amount = (up * q).round();
                     total += amount;
-                    r.cells.push(won(up));
+                    r.cells.push(if proj.example_prices.contains(k){format!("{} ({})",won(up),t("예시","Example"))}else{won(up)});
                     r.cells.push(won(amount));
                 }
                 _ => {
@@ -416,33 +429,47 @@ pub fn build(s: Sched, proj: &Project, joins: &Joins, level: Option<usize>) -> T
 
 fn build_table(s: Sched, proj: &Project, joins: &Joins, level: Option<usize>) -> Table {
     let els: Vec<&Element> = proj.elements.iter().filter(|e| level.map_or(true, |l| e.level == l)).collect();
+    // Allocate a rise once, to its lower landing, even when schedules
+    // are exported one storey at a time. No new model element or price.
+    use crate::mepnet::RunClass;
+    let section = |name: &str, riser: bool| if riser { format!("{} ({})", name, t("층간 입상", "Riser")) } else { name.to_string() };
+    let rises = || crate::mepnet::riser_links(proj).into_iter()
+        .filter(|l| level.is_none_or(|i| i == l.lower_level));
     let mut rows: Vec<Row> = vec![];
     let ea = t("EA", "EA");
     match s {
         Sched::Ducts => {
-            let mut g: BTreeMap<(DuctSys, i64, i64), (usize, f32, Vec<u64>)> = BTreeMap::new();
+            let mut g: BTreeMap<(DuctSys, bool, i64, i64), (usize, f32, Vec<u64>)> = BTreeMap::new();
             for e in &els {
                 if let Kind::Duct { a, b, w, h, sys, .. } = &e.kind {
-                    let ent = g.entry((*sys, -(*w as i64), -(*h as i64))).or_default();
+                    let ent = g.entry((*sys, false, -whole(*w), -whole(*h))).or_default();
                     ent.0 += 1;
                     ent.1 += a.dist(*b);
                     ent.2.push(e.id);
                 }
             }
+            for l in rises() {
+                if let RunClass::Duct(sys) = l.class {
+                    let entry = g.entry((sys, true, -whole(l.w), -whole(l.h))).or_default();
+                    entry.0 += 1;
+                    entry.1 += l.len_mm;
+                    entry.2.push(l.lower);
+                }
+            }
             let (mut tc, mut tl, mut ta, mut tw) = (0usize, 0.0f32, 0.0f32, 0.0f32);
-            for ((sys, w, h), (n, len, ids)) in g {
+            for ((sys, riser, w, h), (n, len, ids)) in g {
                 let (w, h) = (-w as f32, -h as f32);
                 let lm = len / 1000.0;
                 let area = 2.0 * (w + h) / 1000.0 * lm;
-                let kg = area * DUCT_KG_M2;
+                let kg = area * crate::autoroute::gauge_for_side(w.max(h)) * 7.85;
                 tc += n;
                 tl += lm;
                 ta += area;
                 tw += kg;
                 rows.push(row(
-                    vec![sys.name().into(), format!("{:.0}x{:.0}", w, h), n.to_string(), m(lm), m(area), format!("{:.1}", kg)],
+                    vec![section(sys.name(), riser), size_text(w, h), n.to_string(), m(lm), m(area), format!("{:.1}", kg)],
                     ids,
-                    format!("duct:{:.0}x{:.0}", w, h),
+                    format!("duct:{}", size_text(w, h)),
                     area as f64,
                 ));
             }
@@ -471,36 +498,46 @@ fn build_table(s: Sched, proj: &Project, joins: &Joins, level: Option<usize>) ->
             )
         }
         Sched::Pipes => {
-            let mut g: BTreeMap<(PipeSys, i64), (usize, f32, Vec<u64>)> = BTreeMap::new();
+            let mut g: BTreeMap<(PipeSys, bool, i64), (usize, f32, Vec<u64>)> = BTreeMap::new();
             for e in &els {
                 if let Kind::Pipe { a, b, dia, sys, .. } = &e.kind {
-                    let ent = g.entry((*sys, -(*dia as i64))).or_default();
+                    let ent = g.entry((*sys, false, -whole(*dia))).or_default();
                     ent.0 += 1;
                     ent.1 += a.dist(*b);
                     ent.2.push(e.id);
                 }
             }
+            for l in rises() {
+                if let RunClass::Pipe(sys) = l.class {
+                    let entry = g.entry((sys, true, -whole(l.w))).or_default();
+                    entry.0 += 1;
+                    entry.1 += l.len_mm;
+                    entry.2.push(l.lower);
+                }
+            }
             let (mut tc, mut tl, mut tw) = (0usize, 0.0f32, 0.0f32);
-            for ((sys, dia), (n, len, ids)) in g {
+            let mut incomplete = false;
+            for ((sys, riser, dia), (n, len, ids)) in g {
                 let dia = -dia as f32;
                 let lm = len / 1000.0;
-                let kg = lm * pipe_kg_per_m(dia);
+                let kg = crate::mepdim::for_system(sys,dia).map(|d|lm*d.kg_m);
+                incomplete |= kg.is_none();
                 tc += n;
                 tl += lm;
-                tw += kg;
-                rows.push(row(vec![sys.name().into(), format!("Ø{:.0}", dia), n.to_string(), m(lm), format!("{:.1}", kg)], ids, format!("pipe:{:.0}", dia), lm as f64));
+                tw += kg.unwrap_or_default();
+                rows.push(row(vec![section(sys.name(), riser), format!("Ø{:.0}", dia), n.to_string(), m(lm), kg.map_or_else(|| "규격표에 없음".to_owned(),|v|format!("{v:.1}"))], ids, format!("pipe:{:.0}", dia), lm as f64));
             }
             Table::new(
                 vec![t("시스템 유형", "System Type"), t("지름", "Diameter"), t("개수", "Count"), t("길이 (m)", "Length (m)"), t("중량 (kg)", "Weight (kg)")],
                 rows,
-                Some(vec![t("합계", "Total").into(), String::new(), tc.to_string(), m(tl), format!("{:.1}", tw)]),
+                Some(vec![t("합계", "Total").into(), String::new(), tc.to_string(), m(tl), if incomplete {format!("{tw:.1} (일부 제외)")} else {format!("{tw:.1}")}]),
             )
         }
         Sched::Terminals => {
             let mut g: BTreeMap<(DuctSys, i64, i64), (usize, Vec<u64>)> = BTreeMap::new();
             for e in &els {
                 if let Kind::Terminal { size, flow, sys, .. } = &e.kind {
-                    let ent = g.entry((*sys, *size as i64, *flow as i64)).or_default();
+                    let ent = g.entry((*sys, whole(*size), *flow as i64)).or_default();
                     ent.0 += 1;
                     ent.1.push(e.id);
                 }
@@ -546,23 +583,31 @@ fn build_table(s: Sched, proj: &Project, joins: &Joins, level: Option<usize>) ->
             )
         }
         Sched::Electrical => {
-            let mut trays: BTreeMap<(i64, i64), (f32, Vec<u64>)> = BTreeMap::new();
+            // 4C W2: the system last in the key, so without a communication tray the rows are as before
+            let mut trays: BTreeMap<(bool, i64, i64, TraySys), (f32, Vec<u64>)> = BTreeMap::new();
             let mut lights: BTreeMap<(i64, i64), Vec<u64>> = BTreeMap::new();
             let mut panels: Vec<(String, u64)> = vec![];
             for e in &els {
                 match &e.kind {
-                    Kind::Tray { a, b, w, h, .. } => {
-                        let ent = trays.entry((*w as i64, *h as i64)).or_default();
+                    Kind::Tray { a, b, w, h, sys, .. } => {
+                        let ent = trays.entry((false, whole(*w), whole(*h), *sys)).or_default();
                         ent.0 += a.dist(*b);
                         ent.1.push(e.id);
                     }
-                    Kind::Light { w, d, .. } => lights.entry((*w as i64, *d as i64)).or_default().push(e.id),
+                    Kind::Light { w, d, .. } => lights.entry((whole(*w), whole(*d))).or_default().push(e.id),
                     Kind::Panel { name, .. } => panels.push((name.clone(), e.id)),
                     _ => {}
                 }
             }
-            for ((w, h), (len, ids)) in trays {
-                rows.push(row(vec![Cat::Tray.name().into(), format!("{}x{}", w, h), "m".into(), m(len / 1000.0)], ids, format!("tray:{}x{}", w, h), len as f64 / 1000.0));
+            for l in rises() {
+                let RunClass::Tray(sys) = l.class else { continue };
+                let entry = trays.entry((true, whole(l.w), whole(l.h), sys)).or_default();
+                entry.0 += l.len_mm;
+                entry.1.push(l.lower);
+            }
+            for ((riser, w, h, sys), (len, ids)) in trays {
+                let name = if sys.is_power() { Cat::Tray.name().to_string() } else { format!("{} ({})", Cat::Tray.name(), sys.name()) };
+                rows.push(row(vec![section(&name, riser), format!("{}x{}", w, h), "m".into(), m(len / 1000.0)], ids, format!("tray:{}x{}", w, h), len as f64 / 1000.0));
             }
             for ((w, d), ids) in lights {
                 let n = ids.len();
@@ -574,10 +619,11 @@ fn build_table(s: Sched, proj: &Project, joins: &Joins, level: Option<usize>) ->
             Table::new(vec![t("범주", "Category"), t("규격", "Specification"), t("단위", "Unit"), t("수량", "Quantity")], rows, None)
         }
         Sched::Walls => {
+            let holes = openings(proj);
             let mut g: BTreeMap<WallType, (usize, f32, f32, f32, Vec<u64>)> = BTreeMap::new();
             for e in &els {
                 if let Kind::Wall { a, b, t: th, wt, .. } = &e.kind {
-                    let area = wall_area(proj, e);
+                    let area = wall_area(e, &holes);
                     let ent = g.entry(*wt).or_default();
                     ent.0 += 1;
                     ent.1 += a.dist(*b) / 1000.0;
@@ -603,8 +649,8 @@ fn build_table(s: Sched, proj: &Project, joins: &Joins, level: Option<usize>) ->
             let mut g: BTreeMap<(u8, i64, i64), Vec<u64>> = BTreeMap::new();
             for e in &els {
                 match &e.kind {
-                    Kind::Door { w, h, .. } => g.entry((0, *w as i64, *h as i64)).or_default().push(e.id),
-                    Kind::Window { w, h, .. } => g.entry((1, *w as i64, *h as i64)).or_default().push(e.id),
+                    Kind::Door { w, h, .. } => g.entry((0, whole(*w), whole(*h))).or_default().push(e.id),
+                    Kind::Window { w, h, .. } => g.entry((1, whole(*w), whole(*h))).or_default().push(e.id),
                     _ => {}
                 }
             }
@@ -645,10 +691,13 @@ fn build_table(s: Sched, proj: &Project, joins: &Joins, level: Option<usize>) ->
             let mut g: BTreeMap<K, (f32, Vec<u64>)> = BTreeMap::new();
             let mut units: BTreeMap<K, &'static str> = BTreeMap::new();
             let mut keys: BTreeMap<K, String> = BTreeMap::new();
-            let mut put = |order: u8, cat: &str, item: String, spec: String, unit: &'static str, q: f32, e: &Element| {
+            // 5B V8: the quantity and key of [`quantity_with`], the same as the cost heatmap's
+            let holes = openings(proj);
+            let mut put = |order: u8, cat: &str, item: String, spec: String, unit: &'static str, e: &Element| {
                 let k: K = (order, cat.to_string(), item, spec);
                 units.insert(k.clone(), unit);
-                if let Some(pk) = price_key(e) {
+                let (pk, q) = quantity_with(e, &holes).map_or((None, 0.0), |(k, q)| (Some(k), q as f32));
+                if let Some(pk) = pk {
                     keys.insert(k.clone(), pk);
                 }
                 let ent = g.entry(k).or_insert((0.0, vec![]));
@@ -658,24 +707,42 @@ fn build_table(s: Sched, proj: &Project, joins: &Joins, level: Option<usize>) ->
             for e in &els {
                 let c = e.cat().name();
                 match &e.kind {
-                    Kind::Wall { wt, .. } => put(1, c, wt.name().into(), t("면적", "Area").into(), "m²", wall_area(proj, e), e),
-                    Kind::Door { w, h, .. } => put(2, c, if door_leaves(*w) == 2 { t("양여닫이 문", "Double door") } else { t("외여닫이 문", "Single door") }.into(), format!("{:.0} x {:.0}", w, h), "EA", 1.0, e),
-                    Kind::Window { w, h, .. } => put(3, c, t("고정창", "Fixed window").into(), format!("{:.0} x {:.0}", w, h), "EA", 1.0, e),
-                    Kind::Column { w, d, .. } => put(4, c, t("콘크리트 기둥", "Concrete column").into(), format!("{:.0} x {:.0}", w, d), "EA", 1.0, e),
-                    Kind::Duct { a, b, w, h, sys, .. } => put(10, c, format!("{} ({})", t("사각 덕트", "Rect. duct"), sys.name()), format!("{:.0}x{:.0}", w, h), "m²", duct_area(*a, *b, *w, *h), e),
+                    Kind::Wall { wt, .. } => put(1, c, wt.name().into(), t("면적", "Area").into(), "m²", e),
+                    Kind::Door { w, h, .. } => put(2, c, if door_leaves(*w) == 2 { t("양여닫이 문", "Double door") } else { t("외여닫이 문", "Single door") }.into(), format!("{:.0} x {:.0}", w, h), "EA", e),
+                    Kind::Window { w, h, .. } => put(3, c, t("고정창", "Fixed window").into(), format!("{:.0} x {:.0}", w, h), "EA", e),
+                    Kind::Column { w, d, .. } => put(4, c, t("콘크리트 기둥", "Concrete column").into(), format!("{:.0} x {:.0}", w, d), "EA", e),
+                    Kind::Duct { w, h, sys, .. } => put(10, c, format!("{} ({})", t("사각 덕트", "Rect. duct"), sys.name()), size_text(*w, *h), "m²", e),
                     Kind::Terminal { size, sys, .. } => {
                         let name = if *sys == DuctSys::Supply { t("디퓨저", "Diffuser") } else { t("그릴", "Grille") };
-                        put(12, c, format!("{} ({})", name, sys.name()), format!("{:.0}x{:.0}", size, size), "EA", 1.0, e)
+                        put(12, c, format!("{} ({})", name, sys.name()), size_text(*size, *size), "EA", e)
                     }
-                    Kind::Equip { et: EquipType::Custom(id), w, d, h, .. } => put(14, c, crate::parts::part_name(*id).unwrap_or_else(|| t("사용자 부품", "Custom part").into()), crate::parts::spec(*id, *w, *d, *h), "EA", 1.0, e),
-                    Kind::Equip { et, w, d, h, .. } => put(13, c, et.name().into(), format!("{:.0}x{:.0}x{:.0}", w, d, h), "EA", 1.0, e),
-                    Kind::Pipe { a, b, dia, sys, .. } => put(20, c, format!("{} ({})", t("강관", "Steel pipe"), sys.name()), format!("Ø{:.0}", dia), "m", a.dist(*b) / 1000.0, e),
-                    Kind::Sprinkler { .. } => put(22, c, t("스프링클러 헤드", "Sprinkler head").into(), "K80".into(), "EA", 1.0, e),
-                    Kind::Tray { a, b, w, h, .. } => put(30, c, t("사다리형 트레이", "Ladder tray").into(), format!("{:.0}x{:.0}", w, h), "m", a.dist(*b) / 1000.0, e),
-                    Kind::Light { w, d, .. } => put(31, c, t("LED 매입등", "LED troffer").into(), format!("{:.0}x{:.0}", w, d), "EA", 1.0, e),
-                    Kind::Panel { .. } => put(32, c, t("분전반", "Panelboard").into(), "-".into(), "EA", 1.0, e),
+                    Kind::Equip { et: EquipType::Custom(id), w, d, h, .. } => put(14, c, crate::parts::part_name(*id).unwrap_or_else(|| t("사용자 부품", "Custom part").into()), crate::parts::spec(*id, *w, *d, *h), "EA", e),
+                    Kind::Equip { et, w, d, h, .. } => put(13, c, et.name().into(), format!("{:.0}x{:.0}x{:.0}", w, d, h), "EA", e),
+                    Kind::Pipe { dia, sys, .. } => put(20, c, format!("{} ({})", t("강관", "Steel pipe"), sys.name()), format!("Ø{:.0}", dia), "m", e),
+                    Kind::Sprinkler { .. } => put(22, c, t("스프링클러 헤드", "Sprinkler head").into(), "K80".into(), "EA", e),
+                    Kind::Tray { w, h, sys, .. } => {
+                        // 4C W2: a communication tray has its own row; power keeps the old one
+                        let item = if sys.is_power() { t("사다리형 트레이", "Ladder tray").to_string() } else { format!("{} ({})", t("사다리형 트레이", "Ladder tray"), sys.name()) };
+                        put(30, c, item, size_text(*w, *h), "m", e)
+                    }
+                    Kind::Light { w, d, .. } => put(31, c, t("LED 매입등", "LED troffer").into(), size_text(*w, *d), "EA", e),
+                    Kind::Panel { .. } => put(32, c, t("분전반", "Panelboard").into(), "-".into(), "EA", e),
                     _ => {}
                 }
+            }
+            for l in rises() {
+                let (order, cat, spec, unit, qty, price) = match l.class {
+                    RunClass::Pipe(_) => (20, Cat::Pipe, format!("Ø{:.0}", l.w), "m", l.len_mm / 1000., format!("pipe:{:.0}", l.w)),
+                    RunClass::Duct(_) => (10, Cat::Duct, size_text(l.w, l.h), "m²", 2. * (l.w + l.h) * l.len_mm / 1e6, format!("duct:{}", size_text(l.w, l.h))),
+                    RunClass::Tray(_) => (30, Cat::Tray, size_text(l.w, l.h), "m", l.len_mm / 1000., format!("tray:{}", size_text(l.w, l.h))),
+                };
+                let item = format!("{} ({})", t("층간 입상", "Riser"), l.class.label());
+                let k = (order, cat.name().into(), item, spec);
+                units.insert(k.clone(), unit);
+                keys.insert(k.clone(), price);
+                let entry = g.entry(k).or_default();
+                entry.0 += qty;
+                entry.1.push(l.lower);
             }
             for f in joins.fittings.iter().filter(|f| level.map_or(true, |l| f.level == l)) {
                 let order = if f.cat == Cat::Duct { 11 } else if f.cat == Cat::Pipe { 21 } else { 33 };
@@ -698,6 +765,7 @@ fn build_table(s: Sched, proj: &Project, joins: &Joins, level: Option<usize>) ->
             // counted in linked drawings and models: the same item of several files is one row
             let mut cad: BTreeMap<(String, String, String, String), (f64, String)> = BTreeMap::new();
             for q in proj.cad_qty.iter().filter(|q| level.map_or(true, |l| q.level == l)) {
+                if proj.quantity_on_hold(q) { continue; }
                 let cat = crate::nwqty::bom_category(q).unwrap_or_else(|| t("도면 물량", "From drawing").to_string());
                 let e = cad.entry((cat, q.item.clone(), q.spec.clone(), q.unit.clone())).or_insert((0.0, q.price_key()));
                 e.0 += q.qty;
@@ -752,8 +820,9 @@ impl App {
             (e.id, e.level).hash(&mut h);
         }
         for q in &p.cad_qty {
-            (&q.key, &q.item, &q.spec, &q.unit, q.qty.to_bits(), &q.from, q.level).hash(&mut h);
+            (&q.key, &q.item, &q.spec, &q.unit, q.qty.to_bits(), &q.from, q.level, q.qty_source_id, p.quantity_on_hold(q)).hash(&mut h);
         }
+        p.example_prices.hash(&mut h);
         for (k, v) in &p.prices {
             (k, v.to_bits()).hash(&mut h);
         }
@@ -875,12 +944,13 @@ impl App {
                                     }
                                 } else if Some(ci) == table.price_col && r.price.is_some() {
                                     let key = &r.price.as_ref().unwrap().0;
+                                    let example=self.proj.example_prices.contains(key);
                                     let mut v = self.proj.prices.get(key).copied().unwrap_or(0.0);
                                     let resp = ui.add(
                                         egui::DragValue::new(&mut v)
                                             .speed(100.0)
                                             .range(0.0..=1.0e12)
-                                            .custom_formatter(|n, _| if n <= 0.0 { "-".to_string() } else { won(n) })
+                                            .custom_formatter(|n, _| if n <= 0.0 { "-".to_string() } else if example{format!("{} ({})",won(n),t("예시","Example"))}else { won(n) })
                                             .custom_parser(|s| {
                                                 let s: String = s.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect();
                                                 if s.is_empty() {
@@ -940,6 +1010,7 @@ impl App {
             self.open_bom_draft();
         }
         for (k, v) in edits {
+            self.proj.example_prices.remove(&k);
             if v > 0.0 {
                 self.proj.prices.insert(k, v);
             } else {
@@ -953,6 +1024,7 @@ impl App {
         }
         if clear && self.confirm(t("모든 단가를 지울까요?", "Clear all unit prices?")) {
             self.proj.prices.clear();
+            self.proj.example_prices.clear();
             self.dirty = true;
             self.status = t("단가를 모두 지웠습니다.", "All unit prices cleared.").into();
         }
@@ -986,6 +1058,7 @@ impl App {
         let mut n = 0;
         for (k, v) in ex {
             if !self.proj.prices.contains_key(&k) {
+                self.proj.example_prices.insert(k.clone());
                 self.proj.prices.insert(k, v);
                 n += 1;
             }

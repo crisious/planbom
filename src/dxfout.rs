@@ -609,7 +609,7 @@ pub fn plan(proj: &Project, joins: &Joins, level: usize, title: &str, scale: f32
     for e in &els {
         let (layer, color, a, b, w, h, z, label) = match &e.kind {
             Kind::Duct { a, b, w, h, z, sys } => (duct_layer(*sys).0, duct_layer(*sys).1, a, b, w, h, z, format!("{w:.0}x{h:.0}")),
-            Kind::Tray { a, b, w, h, z } => ("E-TRAY", 32, a, b, w, h, z, format!("{w:.0}x{h:.0}")),
+            Kind::Tray { a, b, w, h, z, .. } => ("E-TRAY", 32, a, b, w, h, z, format!("{w:.0}x{h:.0}")),
             _ => continue,
         };
         let (ea, eb) = ext(e);
@@ -813,7 +813,8 @@ impl App {
     pub fn dxf_refresh(&mut self) {
         self.ensure_joins();
         let v = self.view();
-        let stamp = format!("{}|{}|{}|{}|{:?}|{}|{}", self.rev, self.cur_view, v.scale, self.dxf.all, v.hidden, self.temp_hidden.len(), is_english());
+        let stamp = format!("{}|{}|{}|{}|{:?}|{}|{}", self.rev, self.cur_view, v.scale, self.dxf.all, v.hidden, self.hidden_stamp(), is_english());
+
         if stamp == self.dxf.stamp && self.dxf.made.is_some() {
             return;
         }

@@ -272,8 +272,8 @@ impl PlanIndex {
 
     /// Elements that may come within `lo..hi`, in the order of the project; None: look at all.
     fn near(&self, lo: P2, hi: P2) -> Option<Vec<u32>> {
-        let cx = |x: f32| ((x - self.min.x) / self.cell).floor().clamp(0.0, self.w as f32 - 1.0) as usize;
-        let cy = |y: f32| ((y - self.min.y) / self.cell).floor().clamp(0.0, self.h as f32 - 1.0) as usize;
+        let cx = |x: f32| ((x - self.min.x) / self.cell).floor().clamp(0.0, (self.w as f32 - 1.0).max(0.0)) as usize;
+        let cy = |y: f32| ((y - self.min.y) / self.cell).floor().clamp(0.0, (self.h as f32 - 1.0).max(0.0)) as usize;
         let (x0, x1, y0, y1) = (cx(lo.x), cx(hi.x), cy(lo.y), cy(hi.y));
         // zoomed far out the pointer covers much of the plan
         if (x1 - x0 + 1) * (y1 - y0 + 1) * 8 > self.w * self.h {
@@ -749,7 +749,7 @@ impl App {
                     Tool::Wall => Kind::Wall { a, b: p, t: d.wall_type.thickness(), h: d.wall_h, wt: d.wall_type },
                     Tool::Duct => Kind::Duct { a, b: p, w: d.duct_w, h: d.duct_h, z: d.duct_z, sys: d.duct_sys },
                     Tool::Pipe => Kind::Pipe { a, b: p, dia: d.pipe_dia, z: d.pipe_z, sys: d.pipe_sys },
-                    _ => Kind::Tray { a, b: p, w: d.tray_w, h: d.tray_h, z: d.tray_z },
+                    _ => Kind::Tray { a, b: p, w: d.tray_w, h: d.tray_h, z: d.tray_z, sys: d.tray_sys },
                 };
                 self.create(kind);
                 self.pts = vec![p];
@@ -836,7 +836,7 @@ impl App {
                         self.status = t("벽이 너무 짧습니다.", "The wall is too short.").into();
                         return;
                     }
-                    let dd = snap_to(dist, 50.0).clamp(ow * 0.5 + 50.0, len - ow * 0.5 - 50.0);
+                    let dd = crate::model::clamp_mid(snap_to(dist, 50.0), ow * 0.5 + 50.0, len - ow * 0.5 - 50.0);
                     if self.tool == Tool::Door {
                         self.create(Kind::Door { host, d: dd, w: ow, h: d.door_h, flip });
                     } else {
@@ -936,13 +936,8 @@ impl App {
         self.tool_click(SnapHit { p, kind: SnapKind::Free, id: None, anchor: Some(a), from: "" });
     }
 
-    fn push_undo_state(&mut self, orig: Vec<Element>, next_id: u64) {
-        self.undo_stack.push((orig, next_id));
-        if self.undo_stack.len() > 200 {
-            self.undo_stack.remove(0);
-        }
-        self.redo_stack.clear();
-        self.dirty = true;
+    pub(crate) fn push_undo_state(&mut self, orig: Vec<Element>, next_id: u64) {
+        self.push_entry(crate::model::UndoEntry::Elements(orig, next_id));
     }
 
     fn apply_move(&mut self, orig: &[Element], dv: P2) {
@@ -2057,7 +2052,7 @@ impl App {
                     if let Some((host, dist, flip, len)) = self.wall_under(w) {
                         let ow = if self.tool == Tool::Door { d.door_w } else { d.win_w };
                         if len >= ow + 100.0 {
-                            let dd = snap_to(dist, 50.0).clamp(ow * 0.5 + 50.0, len - ow * 0.5 - 50.0);
+                            let dd = crate::model::clamp_mid(snap_to(dist, 50.0), ow * 0.5 + 50.0, len - ow * 0.5 - 50.0);
                             if let Some((c, dir, th, _)) = self.proj.host_frame(host, dd) {
                                 let q = band(c - dir * (ow * 0.5), c + dir * (ow * 0.5), th, 0.0, 0.0);
                                 pen.poly(&q, ghost_fill, Stroke::new(1.5, preview));
@@ -2139,4 +2134,97 @@ impl App {
             painter.galley(r.min + vec2(3.0, 1.0), gal, Color32::BLACK);
         }
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn exclusions_studio_new_projects_restore_the_open_sample_and_manual_tools() {
+    use crate::autobim::{AutoBimUi, BriefPreset, RunRecord};
+    let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+    let mut app = App::new(&cc, Some("test.png".into()), None, None);
+    assert!(!app.persist);
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("studio-{}-{stamp}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("sample.pbom");
+    let mut sample = serde_json::to_value(crate::sample::sample_project()).unwrap();
+    sample.as_object_mut().unwrap().remove("run_table");
+    sample["name"] = "Saved example".into();
+    let bytes = serde_json::to_vec(&sample).unwrap();
+    std::fs::write(&file, &bytes).unwrap();
+    app.load_from(&file);
+    assert_eq!(app.proj.name, "Saved example");
+    let original = serde_json::to_value(&app.proj).unwrap();
+    for (i, preset) in BriefPreset::ALL.into_iter().enumerate() {
+        let mut ui = AutoBimUi::default();
+        ui.apply_preset(preset);
+        ui.start_run(&egui::Context::default(), &app.proj, Some(&file));
+        let start = std::time::Instant::now();
+        while ui.running && start.elapsed().as_secs() < 30 {
+            ui.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let run = ui.result.unwrap();
+        assert!(run.built && run.project.run_table.row(0).is_some());
+        let rec = RunRecord::of(&run, None, &Default::default());
+        app.apply_run_result(run.project, false, None, std::sync::Arc::new(rec)).unwrap();
+        assert!(app.file.is_none(), "new design must request a new save path");
+        app.undo();
+        assert_eq!(app.file.as_ref(), Some(&file));
+        assert_eq!(serde_json::to_value(&app.proj).unwrap(), original);
+        app.redo();
+        assert!(app.file.is_none());
+        // Supply the path the native Save As dialog would return, without opening it.
+        let out = root.join(format!("new-{i}.pbom"));
+        app.file = Some(out.clone());
+        app.save_project(false);
+        let saved: Project = serde_json::from_slice(&std::fs::read(out).unwrap()).unwrap();
+        assert!(saved.run_table.row(0).is_some());
+        app.undo();
+        assert_eq!(serde_json::to_value(&app.proj).unwrap(), original);
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        app.load_from(&file);
+    }
+    for (i, tool) in [Tool::Duct, Tool::Pipe, Tool::Tray].into_iter().enumerate() {
+        app.set_tool(tool);
+        let n = app.proj.elements.len();
+        for x in [500., 3500.] {
+            app.tool_click(SnapHit { p: p2(x, -5000. - i as f32 * 1000.), kind: SnapKind::Free, id: None, anchor: None, from: "" });
+        }
+        assert_eq!(app.proj.elements.len(), n + 1);
+        assert!(matches!((&app.proj.elements.last().unwrap().kind, tool),
+            (Kind::Duct { .. }, Tool::Duct) | (Kind::Pipe { .. }, Tool::Pipe) | (Kind::Tray { .. }, Tool::Tray)));
+        app.undo();
+        assert_eq!(app.proj.elements.len(), n);
+    }
+}
+
+/// 4C W2b: the tray tool draws with the system chosen in the properties (the tool's
+/// prototype) and keeps it for the next tray; a new app draws power trays.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn w2b_tray_tool_draws_the_chosen_system() {
+    use crate::model::TraySys;
+    let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+    let mut app = App::new(&cc, Some("test.png".into()), None, None);
+    app.swap_project(Project::blank(), None);
+    let sys_of_last = |app: &App| match app.proj.elements.last().unwrap().kind { Kind::Tray { sys, .. } => sys, ref k => panic!("{k:?}") };
+    let draw = |app: &mut App, y: f32| {
+        for x in [0., 4000.] {
+            app.tool_click(SnapHit { p: p2(x, y), kind: SnapKind::Free, id: None, anchor: None, from: "" });
+        }
+        app.pts.clear();
+    };
+    app.set_tool(Tool::Tray);
+    draw(&mut app, 0.);
+    assert_eq!(sys_of_last(&app), TraySys::Power);
+    // the properties panel edits the prototype; the next trays are communication
+    let mut proto = app.proto().expect("tray prototype");
+    match &mut proto.kind { Kind::Tray { sys, .. } => *sys = TraySys::Comm, k => panic!("{k:?}") }
+    app.apply_proto(&proto);
+    assert!(matches!(app.proto().unwrap().kind, Kind::Tray { sys: TraySys::Comm, .. }));
+    draw(&mut app, 1000.);
+    assert_eq!(sys_of_last(&app), TraySys::Comm);
+    draw(&mut app, 2000.);
+    assert_eq!(sys_of_last(&app), TraySys::Comm);
 }

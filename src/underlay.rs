@@ -35,11 +35,153 @@ pub struct Underlay {
     pub hidden_layers: Vec<String>,
 }
 
+/// The bytes validated when resolving a design brief. Reloading a shared
+/// desktop path later must not overwrite a placement's original identity.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DrawingReferences(Vec<(Underlay, u64)>);
+
+impl DrawingReferences {
+    pub fn push(&mut self, drawing: Underlay, bytes: &[u8]) {
+        self.0.push((drawing, drawing_hash(bytes)));
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Underlay> {
+        self.0.iter().map(|(drawing, _)| drawing)
+    }
+
+    pub fn link_to(&self, proj: &mut crate::model::Project) {
+        for (drawing, hash) in &self.0 {
+            proj.bind_old_quantities(&drawing.name, drawing.level);
+            proj.underlays.push(drawing.clone());
+            let link = proj.underlays.last_mut().unwrap();
+            link.run_file = Some((link.origin.clone(), *hash));
+        }
+    }
+}
+
+/// The same drawing may be linked several times. A project clone (including an
+/// undo snapshot) shares the link token. Import and deserialization create new
+/// tokens. Only the persistent fields participate in model equality.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DrawingLink {
+    #[serde(flatten)]
+    pub drawing: Underlay,
+    /// Persistent identity for checked quantities. The request token below
+    /// still expires on reload and on file replacement.
+    #[serde(default, deserialize_with = "load_link_id", skip_serializing_if = "Option::is_none")]
+    pub qty_source_id: Option<u64>,
+    #[serde(skip)]
+    token: Arc<()>,
+    // A file picker request expires on reselect. This placement survives it.
+    #[serde(skip)]
+    pub(crate) placement: Arc<()>,
+    // Which file occupies this placement for run undo. A real replacement
+    // has a new origin. Undo restores the origin, never a picker token.
+    #[serde(skip)]
+    pub(crate) origin: Arc<()>,
+    #[serde(skip)]
+    run_file: Option<(Arc<()>, u64)>,
+}
+
+impl PartialEq for DrawingLink {
+    fn eq(&self, other: &Self) -> bool {
+        self.drawing == other.drawing && self.qty_source_id == other.qty_source_id
+    }
+}
+
+impl std::ops::Deref for DrawingLink {
+    type Target = Underlay;
+    fn deref(&self) -> &Underlay { &self.drawing }
+}
+
+impl std::ops::DerefMut for DrawingLink {
+    fn deref_mut(&mut self) -> &mut Underlay { &mut self.drawing }
+}
+
+// A link on a deleted floor can still be in the undo stack. Reserve
+// identifiers on read, and do not recycle them while the app is running.
+static LINK_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn load_link_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    let id = Option::<u64>::deserialize(d)?;
+    if let Some(n) = id.filter(|n| *n < (1 << 53)) {
+        LINK_SERIAL.fetch_max(n, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(id)
+}
+
+impl DrawingLink {
+    pub(crate) fn next_id() -> u64 {
+        LINK_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
+    // File picker tokens never come back from history. Responses to the
+    // previous file cannot be delivered to the replacement.
+    pub(crate) fn restore_file(&mut self, key: &str, origin: &Arc<()>) {
+        self.origin = origin.clone();
+        self.path = key.to_owned();
+        self.token = Arc::new(());
+    }
+
+    pub(crate) fn same_run_link(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.placement, &other.placement) && Arc::ptr_eq(&self.origin, &other.origin)
+    }
+
+    pub(crate) fn same_link(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.token, &other.token)
+    }
+}
+
+/// Push a drawing to create a link. Move existing links intact on history replay.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(transparent)]
+pub struct Underlays(Vec<DrawingLink>);
+
+impl Underlays {
+    pub fn push(&mut self, drawing: Underlay) {
+        self.0.push(DrawingLink {
+            drawing, qty_source_id: None, token: Arc::new(()),
+            placement: Arc::new(()), origin: Arc::new(()), run_file: None,
+        });
+    }
+
+    fn find_token(&self, token: &Arc<()>) -> Option<usize> {
+        self.iter().position(|link| Arc::ptr_eq(&link.token, token))
+    }
+}
+
+impl std::ops::Deref for Underlays {
+    type Target = Vec<DrawingLink>;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
+impl std::ops::DerefMut for Underlays {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 }
+}
+
+impl IntoIterator for Underlays {
+    type Item = DrawingLink;
+    type IntoIter = std::vec::IntoIter<DrawingLink>;
+    fn into_iter(self) -> Self::IntoIter { self.0.into_iter() }
+}
+
+impl<const N: usize> PartialEq<[DrawingLink; N]> for Underlays {
+    fn eq(&self, other: &[DrawingLink; N]) -> bool { self.0 == *other }
+}
+
 fn yes() -> bool {
     true
 }
 
 impl Underlay {
+    /// The original name is kept for quantity attribution and file display.
+    pub(crate) fn label(&self) -> String {
+        if let Some((id, _)) = self.path.strip_prefix("web:cad/").and_then(|s| s.split_once('/')) {
+            return format!("{} [{}]", self.name, id.chars().take(6).collect::<String>());
+        }
+        self.name.clone()
+    }
+
     fn key(&self) -> String {
         format!("{}|{}|{}|{}|{}", self.path, self.unit_mm, self.offset[0], self.offset[1], self.rot_deg)
     }
@@ -66,6 +208,22 @@ pub(crate) fn cad_key(name: &str, path: Option<&Path>) -> String {
         Some(p) => p.to_string_lossy().to_string(),
         None => format!("web:{name}"),
     }
+}
+
+fn drawing_hash(bytes: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    hash.write(bytes);
+    hash.finish()
+}
+
+/// Browsers expose no path. Key both parsed and placed geometry by the
+/// uploaded contents as well as the name. Old web:name entries remain readable.
+fn drawing_key(name: &str, path: Option<&Path>, bytes: &[u8]) -> String {
+    if path.is_some() {
+        return cad_key(name, path);
+    }
+    format!("web:cad/{:016x}/{name}", drawing_hash(bytes))
 }
 
 /// Unit choices offered when linking: (mm per unit, label). 0 = from the file / guessed.
@@ -559,7 +717,7 @@ pub struct ImportDlg {
     /// index into `SCALES`
     scale: usize,
     origin: bool,
-    level: usize,
+    pub(crate) level: usize,
     halftone: bool,
 }
 
@@ -578,6 +736,139 @@ impl ImportDlg {
     }
 }
 
+/// Each open document owns its pending reads. These never enter snapshots.
+/// A newer chooser supersedes only the request for that same link, even if
+/// the newer chooser is cancelled. An abandoned chooser costs at most one slot.
+#[derive(Default)]
+pub(crate) struct FileRequests {
+    pub open: Option<usize>,
+    pub import: Option<usize>,
+    relinks: HashMap<usize, Arc<()>>,
+}
+
+impl FileRequests {
+    fn next() -> usize {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn start_open(&mut self) -> usize {
+        let id = Self::next();
+        self.open = Some(id);
+        id
+    }
+}
+
+impl App {
+    /// Browser uploads cannot be read back from disk. Keep a drawing that
+    /// another link, an open dialog, or either history stack can still reach.
+    pub(crate) fn prune_uploads(&mut self) {
+        use crate::model::UndoEntry;
+        // Most edits have no orphan candidates. Do not walk 200 snapshots to
+        // rediscover files already in the current project or its import dialog.
+        let mut pending: HashSet<&str> = self.cad.files.keys().map(String::as_str)
+            .filter(|key| key.starts_with("web:")).collect();
+        if pending.is_empty() {
+            return;
+        }
+        if let Some(d) = &self.cad_import {
+            pending.remove(d.path.as_str());
+        }
+        for u in self.proj.underlays.iter() {
+            pending.remove(u.path.as_str());
+        }
+        for step in self.undo_stack.iter().rev().chain(self.redo_stack.iter().rev()) {
+            if pending.is_empty() {
+                return;
+            }
+            let links = match step {
+                UndoEntry::Elements(..) => continue,
+                UndoEntry::Quantity(edit) => {
+                    if let Some((a, b)) = edit.upload_paths() {
+                        pending.remove(a);
+                        pending.remove(b);
+                    }
+                    continue;
+                }
+                UndoEntry::Whole(p, ..) => &p.underlays,
+                UndoEntry::Model(m) => {
+                    for (_, u) in &m.own.underlays {
+                        pending.remove(u.path.as_str());
+                    }
+                    &m.underlays
+                }
+            };
+            for u in links.iter() {
+                pending.remove(u.path.as_str());
+            }
+        }
+        let gone: Vec<_> = pending.into_iter().map(str::to_owned).collect();
+        for key in gone {
+            self.cad.forget(&key);
+        }
+    }
+
+    pub(crate) fn start_cad_relink(&mut self, i: usize) -> Option<usize> {
+        let link = self.proj.underlays.get(i)?;
+        let id = FileRequests::next();
+        self.file_requests.relinks.retain(|_, token| !Arc::ptr_eq(token, &link.token));
+        self.file_requests.relinks.insert(id, link.token.clone());
+        Some(id)
+    }
+
+    pub(crate) fn finish_cad_relink(&mut self, id: usize, name: &str, path: Option<&Path>, bytes: &[u8]) {
+        let Some(token) = self.file_requests.relinks.remove(&id) else { return };
+        let Some(i) = self.proj.underlays.find_token(&token) else { return };
+        self.relink_cad(i, name, path, bytes);
+    }
+}
+
+/// Keep the two windows on their own links across list edits. The scale
+/// rollback carries its own token, independent of either window's selection.
+pub(crate) struct DrawingPicks([Option<Arc<()>>; 2]);
+
+impl App {
+    pub(crate) fn drawing_picks(&self) -> DrawingPicks {
+        let at = |i| self.proj.underlays.get(i).map(|link: &DrawingLink| link.token.clone());
+        DrawingPicks([at(self.cadqty.which), at(self.cad_scale.which)])
+    }
+
+    pub(crate) fn follow_drawings(&mut self, old: DrawingPicks) {
+        let links = &self.proj.underlays;
+        // Once removed, a link cannot receive the old response even after undo.
+        self.file_requests.relinks.retain(|_, token| links.find_token(token).is_some());
+        let [qty, scale] = old.0.map(|pick| links.find_token(&pick?));
+        let back = self.cad_scale.back.take().filter(|(token, ..)| links.find_token(token).is_some());
+        if let Some(i) = qty {
+            self.cadqty.which = i;
+        } else {
+            self.cadqty = Default::default();
+        }
+        if let Some(i) = scale {
+            self.cad_scale.which = i;
+        } else {
+            self.cad_scale = Default::default();
+        }
+        self.cad_scale.back = back;
+    }
+
+    pub(crate) fn unlink_cad(&mut self, i: usize) {
+        let picks = self.drawing_picks();
+        let u = &self.proj.underlays[i];
+        self.proj.bind_old_quantities(&u.name.clone(), u.level);
+        // A duplicate ID must not become evidence for the last link left.
+        if let Some(id) = self.proj.underlays[i].qty_source_id {
+            self.proj.separate_collision(id);
+        }
+        self.proj.underlays.remove(i);
+        self.last_edit = None;
+        self.follow_drawings(picks);
+        self.prune_uploads();
+        self.dirty = true;
+    }
+}
+
 /// "Set scale": one known length gives a linked drawing its real size.
 #[derive(Default)]
 pub struct CadScaleUi {
@@ -589,7 +880,7 @@ pub struct CadScaleUi {
     /// keep the measured factor even when it is close to a usual one
     pub as_measured: bool,
     /// unit and place before the last change
-    back: Option<(usize, f64, [f64; 2])>,
+    back: Option<(Arc<()>, f64, [f64; 2])>,
     pub msg: String,
 }
 
@@ -654,7 +945,7 @@ impl App {
         let Some((a, b)) = self.measure else { return };
         let i = self.cad_scale.which;
         let Some(u) = self.proj.underlays.get_mut(i) else { return };
-        self.cad_scale.back = Some((i, u.unit_mm, u.offset));
+        self.cad_scale.back = Some((u.token.clone(), u.unit_mm, u.offset));
         u.rescale(a, k);
         let path = u.path.clone();
         let mm = u.unit_mm;
@@ -669,7 +960,8 @@ impl App {
 
     /// Put the drawing back to the size it had before "set scale".
     pub fn undo_cad_scale(&mut self) {
-        let Some((i, mm, offset)) = self.cad_scale.back.take() else { return };
+        let Some((token, mm, offset)) = self.cad_scale.back.take() else { return };
+        let Some(i) = self.proj.underlays.find_token(&token) else { return };
         let Some(u) = self.proj.underlays.get_mut(i) else { return };
         let k = (mm / u.unit_mm) as f32;
         (u.unit_mm, u.offset) = (mm, offset);
@@ -695,7 +987,7 @@ impl App {
         }
         let mut act: Option<Act> = None;
         let mut open = true;
-        let names: Vec<String> = self.proj.underlays.iter().map(|u| format!("{} · {}", u.name, self.proj.level_name(u.level))).collect();
+        let names: Vec<String> = self.proj.underlays.iter().map(|u| format!("{} · {}", u.label(), self.proj.level_name(u.level))).collect();
         self.cad_scale.which = self.cad_scale.which.min(names.len().saturating_sub(1));
         let now = self.proj.underlays.get(self.cad_scale.which).map(|u| (u.path.clone(), u.unit_mm));
         let size = now.as_ref().and_then(|(p, _)| self.cad.drawing(p).ok()).map(|d| d.size());
@@ -896,7 +1188,7 @@ impl App {
 
     fn level_underlays(&self) -> impl Iterator<Item = (&Underlay, &Placed)> {
         let lvl = self.level();
-        self.proj.underlays.iter().filter(move |u| u.visible && u.level == lvl).filter_map(|u| self.cad.placed(u).map(|p| (u, p)))
+        self.proj.underlays.iter().filter(move |u| u.visible && u.level == lvl).filter_map(|u| self.cad.placed(u).map(|p| (&u.drawing, p)))
     }
 
     pub fn draw_underlays(&self, painter: &Painter, rect: Rect) {
@@ -967,14 +1259,17 @@ impl App {
 
     /// File > Link CAD: pick a DWG/DXF and open the placement dialog.
     pub fn link_cad(&mut self) {
-        if let Some(r) = crate::platform::pick(crate::platform::Purpose::Cad, t("CAD 도면 링크", "Link CAD drawing"), CAD_FILTER) {
+        let id = FileRequests::next();
+        self.file_requests.import = Some(id);
+        if let Some(r) = crate::platform::pick(crate::platform::Purpose::ImportCad(id), t("CAD 도면 링크", "Link CAD drawing"), CAD_FILTER) {
             self.file_opened(r);
         }
     }
 
     /// Pick the file of linked drawing `i` again (moved file, or a new browser session).
     pub fn pick_cad_again(&mut self, i: usize) {
-        if let Some(r) = crate::platform::pick(crate::platform::Purpose::CadRelink(i), t("CAD 도면 다시 선택", "Pick the CAD drawing again"), CAD_FILTER) {
+        let Some(id) = self.start_cad_relink(i) else { return };
+        if let Some(r) = crate::platform::pick(crate::platform::Purpose::CadRelink(id), t("CAD 도면 다시 선택", "Pick the CAD drawing again"), CAD_FILTER) {
             self.file_opened(r);
         }
     }
@@ -991,7 +1286,7 @@ impl App {
 
     /// Read a picked drawing and open the placement dialog.
     pub fn import_cad_bytes(&mut self, name: &str, path: Option<&Path>, bytes: &[u8]) {
-        let ps = cad_key(name, path);
+        let ps = drawing_key(name, path, bytes);
         self.cad.forget(&ps);
         let result = cad::load_bytes(bytes).map(Arc::new).map_err(|e| e.text(!is_english()));
         self.cad.files.insert(ps.clone(), result.clone());
@@ -1004,6 +1299,7 @@ impl App {
             Err(_) => true,
         };
         self.cad_import = Some(ImportDlg { path: ps, result, unit: 0, scale: 0, origin, level: self.level(), halftone: true });
+        self.prune_uploads();
     }
 
     /// The file of linked drawing `i` was picked again.
@@ -1011,16 +1307,33 @@ impl App {
         if i >= self.proj.underlays.len() {
             return;
         }
-        let key = cad_key(name, path);
+        let key = drawing_key(name, path, bytes);
         match cad::load_bytes(bytes) {
             Ok(d) => {
-                let old = self.proj.underlays[i].path.clone();
-                self.cad.forget(&old);
+                // Another link or an undo step may still use the old cached drawing.
                 self.cad.forget(&key);
                 self.cad.files.insert(key.clone(), Ok(Arc::new(d)));
+                let picks = self.drawing_picks();
+                let label = display_name(name);
+                let link = &mut self.proj.underlays[i];
+                let level = link.level;
+                // Only an explicit, successfully parsed replacement claims the
+                // run's link. A refresh and a repick on a peer share the cache
+                // but neither is a decision about this placement. The old
+                // bytes at this same path cannot be restored by a path edit.
+                if path.is_some() && link.path == key && link.name == label
+                    && link.run_file.as_ref().is_some_and(|(origin, hash)|
+                        Arc::ptr_eq(origin, &link.origin) && *hash != drawing_hash(bytes))
+                {
+                    link.origin = Arc::new(());
+                    self.redo_stack.clear();
+                }
+                self.edit_cad_source(i, label, level, Some(key));
                 let u = &mut self.proj.underlays[i];
-                u.path = key;
-                u.name = display_name(name);
+                self.last_edit = None;
+                u.token = Arc::new(());
+                self.follow_drawings(picks);
+                self.prune_uploads();
                 self.dirty = true;
                 self.status = format!("{} {}", t("도면을 다시 불러왔습니다:", "Reloaded the drawing:"), name);
             }
@@ -1052,7 +1365,9 @@ impl App {
             snap: true,
             hidden_layers: vec![],
         };
+        self.proj.bind_old_quantities(&u.name, u.level);
         self.proj.underlays.push(u);
+        self.last_edit = None;
         self.dirty = true;
         // show it: a plan of that level, zoomed to the drawing
         if self.level() != dlg.level {
@@ -1226,6 +1541,7 @@ impl App {
             }
         } else if cancel || !open {
             self.cad_import = None;
+            self.prune_uploads();
         }
     }
 
@@ -1243,6 +1559,7 @@ impl App {
         let mut build: Option<usize> = None;
         let mut add = false;
         let mut changed = false;
+        let mut move_link = None;
         let infos: Vec<Result<Arc<CadDrawing>, String>> = self.proj.underlays.clone().iter().map(|u| self.cad.drawing(&u.path)).collect();
         let underlays = &mut self.proj.underlays;
         egui::Window::new(t("CAD 링크 관리", "Manage CAD links"))
@@ -1261,7 +1578,7 @@ impl App {
                         ui.group(|ui| {
                             ui.horizontal(|ui| {
                                 ui.checkbox(&mut u.visible, "");
-                                ui.label(RichText::new(&u.name).strong());
+                                ui.label(RichText::new(u.label()).strong());
                                 match &infos[i] {
                                     Ok(d) => ui.label(RichText::new(format!("{} · {} {}", d.version, t("선", "lines"), thousands(d.segment_count()))).color(theme::TEXT_DIM)),
                                     Err(e) => ui.label(RichText::new(e).color(Color32::from_rgb(0xB0, 0x20, 0x20))),
@@ -1271,7 +1588,9 @@ impl App {
                                 ui.label(t("레벨", "Level"));
                                 egui::ComboBox::from_id_salt(("cad_m_lvl", i)).selected_text(levels.get(u.level).cloned().unwrap_or_default()).width(110.0).show_ui(ui, |ui| {
                                     for (k, n) in levels.iter().enumerate() {
-                                        ui.selectable_value(&mut u.level, k, n);
+                                        if ui.selectable_label(u.level == k, n).clicked() && k != u.level {
+                                            move_link = Some((i, k));
+                                        }
                                     }
                                 });
                                 ui.label(t("단위", "Units"));
@@ -1352,6 +1671,10 @@ impl App {
                     add = true;
                 }
             });
+        if let Some((i, level)) = move_link {
+            self.move_cad_level(i, level);
+            changed = true;
+        }
         if changed {
             self.dirty = true;
         }
@@ -1360,8 +1683,7 @@ impl App {
             self.cad.forget(&path);
         }
         if let Some(i) = remove {
-            self.proj.underlays.remove(i);
-            self.dirty = true;
+            self.unlink_cad(i);
         }
         if let Some(i) = fit {
             let lvl = self.proj.underlays[i].level;

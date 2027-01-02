@@ -37,6 +37,7 @@ pub const YS: [f32; 4] = [0.0, 8000.0, 11000.0, 20000.0];
 
 pub fn sample_project() -> Project {
     let mut p = Project {
+        web_file: None,
         name: t("학교 증축 - 기계설비", "School Extension - MEP").into(),
         levels: vec![
             Level { name: t("1층", "Level 1").into(), elev: 0.0, height: 4000.0 },
@@ -46,12 +47,18 @@ pub fn sample_project() -> Project {
         views: vec![],
         elements: vec![],
         next_id: 1,
-        underlays: vec![],
+        underlays: Default::default(),
         prices: Default::default(),
+        example_prices: Default::default(),
         parts: vec![],
         bom_draft: None,
         cad_qty: vec![],
         nwlinks: vec![],
+        ifc_assumed_heights: Vec::new(),
+        run_table: Default::default(),
+        guid: String::new(),
+        ifc_guids: Default::default(),
+        cobie: Default::default(),
     };
     p.make_default_views();
 
@@ -80,6 +87,7 @@ pub fn sample_project() -> Project {
     // a small library of modelled parts, ready to place
     p.parts = crate::parts::sample_library(&mut p.next_id);
     p.prices = crate::schedule::example_prices_for(&p);
+    p.example_prices=p.prices.keys().cloned().collect();
     p
 }
 
@@ -270,8 +278,8 @@ fn floor(p: &mut Project, l: usize) {
     );
 
     // ---------------- Electrical ----------------
-    b.p.add(l, Kind::Tray { a: p2(1000.0, 8300.0), b: p2(46500.0, 8300.0), w: 300.0, h: 100.0, z: 3600.0 });
-    b.p.add(l, Kind::Tray { a: p2(46500.0, 8300.0), b: p2(46500.0, 6400.0), w: 300.0, h: 100.0, z: 3600.0 });
+    b.p.add(l, Kind::Tray { a: p2(1000.0, 8300.0), b: p2(46500.0, 8300.0), w: 300.0, h: 100.0, z: 3600.0, sys: crate::model::TraySys::Power });
+    b.p.add(l, Kind::Tray { a: p2(46500.0, 8300.0), b: p2(46500.0, 6400.0), w: 300.0, h: 100.0, z: 3600.0, sys: crate::model::TraySys::Power });
     b.p.add(
         l,
         Kind::Panel { p: p2(46500.0, 6000.0), w: 800.0, d: 300.0, h: 1800.0, rot: 0.0, name: format!("EP-{}", l + 1) },

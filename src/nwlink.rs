@@ -1542,12 +1542,19 @@ impl NwCache {
 
     /// Forget everything about the project that was open.
     pub fn clear(&mut self) {
+        self.clear_keeping(&std::collections::HashSet::new());
+    }
+
+    /// Forget the project that was open, but keep the files read for `keep` (the links of
+    /// the projects undo and redo can bring back: on the web they cannot be read again,
+    /// studio-18).
+    pub fn clear_keeping(&mut self, keep: &std::collections::HashSet<String>) {
         self.scenes.clear();
         self.jobs.clear();
         self.temp.clear();
         self.rev = None;
-        // files are large: only those of the examples stay
-        self.files.retain(|p, _| p.starts_with(crate::underlay::BUILTIN));
+        // files are large: only those of the examples and the kept ones stay
+        self.files.retain(|p, _| p.starts_with(crate::underlay::BUILTIN) || keep.contains(p));
     }
 
     pub fn scene(&self, i: usize) -> Option<&Arc<Scene>> {

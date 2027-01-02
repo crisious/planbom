@@ -7,6 +7,7 @@
 
 use crate::model::{DuctSys, EquipType, Kind, PipeSys, Project};
 use crate::parts::PartMesh;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 struct StepWriter {
@@ -41,146 +42,84 @@ impl StepWriter {
     }
 
     fn sanitize(name: &str) -> String {
-        let s: String = name
-            .chars()
-            .map(|c| if c == '\'' || c == '\n' || c == '\r' { '_' } else { c })
-            .collect();
-        if s.is_empty() { "PART".into() } else { s }
+        if name.is_empty() { "PART".into() } else { crate::p21::encode(name) }
     }
 
     fn header(name: &str) -> String {
         let clean = Self::sanitize(name);
+        let stamp = crate::openbim::export_time_stamp_now().unwrap_or_default();
         format!(
             "ISO-10303-21;\n\
 HEADER;\n\
 FILE_DESCRIPTION(('PlanBOM 3D CAD STEP export'),'2;1');\n\
-FILE_NAME('{clean}.step','2026-12-27T00:00:00',('PlanBOM'),('PlanBOM'),'PlanBOM stepout.rs','PlanBOM','');\n\
+FILE_NAME('{clean}.step','{stamp}',('PlanBOM'),('PlanBOM'),'PlanBOM stepout.rs','PlanBOM','');\n\
 FILE_SCHEMA(('AUTOMOTIVE_DESIGN {{ 1 0 10303 214 1 1 1 1 }}'));\n\
 ENDSEC;\n\
 DATA;\n"
         )
     }
 
-    /// Add a triangulated `FACETED_BREP` solid from vertex positions and triangle indices.
-    /// Returns the entity ID of the `FACETED_BREP`.
-    fn add_faceted_brep(&mut self, verts: &[[f32; 3]], tris: &[[u32; 3]], name: &str) -> Option<u32> {
-        if verts.is_empty() || tris.is_empty() {
-            return None;
-        }
+    /// Add a `FACETED_BREP` from outward faces (each a planar loop, counter-clockwise seen
+    /// from outside). Points closer than 0.001 mm are written once. Returns the solid's id.
+    fn add_solid(&mut self, faces: &[Vec<[f32; 3]>], name: &str) -> Option<u32> {
         let clean = Self::sanitize(name);
-        let pt_ids: Vec<u32> = verts.iter().map(|&v| self.point(v, "")).collect();
-        let mut face_ids = Vec::with_capacity(tris.len());
-        for tri in tris {
-            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-            if i0 >= pt_ids.len() || i1 >= pt_ids.len() || i2 >= pt_ids.len() {
+        let mut seen: HashMap<[i64; 3], u32> = HashMap::new();
+        let mut face_ids = Vec::with_capacity(faces.len());
+        for f in faces {
+            let mut ids: Vec<u32> = Vec::with_capacity(f.len());
+            let mut pts: Vec<[f64; 3]> = Vec::with_capacity(f.len());
+            for p in f {
+                let key = [(p[0] as f64 * 1000.0).round() as i64, (p[1] as f64 * 1000.0).round() as i64, (p[2] as f64 * 1000.0).round() as i64];
+                let id = match seen.get(&key) {
+                    Some(id) => *id,
+                    None => {
+                        let id = self.point(*p, "");
+                        seen.insert(key, id);
+                        id
+                    }
+                };
+                if ids.last() != Some(&id) && !(ids.len() + 1 == f.len() && ids.first() == Some(&id)) {
+                    ids.push(id);
+                    pts.push([p[0] as f64, p[1] as f64, p[2] as f64]);
+                }
+            }
+            if ids.len() < 3 {
                 continue;
             }
-            if i0 == i1 || i1 == i2 || i2 == i0 {
+            // Newell's normal holds for any planar loop
+            let mut n = [0.0f64; 3];
+            for i in 0..pts.len() {
+                let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+                n[0] += (a[1] - b[1]) * (a[2] + b[2]);
+                n[1] += (a[2] - b[2]) * (a[0] + b[0]);
+                n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+            }
+            let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            if nl <= 1e-9 {
                 continue;
             }
-            let v0 = verts[i0];
-            let v1 = verts[i1];
-            let v2 = verts[i2];
-            let e1 = [
-                (v1[0] - v0[0]) as f64,
-                (v1[1] - v0[1]) as f64,
-                (v1[2] - v0[2]) as f64,
-            ];
-            let e2 = [
-                (v2[0] - v0[0]) as f64,
-                (v2[1] - v0[1]) as f64,
-                (v2[2] - v0[2]) as f64,
-            ];
-            let nx = e1[1] * e2[2] - e1[2] * e2[1];
-            let ny = e1[2] * e2[0] - e1[0] * e2[2];
-            let nz = e1[0] * e2[1] - e1[1] * e2[0];
-            let nlen = (nx * nx + ny * ny + nz * nz).sqrt();
-            if nlen <= 1e-9 {
-                continue;
-            }
-            let n = [nx / nlen, ny / nlen, nz / nlen];
-            let rlen = (e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2]).sqrt();
-            let ref_dir = if rlen > 1e-9 {
-                [e1[0] / rlen, e1[1] / rlen, e1[2] / rlen]
-            } else {
-                [1.0, 0.0, 0.0]
-            };
+            let n = [n[0] / nl, n[1] / nl, n[2] / nl];
+            // along the first edge, less its part along the normal
+            let e = [pts[1][0] - pts[0][0], pts[1][1] - pts[0][1], pts[1][2] - pts[0][2]];
+            let k = e[0] * n[0] + e[1] * n[1] + e[2] * n[2];
+            let r = [e[0] - k * n[0], e[1] - k * n[1], e[2] - k * n[2]];
+            let rl = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
+            let r = if rl > 1e-9 { [r[0] / rl, r[1] / rl, r[2] / rl] } else if n[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
             let n_id = self.direction(n, "");
-            let r_id = self.direction(ref_dir, "");
-            let ax_id = self.push(&format!("AXIS2_PLACEMENT_3D('',#{},#{n_id},#{r_id})", pt_ids[i0]));
+            let r_id = self.direction(r, "");
+            let ax_id = self.push(&format!("AXIS2_PLACEMENT_3D('',#{},#{n_id},#{r_id})", ids[0]));
             let pl_id = self.push(&format!("PLANE('',#{ax_id})"));
-            let loop_id = self.push(&format!(
-                "POLY_LOOP('',(#{},#{},#{}))",
-                pt_ids[i0], pt_ids[i1], pt_ids[i2]
-            ));
+            let refs = ids.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(",");
+            let loop_id = self.push(&format!("POLY_LOOP('',({refs}))"));
             let bound_id = self.push(&format!("FACE_OUTER_BOUND('',#{loop_id},.T.)"));
-            let face_id = self.push(&format!("FACE_SURFACE('',(#{bound_id}),#{pl_id},.T.)"));
-            face_ids.push(face_id);
+            face_ids.push(self.push(&format!("FACE_SURFACE('',(#{bound_id}),#{pl_id},.T.)")));
         }
         if face_ids.is_empty() {
             return None;
         }
-        let faces_str = face_ids
-            .iter()
-            .map(|id| format!("#{id}"))
-            .collect::<Vec<_>>()
-            .join(",");
+        let faces_str = face_ids.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(",");
         let shell_id = self.push(&format!("CLOSED_SHELL('{clean}_SHELL',({faces_str}))"));
         Some(self.push(&format!("FACETED_BREP('{clean}',#{shell_id})")))
-    }
-
-    /// Add an oriented box (center at `cx,cy`, base at `z0`, height `h`, width `w`, depth `d`, yaw `rot`).
-    #[allow(clippy::too_many_arguments)]
-    fn add_oriented_box(
-        &mut self,
-        cx: f32,
-        cy: f32,
-        z0: f32,
-        w: f32,
-        d: f32,
-        h: f32,
-        rot: f32,
-        name: &str,
-    ) -> Option<u32> {
-        let hw = (w * 0.5).max(1.0);
-        let hd = (d * 0.5).max(1.0);
-        let hh = h.max(1.0);
-        let (s, c) = rot.sin_cos();
-        let xform = |lx: f32, ly: f32, z: f32| -> [f32; 3] {
-            [cx + lx * c - ly * s, cy + lx * s + ly * c, z]
-        };
-        let verts = [
-            xform(-hw, -hd, z0),
-            xform(hw, -hd, z0),
-            xform(hw, hd, z0),
-            xform(-hw, hd, z0),
-            xform(-hw, -hd, z0 + hh),
-            xform(hw, -hd, z0 + hh),
-            xform(hw, hd, z0 + hh),
-            xform(-hw, hd, z0 + hh),
-        ];
-        // Outward-facing triangles (12 triangles = 6 faces)
-        let tris: [[u32; 3]; 12] = [
-            // bottom (z0)
-            [0, 2, 1],
-            [0, 3, 2],
-            // top (z0 + h)
-            [4, 5, 6],
-            [4, 6, 7],
-            // -Y face
-            [0, 1, 5],
-            [0, 5, 4],
-            // +Y face
-            [2, 3, 7],
-            [2, 7, 6],
-            // -X face
-            [3, 0, 4],
-            [3, 4, 7],
-            // +X face
-            [1, 2, 6],
-            [1, 6, 5],
-        ];
-        self.add_faceted_brep(&verts, &tris, name)
     }
 
     fn finish(mut self, name: &str, brep_ids: &[u32]) -> String {
@@ -232,133 +171,81 @@ DATA;\n"
 /// ISO-10303-21 STEP (`AUTOMOTIVE_DESIGN` / `FACETED_BREP`) text string.
 pub fn export_mesh_step(m: &PartMesh, name: &str) -> String {
     let mut w = StepWriter::new();
-    let mut verts: Vec<[f32; 3]> = Vec::new();
-    let mut tris: Vec<[u32; 3]> = Vec::new();
-    for poly in &m.polys {
-        if poly.v.len() < 3 {
-            continue;
-        }
-        let base = verts.len() as u32;
-        for v in &poly.v {
-            verts.push([v.x as f32, v.y as f32, v.z as f32]);
-        }
-        for i in 1..(poly.v.len() - 1) {
-            tris.push([base, base + i as u32, base + i as u32 + 1]);
-        }
-    }
-    let mut breps = Vec::new();
-    if let Some(id) = w.add_faceted_brep(&verts, &tris, name) {
-        breps.push(id);
-    }
+    let faces: Vec<Vec<[f32; 3]>> = m.polys.iter().filter(|p| p.v.len() >= 3).map(|p| p.v.iter().map(|v| [v.x as f32, v.y as f32, v.z as f32]).collect()).collect();
+    let breps: Vec<u32> = w.add_solid(&faces, name).into_iter().collect();
     w.finish(name, &breps)
 }
 
 /// Export a `Project` (all levels when `level` is `None`, or a single level)
 /// as a multi-solid ISO-10303-21 STEP text string with named `FACETED_BREP` solids.
 pub fn export_project_step(proj: &Project, level: Option<usize>) -> String {
+    export_project_step_report(proj, level).0
+}
+
+/// The same, with the elements left out for want of a solid, counted by kind (a door whose
+/// wall is gone, a run of no length). Notes, rooms, grids and dimensions have no solid.
+pub fn export_project_step_report(proj: &Project, level: Option<usize>) -> (String, BTreeMap<&'static str, usize>) {
     let mut w = StepWriter::new();
     let mut breps = Vec::new();
-
+    let mut skipped: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let joins = crate::model::compute_joins(proj);
     for e in &proj.elements {
-        if let Some(only) = level {
-            if e.level != only {
-                continue;
+        if level.is_some_and(|only| e.level != only) {
+            continue;
+        }
+        let Some(kind) = crate::solids::kind_name(&e.kind) else { continue };
+        let label = label(e, kind);
+        let mut any = false;
+        for s in crate::solids::element_solids(proj, Some(&joins), e) {
+            if let Some(id) = w.add_solid(&s.faces(), &label) {
+                breps.push(id);
+                any = true;
             }
         }
-        let elev = proj.levels.get(e.level).map(|l| l.elev).unwrap_or(0.0);
-        let id_opt = match &e.kind {
-            Kind::Wall { a, b, t, h, .. } => {
-                let dx = b.x - a.x;
-                let dy = b.y - a.y;
-                let len = (dx * dx + dy * dy).sqrt();
-                if len < 1.0 {
-                    None
-                } else {
-                    let cx = (a.x + b.x) * 0.5;
-                    let cy = (a.y + b.y) * 0.5;
-                    w.add_oriented_box(cx, cy, elev, len, *t, *h, dy.atan2(dx), &format!("WALL_{}", e.id))
-                }
-            }
-            Kind::Column { p, w: cw, d: cd, h } => {
-                w.add_oriented_box(p.x, p.y, elev, *cw, *cd, *h, 0.0, &format!("COLUMN_{}", e.id))
-            }
-            Kind::Duct { a, b, w: dw, h: dh, z, sys } => {
-                let dx = b.x - a.x;
-                let dy = b.y - a.y;
-                let len = (dx * dx + dy * dy).sqrt();
-                if len < 1.0 {
-                    None
-                } else {
-                    let s = match sys {
-                        DuctSys::Supply => "SA",
-                        DuctSys::Return => "RA",
-                        DuctSys::Exhaust => "EA",
-                    };
-                    let cx = (a.x + b.x) * 0.5;
-                    let cy = (a.y + b.y) * 0.5;
-                    w.add_oriented_box(cx, cy, elev + z - dh * 0.5, len, *dw, *dh, dy.atan2(dx), &format!("DUCT_{s}_{}", e.id))
-                }
-            }
-            Kind::Pipe { a, b, dia, z, sys } => {
-                let dx = b.x - a.x;
-                let dy = b.y - a.y;
-                let len = (dx * dx + dy * dy).sqrt();
-                if len < 1.0 {
-                    None
-                } else {
-                    let s = match sys {
-                        PipeSys::HwSupply => "HWS",
-                        PipeSys::HwReturn => "HWR",
-                        PipeSys::ColdWater => "CW",
-                        PipeSys::HotWater => "HW",
-                        PipeSys::Sanitary => "SAN",
-                        PipeSys::Fire => "FIRE",
-                    };
-                    let cx = (a.x + b.x) * 0.5;
-                    let cy = (a.y + b.y) * 0.5;
-                    let d = (*dia).max(10.0);
-                    w.add_oriented_box(cx, cy, elev + z - d * 0.5, len, d, d, dy.atan2(dx), &format!("PIPE_{s}_{}", e.id))
-                }
-            }
-            Kind::Tray { a, b, w: tw, h: th, z } => {
-                let dx = b.x - a.x;
-                let dy = b.y - a.y;
-                let len = (dx * dx + dy * dy).sqrt();
-                if len < 1.0 {
-                    None
-                } else {
-                    let cx = (a.x + b.x) * 0.5;
-                    let cy = (a.y + b.y) * 0.5;
-                    w.add_oriented_box(cx, cy, elev + z - th * 0.5, len, *tw, *th, dy.atan2(dx), &format!("TRAY_{}", e.id))
-                }
-            }
-            Kind::Equip { p, w: ew, d: ed, h: eh, rot, et, name } => {
-                let et_s = match et {
-                    EquipType::Ahu => "AHU",
-                    EquipType::Fcu => "FCU",
-                    EquipType::Fan => "FAN",
-                    EquipType::Pump => "PUMP",
-                    EquipType::Chiller => "CHILLER",
-                    EquipType::Custom(_) => "EQUIP",
-                };
-                let label = if name.is_empty() {
-                    format!("{et_s}_{}", e.id)
-                } else {
-                    format!("{name}_{}", e.id)
-                };
-                w.add_oriented_box(p.x, p.y, elev, *ew, *ed, *eh, *rot, &label)
-            }
-            Kind::Panel { p, w: pw, d: pd, h: ph, rot, .. } => {
-                w.add_oriented_box(p.x, p.y, elev + 1200.0, *pw, *pd, *ph, *rot, &format!("PANEL_{}", e.id))
-            }
-            _ => None,
-        };
-        if let Some(bid) = id_opt {
-            breps.push(bid);
+        if !any {
+            *skipped.entry(kind).or_default() += 1;
         }
     }
+    let name = if proj.name.trim().is_empty() { "PlanBOM_Project" } else { proj.name.as_str() };
+    (w.finish(name, &breps), skipped)
+}
 
-    w.finish("PlanBOM_Project", &breps)
+fn label(e: &crate::model::Element, kind: &str) -> String {
+    let id = e.id;
+    match &e.kind {
+        Kind::Duct { sys, .. } => {
+            let s = match sys {
+                DuctSys::Supply => "SA",
+                DuctSys::Return => "RA",
+                DuctSys::Exhaust => "EA",
+            };
+            format!("DUCT_{s}_{id}")
+        }
+        Kind::Pipe { sys, .. } => {
+            let s = match sys {
+                PipeSys::HwSupply => "HWS",
+                PipeSys::HwReturn => "HWR",
+                PipeSys::ColdWater => "CW",
+                PipeSys::HotWater => "HW",
+                PipeSys::Sanitary => "SAN",
+                PipeSys::Fire => "FIRE",
+            };
+            format!("PIPE_{s}_{id}")
+        }
+        Kind::Equip { name, .. } | Kind::Panel { name, .. } if !name.is_empty() => format!("{name}_{id}"),
+        Kind::Equip { et, .. } => {
+            let s = match et {
+                EquipType::Ahu => "AHU",
+                EquipType::Fcu => "FCU",
+                EquipType::Fan => "FAN",
+                EquipType::Pump => "PUMP",
+                EquipType::Chiller => "CHILLER",
+                EquipType::Custom(_) => "EQUIP",
+            };
+            format!("{s}_{id}")
+        }
+        _ => format!("{kind}_{id}"),
+    }
 }
 
 #[cfg(test)]
@@ -419,9 +306,8 @@ mod tests {
     #[test]
     fn export_mesh_step_produces_valid_iso10303_21() {
         let mut w = StepWriter::new();
-        let brep = w
-            .add_oriented_box(50.0, 50.0, 0.0, 100.0, 100.0, 100.0, 0.0, "TestBox")
-            .unwrap();
+        let cube = crate::solids::Solid3 { id: 1, kind: "EQUIP", shape: crate::solids::Shape3::Prism { ring: vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0, 100.0, 0.0], [0.0, 100.0, 0.0]], dir: [0.0, 0.0, 100.0] } };
+        let brep = w.add_solid(&cube.faces(), "TestBox").unwrap();
         let step = w.finish("TestBox", &[brep]);
         assert_valid_step_integrity(&step);
         assert!(step.contains("FACETED_BREP('TestBox'"));
@@ -486,5 +372,107 @@ mod tests {
         assert!(step.contains("FACETED_BREP('DUCT_SA_"));
         assert!(step.contains("FACETED_BREP('PIPE_CW_"));
         assert!(step.contains("FACETED_BREP('AHU-1_"));
+    }
+
+    /// Each `FACETED_BREP` by name: the box around the points it reaches, and the volume of its
+    /// faces (positive when they face outward).
+    fn breps(step: &str) -> Vec<(String, [f64; 3], [f64; 3], f64)> {
+        use std::collections::HashMap;
+        let mut ent: HashMap<u32, &str> = HashMap::new();
+        for l in step.lines().filter(|l| l.starts_with('#')) {
+            let (id, rhs) = l.split_once(" = ").unwrap();
+            ent.insert(id[1..].parse().unwrap(), rhs);
+        }
+        let refs = |s: &str| -> Vec<u32> {
+            s.split('#').skip(1).filter_map(|t| t.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).collect()
+        };
+        let pt = |id: u32| -> [f64; 3] {
+            let s = ent[&id];
+            let inner = &s[s.rfind('(').unwrap() + 1..s.find("))").unwrap()];
+            let v: Vec<f64> = inner.split(',').map(|x| x.parse().unwrap()).collect();
+            [v[0], v[1], v[2]]
+        };
+        let mut out = vec![];
+        for (_, rhs) in ent.iter().filter(|(_, r)| r.starts_with("FACETED_BREP(")) {
+            let name = rhs.split('\'').nth(1).unwrap().to_string();
+            let shell = ent[&refs(rhs)[0]];
+            let (mut lo, mut hi, mut vol) = ([f64::MAX; 3], [f64::MIN; 3], 0.0);
+            for f in refs(shell) {
+                let bound = ent[&refs(ent[&f])[0]];
+                let lp: Vec<[f64; 3]> = refs(ent[&refs(bound)[0]]).into_iter().map(pt).collect();
+                for p in &lp {
+                    for i in 0..3 {
+                        lo[i] = lo[i].min(p[i]);
+                        hi[i] = hi[i].max(p[i]);
+                    }
+                }
+                for i in 1..lp.len() - 1 {
+                    let (a, b, c) = (lp[0], lp[i], lp[i + 1]);
+                    vol += (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.0;
+                }
+            }
+            out.push((name, lo, hi, vol));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    fn count(step: &str) -> usize {
+        step.lines().filter(|l| l.starts_with('#')).count()
+    }
+
+    #[test]
+    fn v11_step_writes_every_kind_at_its_height() {
+        let (p, ids) = crate::solids::tests::every_kind();
+        let step = export_project_step(&p, None);
+        assert_valid_step_integrity(&step);
+        let b = breps(&step);
+        let named = |pre: &str| b.iter().filter(|x| x.0.starts_with(pre)).collect::<Vec<_>>();
+        for pre in ["WALL_", "DOOR_", "WINDOW_", "COLUMN_", "DUCT_SA_", "PIPE_CW_", "TRAY_", "TERMINAL_", "FCU-1_", "AHU-1_", "SPRINKLER_", "LIGHT_", "P-1_", "X_"] {
+            assert!(!named(pre).is_empty(), "{pre} is missing: {:?}", b.iter().map(|x| &x.0).collect::<Vec<_>>());
+        }
+        let wall_name = format!("WALL_{}", ids[0]);
+        let pieces: Vec<_> = b.iter().filter(|x| x.0 == wall_name).collect();
+        assert_eq!(pieces.len(), 6, "the wall is cut at its door and window");
+        let wall: f64 = pieces.iter().map(|x| x.3).sum();
+        assert!((wall - (3.0e9 - 900.0 * 200.0 * 2100.0 - 1000.0 * 200.0 * 1200.0)).abs() < 1e4, "{wall}");
+        let z = |pre: &str| {
+            let v = named(pre);
+            (v.iter().map(|x| x.1[2]).fold(f64::MAX, f64::min), v.iter().map(|x| x.2[2]).fold(f64::MIN, f64::max))
+        };
+        assert_eq!(z("P-1_"), (200.0, 2000.0), "a panel stands on its 200 base");
+        assert_eq!(z("FCU-1_"), (2800.0, 3100.0));
+        assert_eq!(z("LIGHT_"), (2630.0, 2700.0));
+        assert_eq!(z("TERMINAL_"), (2700.0, 2960.0));
+        assert_eq!(z("DUCT_SA_"), (2550.0, 2850.0));
+        let (a, c) = z("PIPE_CW_");
+        assert!((a - (2600.0 - 57.15)).abs() < 0.01 && (c - (2600.0 + 57.15)).abs() < 0.01, "{a} {c}");
+        for x in &b {
+            assert!(x.3 > 0.0, "{} faces inward: {}", x.0, x.3);
+        }
+        let mut named_p = p.clone();
+        named_p.name = "시험 건물 'A'".into();
+        assert!(export_project_step(&named_p, None).contains(&format!("PRODUCT('{}'", crate::p21::encode("시험 건물 'A'"))), "the project keeps its name");
+    }
+
+    #[test]
+    fn v11_one_box_is_fifty_two_lines() {
+        let mut p = Project::blank();
+        let empty = count(&export_project_step(&p, None));
+        p.add(0, Kind::Column { p: p2(0.0, 0.0), w: 500.0, d: 500.0, h: 3000.0 });
+        assert_eq!(count(&export_project_step(&p, None)) - empty, 52, "8 points, 6 faces of 7 lines, a shell and the solid");
+    }
+
+    #[test]
+    fn v11_step_says_what_it_left_out() {
+        let (p, _) = crate::solids::tests::every_kind();
+        let (_, skipped) = export_project_step_report(&p, None);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let mut q = Project::blank();
+        q.add(0, Kind::Door { host: 42, d: 100.0, w: 900.0, h: 2100.0, flip: false });
+        q.add(0, Kind::Text { p: p2(0.0, 0.0), s: "note".into(), size: 250.0 });
+        let (_, skipped) = export_project_step_report(&q, None);
+        assert_eq!(skipped.get("DOOR"), Some(&1), "{skipped:?}");
+        assert_eq!(skipped.len(), 1, "a note has no solid to leave out: {skipped:?}");
     }
 }

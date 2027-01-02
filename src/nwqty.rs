@@ -766,7 +766,7 @@ impl App {
             let Some((unit, item, spec)) = to else { continue };
             for (l, sum) in &r.by_level {
                 let key = format!("{NWD}{}{}", r.key, if r.level.is_some() { ONE_LEVEL } else { "" });
-                v.push(CadQty { key, item: item.clone(), spec: spec.clone(), unit: unit.name().into(), qty: tidy(sum.get(*unit)), from: link.to_string(), level: *l });
+                v.push(CadQty { key, item: item.clone(), spec: spec.clone(), unit: unit.name().into(), qty: tidy(sum.get(*unit)), from: link.to_string(), level: *l, qty_source_id: None });
             }
         }
         self.dirty = true;
@@ -842,7 +842,7 @@ pub mod tests {
 
     #[test]
     fn a_floor_and_a_roof_of_one_type_have_prices_of_their_own() {
-        let q = |kind: &str| CadQty { key: format!("{NWD}{kind}|Concrete 200||"), item: "Concrete 200".into(), spec: String::new(), unit: "m²".into(), qty: 1.0, from: "a.nwd".into(), level: 0 };
+        let q = |kind: &str| CadQty { key: format!("{NWD}{kind}|Concrete 200||"), item: "Concrete 200".into(), spec: String::new(), unit: "m²".into(), qty: 1.0, from: "a.nwd".into(), level: 0, qty_source_id: None };
         assert_ne!(q("floor").price_key(), q("roof").price_key());
         assert!(q("floor").price_key().starts_with(PRICE));
         // listed for one level only, it is still the same thing

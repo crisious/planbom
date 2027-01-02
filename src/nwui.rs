@@ -1146,12 +1146,12 @@ impl App {
         let Some(s) = self.nw.scene(which).cloned() else { return };
         let only: Option<HashSet<u32>> = self.nwui.only_sel.then(|| self.nwv.sel.iter().filter(|p| p.0 == which).map(|p| p.1).collect());
         let off = self.nwui.off.clone();
-        self.snapshot();
+        let before = crate::model::UndoEntry::Elements(self.proj.elements.clone(), self.proj.next_id);
         let items = &s.file.info.items;
         let b = crate::nwbuild::build(&mut self.proj, &s, &|i| !off.contains(&items[i].kind) && only.as_ref().map_or(true, |o| o.contains(&(i as u32))), &self.defaults);
-        if b.made.iter().all(|a| a.1 == 0) {
-            // nothing changed: keep the undo list as it was
-            self.undo_stack.pop();
+        // nothing changed: the undo and redo lists stay as they are (undo-9)
+        if b.made.iter().any(|a| a.1 > 0) {
+            self.push_entry(before);
         }
         self.changed();
         let vi = self.cur_view;

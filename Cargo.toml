@@ -37,7 +37,7 @@ wgpu = { version = "24.0", default-features = false, features = ["dx12"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "HtmlInputElement", "HtmlAnchorElement", "FileList", "File", "Blob", "Url", "Node", "Location", "Storage", "Request", "RequestInit", "Headers", "Response"] }
+web-sys = { version = "0.3", features = ["Window", "BeforeUnloadEvent", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "HtmlInputElement", "HtmlAnchorElement", "FileList", "File", "Blob", "Url", "Node", "Location", "Storage", "Request", "RequestInit", "Headers", "Response"] }
 
 [profile.dev]
 opt-level = 1

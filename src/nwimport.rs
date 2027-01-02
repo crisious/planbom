@@ -687,7 +687,7 @@ impl App {
             let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop_here")));
             let r = ctx.screen_rect();
             p.rect_filled(r, 0.0, Color32::from_black_alpha(110));
-            p.text(r.center(), Align2::CENTER_CENTER, t("여기에 놓으세요 (NWD · DWG · DXF · 프로젝트)", "Drop it here (NWD, DWG, DXF or project)"), theme::bold_font(20.0), Color32::WHITE);
+            p.text(r.center(), Align2::CENTER_CENTER, t("여기에 놓으세요 (NWD, DWG, DXF, IFC, BCF, 프로젝트)", "Drop it here (NWD, DWG, DXF, IFC, BCF or project)"), theme::bold_font(20.0), Color32::WHITE);
         }
         let Some(f) = dropped.into_iter().next() else { return };
         let name = f.path.as_ref().map(|p| display_name(&p.to_string_lossy())).unwrap_or(f.name.clone());
@@ -696,12 +696,15 @@ impl App {
             "nwd" | "nwc" | "nwf" => Purpose::Nwd,
             "dwg" | "dxf" => Purpose::Cad,
             "pbom" => Purpose::Project,
+            // stage 5 O10: BCF issues are listed; an IFC opens as the project
+            "bcfzip" | "bcf" => Purpose::Bcf,
+            "ifc" => Purpose::Ifc,
             _ => {
                 self.status = format!("{} {name}", t("가져올 수 없는 파일입니다:", "This kind of file can't be imported:"));
                 return;
             }
         };
-        if purpose == Purpose::Project && !self.confirm_discard() {
+        if matches!(purpose, Purpose::Project | Purpose::Ifc) && !self.confirm_discard() {
             return;
         }
         let bytes = match (&f.bytes, &f.path) {

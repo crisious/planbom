@@ -213,7 +213,7 @@ pub fn office_project() -> Project {
         p.add(l, Kind::Sprinkler { p: p2(1000.0 + 3000.0 * i as f32, 5400.0), z: 2700.0 });
     }
     // power
-    p.add(l, Kind::Tray { a: p2(1500.0, 700.0), b: p2(18_500.0, 700.0), w: 300.0, h: 100.0, z: 3600.0 });
+    p.add(l, Kind::Tray { a: p2(1500.0, 700.0), b: p2(18_500.0, 700.0), w: 300.0, h: 100.0, z: 3600.0, sys: crate::model::TraySys::Power });
     p.add(l, Kind::Panel { p: p2(19_400.0, 700.0), w: 800.0, d: 250.0, h: 1800.0, rot: std::f32::consts::FRAC_PI_2, name: "LP-1".into() });
     for x in [2000.0, 6000.0, 10_000.0, 14_000.0, 18_000.0] {
         for y in [2200.0, 3800.0] {
@@ -230,6 +230,7 @@ pub fn office_project() -> Project {
         p.add(l, Kind::Dim { a: p2(20_000.0, a), b: p2(20_000.0, b), off: -1500.0 });
     }
     p.prices = schedule::example_prices_for(&p);
+    p.example_prices=p.prices.keys().cloned().collect();
     p
 }
 
@@ -733,7 +734,7 @@ fn total(p: &Project, joins: &Joins, s: Sched, col: usize) -> f64 {
     schedule::build(s, p, joins, None).totals.and_then(|r| r.get(col).and_then(|c| c.replace(',', "").parse().ok())).unwrap_or(f64::NAN)
 }
 
-fn drawing(name: &str) -> Option<CadDrawing> {
+pub(crate) fn drawing(name: &str) -> Option<CadDrawing> {
     cad::load_bytes(&builtin(name)?).ok()
 }
 
@@ -772,14 +773,14 @@ pub fn verify() -> Vec<Group> {
     g.size(t("급기 덕트 400x300", "Supply duct 400x300"), "2 × (0.4+0.3) × (10+6) m", 22.4, q("duct:400x300"), "m²");
     g.size(t("급기 덕트 250x200", "Supply duct 250x200"), "2 × (0.25+0.2) × 6 × 1.5 m", 8.1, q("duct:250x200"), "m²");
     g.size(t("환기 덕트 500x300", "Return duct 500x300"), "2 × (0.5+0.3) × 10 m", 16.0, q("duct:500x300"), "m²");
-    g.size(t("덕트 중량 (아연도 0.8t)", "Duct weight (0.8 mm steel)"), "64.5 m² × 6.28 kg/m²", 405.06, total(&p, &j, Sched::Ducts, 5), "kg");
+    g.size(t("덕트 중량 (아연도)", "Duct weight (steel)"), "(34×0.6 + 30.5×0.5) × 7.85", 279.85, total(&p, &j, Sched::Ducts, 5), "kg");
     g.count(t("덕트 엘보 600x400", "Duct elbow 600x400"), t("꺾인 곳 1", "1 turn"), 1, n("fit:duct:elbow:600x400"));
     g.count(t("덕트 티 600x400", "Duct tee 600x400"), t("좌우로 갈라지는 곳 1", "1 split"), 1, n("fit:duct:tee:600x400"));
     g.count(t("덕트 크로스 400x300", "Duct cross 400x300"), t("가지가 양쪽으로 나가는 곳 3", "3 double branches"), 3, n("fit:duct:cross:400x300"));
     g.count(t("디퓨저 600", "Diffusers 600"), "3 × 2", 6, n("term:supply:600"));
     g.size(t("냉온수 배관 50A", "Hydronic pipe 50A"), "2.4+16.0 + 2.7+16.4 m", 37.5, q("pipe:50"), "m");
     g.size(t("소화 배관 100A", "Fire pipe 100A"), "19.5 − 0.5 m", 19.0, q("pipe:100"), "m");
-    g.size(t("배관 중량", "Pipe weight"), "37.5×5.31 + 19×12.2 kg/m", 430.93, total(&p, &j, Sched::Pipes, 4), "kg");
+    g.size(t("배관 중량", "Pipe weight"), "(37.5×3.65×56.85 + 19×4.5×109.8) × 0.02466", 423.39, total(&p, &j, Sched::Pipes, 4), "kg");
     g.count(t("스프링클러 헤드", "Sprinkler heads"), t("3 m 간격 7개", "7 at 3 m"), 7, n("sprinkler"));
     g.size(t("케이블 트레이 300x100", "Cable tray 300x100"), "18.5 − 1.5 m", 17.0, q("tray:300x100"), "m");
     g.count(t("조명 1200×300", "Lights 1200×300"), "5 × 2 + 4", 14, n("light:1200x300"));
@@ -1376,6 +1377,23 @@ const RECORD: (&str, &str) = (
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// scoring-17: the built-in drawings with no run record: the garage's 6 m vehicle
+    /// entrance (a gap between walls on one line) is information, not an open room.
+    #[test]
+    fn example_drawings_have_no_architecture_faults() {
+        for name in ["office-plan.dxf", "parking-sprinkler.dxf"] {
+            let p = build_all(&drawing(name).unwrap(), name);
+            let card = crate::bimcheck::evaluate_bim_gates(&p, &crate::bimcheck::BimCheckConfig::default());
+            let arch: Vec<String> = card.defects.iter().filter(|d| d.check == "ARCH_GEOM" && d.severity != crate::bimcheck::DefectSeverity::Info).map(|d| format!("{} {}", d.code, d.message)).collect();
+            assert!(arch.is_empty(), "{name}: {arch:?}");
+            assert_eq!(card.checks.iter().find(|c| c.code == "ARCH_GEOM").unwrap().ratio, 1.0, "{name}");
+            if name.starts_with("parking") {
+                let d = card.defects.iter().find(|d| d.code == "ARCH_DOORWAY").expect("doorway");
+                assert!(d.message.contains("6000 mm"), "{}", d.message);
+            }
+        }
+    }
 
     #[test]
     fn every_example_measures_right() {

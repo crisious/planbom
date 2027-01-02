@@ -498,6 +498,8 @@ impl CategoryDelta {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RevisionDiffReport {
+    #[serde(default)]
+    pub basis:Vec<String>,
     pub old_name: String,
     pub new_name: String,
     pub added: usize,
@@ -540,8 +542,10 @@ fn element_sig(e: &Element) -> String {
         Kind::Pipe { a, b, dia, z, sys } => {
             format!("Pipe:{sys:?}:{:.0},{:.0}-{:.0},{:.0}:D{dia:.0}@{z:.0}", a.x, a.y, b.x, b.y)
         }
-        Kind::Tray { a, b, w, h, z } => {
-            format!("Tray:{:.0},{:.0}-{:.0},{:.0}:{w:.0}x{h:.0}@{z:.0}", a.x, a.y, b.x, b.y)
+        Kind::Tray { a, b, w, h, z, sys } => {
+            // 4C W2: a power tray keeps its old signature
+            let s = if sys.is_power() { String::new() } else { format!(":{sys:?}") };
+            format!("Tray{s}:{:.0},{:.0}-{:.0},{:.0}:{w:.0}x{h:.0}@{z:.0}", a.x, a.y, b.x, b.y)
         }
         Kind::Terminal { p, size, flow, z, sys } => {
             format!("Terminal:{sys:?}:{:.0},{:.0}:{size:.0}:{flow:.0}@{z:.0}", p.x, p.y)
@@ -607,11 +611,13 @@ fn elements_equal(a: &Element, b: &Element) -> Option<String> {
             }
         }
         (
-            Kind::Tray { a: a1, b: b1, w: w1, h: h1, z: z1 },
-            Kind::Tray { a: a2, b: b2, w: w2, h: h2, z: z2 },
+            Kind::Tray { a: a1, b: b1, w: w1, h: h1, z: z1, sys: s1 },
+            Kind::Tray { a: a2, b: b2, w: w2, h: h2, z: z2, sys: s2 },
         ) => {
-            if p2_eq(*a1, *a2) && p2_eq(*b1, *b2) && approx_eq(*w1, *w2) && approx_eq(*h1, *h2) && approx_eq(*z1, *z2) {
+            if p2_eq(*a1, *a2) && p2_eq(*b1, *b2) && approx_eq(*w1, *w2) && approx_eq(*h1, *h2) && approx_eq(*z1, *z2) && s1 == s2 {
                 None
+            } else if s1 != s2 {
+                Some(format!("트레이 {} -> {}, {:.0}x{:.0} -> {:.0}x{:.0}", s1.name(), s2.name(), w1, h1, w2, h2))
             } else {
                 Some(format!("트레이 {:.0}x{:.0} -> {:.0}x{:.0}", w1, h1, w2, h2))
             }
@@ -822,7 +828,9 @@ pub fn compare_projects(old_proj: &Project, new_proj: &Project) -> RevisionDiffR
     let old_sm = autoroute::sheet_metal_summary(old_proj);
     let new_sm = autoroute::sheet_metal_summary(new_proj);
 
+    let examples=|p:&Project|p.elements.iter().filter_map(schedule::price_key).filter(|key|p.example_prices.contains(key)||(!p.prices.contains_key(key)&&schedule::example_price(key).is_some())).count();
     RevisionDiffReport {
+        basis: vec![format!("예시 단가 사용 요소 행 변경 전 {}개, 변경 후 {}개",examples(old_proj),examples(new_proj))],
         old_name: old_proj.name.clone(),
         new_name: new_proj.name.clone(),
         added,
@@ -851,6 +859,8 @@ pub struct TradeVeDelta {
 /// VE revision comparison report with element IDs for 3D viewport highlighting and KRW cost deltas.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RevisionVeReport {
+    #[serde(default)]
+    pub basis: Vec<String>,
     pub added_count: usize,
     pub removed_count: usize,
     pub modified_count: usize,
@@ -934,7 +944,11 @@ pub fn compare_projects_ve(old_proj: &Project, new_proj: &Project) -> RevisionVe
         })
         .collect();
 
+    let mut basis = diff.basis;
+    basis.push(format!("위 수량표 단가와 별도로 VE 공사비는 견적의 내장 예시 단가를 적용 (변경 전 {}행, 변경 후 {}행). 모델 단가표를 반영하지 않음.", old_est.lines.len(),new_est.lines.len()));
+    basis.extend(new_est.basis);
     RevisionVeReport {
+        basis,
         added_count: added_ids.len(),
         removed_count: removed_ids.len(),
         modified_count: modified_ids.len(),
@@ -954,6 +968,8 @@ pub fn compare_projects_ve(old_proj: &Project, new_proj: &Project) -> RevisionVe
 pub fn format_revision_ve_markdown(report: &RevisionVeReport) -> String {
     let mut out = String::new();
     out.push_str("# 리비전 VE 공사비 증감 보고서\n\n");
+    for line in &report.basis { out.push_str(&format!("- {line}\n")); }
+    out.push('\n');
     out.push_str(&format!(
         "- 추가: {}개 / 삭제: {}개 / 변경: {}개 (3D 강조 대상: {}개)\n",
         report.added_count,
@@ -991,6 +1007,7 @@ pub fn export_revision_diff_csv(rep: &RevisionDiffReport) -> String {
         esc(&rep.old_name),
         esc(&rep.new_name)
     ));
+    out.push_str(&format!("계산 근거,{},,,,\n",esc(&rep.basis.join(" / "))));
     out.push_str(&format!(
         "요약,덕트 판금 중량(kg),{:.2},{:.2},{:+.2},\n",
         rep.old_sheet_metal_kg,

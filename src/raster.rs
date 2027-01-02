@@ -37,6 +37,9 @@ pub struct Batch<'a> {
     pub base: u32,
     /// Heights that are drawn of the building and of the services in it
     pub slices: [Slice; 2],
+    /// The section box (world mm, low and high corner): pieces across it are cut open on
+    /// all six sides and closed where they face the viewer. None: only the heights above.
+    pub clip: Option<([f32; 3], [f32; 3])>,
 }
 
 /// A view without perspective.
@@ -141,7 +144,49 @@ struct Job {
     y1: i32,
     way: Way,
     cut: Option<Cut>,
+    /// Cut by the section box (then `cut` is None)
+    six: Option<Six>,
 }
+
+/// Where a piece is cut by the section box, in mm from the batch's origin; the lids of the
+/// sides that face the viewer (at most three).
+#[derive(Clone, Copy)]
+struct Six {
+    lo: [f32; 3],
+    hi: [f32; 3],
+    lids: [Option<Lid6>; 3],
+}
+
+/// A lid on one side of the section box. The point of the lid seen at a sample, and its
+/// nearness, are linear in the sample's column and row (centres).
+#[derive(Clone, Copy)]
+struct Lid6 {
+    axis: usize,
+    at: f32,
+    /// 1 when the part below `at` stays, -1 when the part above it stays
+    keep: f32,
+    z: [f32; 3],
+    p: [[f32; 3]; 3],
+}
+
+impl Lid6 {
+    #[inline(always)]
+    fn near(&self, x: f32, y: f32) -> f32 {
+        self.z[0] + self.z[1] * x + self.z[2] * y
+    }
+    /// Is the point of the lid at a sample inside the other sides of the box?
+    #[inline(always)]
+    fn inside(&self, x: f32, y: f32, six: &Six) -> bool {
+        (0..3).all(|a| {
+            if a == self.axis {
+                return true;
+            }
+            let v = self.p[0][a] + self.p[1][a] * x + self.p[2][a] * y;
+            v >= six.lo[a] - 0.01 && v <= six.hi[a] + 0.01
+        })
+    }
+}
+
 
 /// Where a piece is cut open, as heights from the batch's origin.
 #[derive(Clone, Copy)]
@@ -336,6 +381,12 @@ fn runs(width: i32, rows: (i32, i32), v: [&Vx; 3], smooth: bool, mut f: impl FnM
     }
 }
 
+/// 5B-1 (review, must 2): two surfaces nearer than this (mm) are at the same place, as the
+/// faces of two walls that meet; the one drawn first keeps the sample. Without it the
+/// rounding of the two decided sample by sample, in a pattern of dots. A surface really in
+/// front (a pipe on a wall, a plate 1 mm thick) is farther than this from the other.
+pub(crate) const SAME_DEPTH_MM: f32 = 0.2;
+
 impl Band<'_> {
     #[inline(always)]
     fn tri(&mut self, v: [&Vx; 3], ink: Ink) {
@@ -347,7 +398,7 @@ impl Band<'_> {
             for (k, ((d, w), n)) in d.iter_mut().zip(w).zip(n).enumerate() {
                 let k = k as f32;
                 let z = r.z + k * r.dz;
-                if z > *d {
+                if z > *d + SAME_DEPTH_MM {
                     *d = z;
                     *w = ink.draw;
                     *n = if smooth { pack(r.a + k * r.da, r.b + k * r.db) | ink.flags } else { flat };
@@ -446,6 +497,8 @@ struct Scratch {
     solid: Vec<u8>,
     /// Where the surfaces of a cut piece meet the cut
     seam: Vec<[Vx; 2]>,
+    /// Corners in mm from the batch's origin (pieces cut by the section box)
+    w: Vec<[f32; 3]>,
 }
 
 /// Turn the lights of a triangle to the side that is seen. True when it shows its back.
@@ -499,13 +552,86 @@ fn piece(j: &Job, bt: &Batch, shot: &Shot, s: &mut Scratch, bd: &mut Band, put: 
         let k = if long(0) >= long(1) && long(0) >= long(2) { 0 } else if long(1) >= long(2) { 1 } else { 2 };
         let d = [j.a[0][k] * half(k), j.a[1][k] * half(k), j.a[2][k] * half(k)];
         let (p, q) = (Vx { x: m.x - d[0], y: m.y - d[1], z: m.z - d[2], ..m }, Vx { x: m.x + d[0], y: m.y + d[1], z: m.z + d[2], ..m });
-        bd.line(&p, &q, light, j.draw);
+        let Some(sx) = j.six else {
+            bd.line(&p, &q, light, j.draw);
+            return;
+        };
+        // the part of it inside the section box
+        let world = |t: f32| {
+            let mut r = c;
+            r[k] += (2.0 * t - 1.0) * half(k);
+            [0, 1, 2].map(|a| part.m[0][a] * r[0] + part.m[1][a] * r[1] + part.m[2][a] * r[2] + part.t[a])
+        };
+        let Some((t0, t1)) = seg_in_box(world(0.0), world(1.0), &sx) else { return };
+        let at = |t: f32| Vx { x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t, z: p.z + (q.z - p.z) * t, ..p };
+        bd.line(&at(t0), &at(t1), light, j.draw);
         return;
     }
     let (pos, nrm, idx) = (bt.geos.verts(rec), bt.geos.normals(rec), bt.geos.index(rec));
     s.v.clear();
     s.v.extend(pos.iter().zip(nrm).map(|(p, n)| pl.at(p, n)));
     let height = |p: &[f32; 3]| part.m[0][2] * p[0] + part.m[1][2] * p[1] + part.m[2][2] * p[2] + part.t[2];
+    if let Some(sx) = j.six {
+        let world = |p: &[f32; 3]| [0, 1, 2].map(|a| part.m[0][a] * p[0] + part.m[1][a] * p[1] + part.m[2][a] * p[2] + part.t[a]);
+        s.w.clear();
+        s.w.extend(pos.iter().map(world));
+        let inside = |q: &[f32; 3]| (0..3).all(|a| q[a] >= sx.lo[a] && q[a] <= sx.hi[a]);
+        match j.way {
+            Way::Mesh => {
+                for t in idx.chunks_exact(3) {
+                    let k = [t[0] as usize, t[1] as usize, t[2] as usize];
+                    if k.iter().any(|k| *k >= s.v.len()) {
+                        continue;
+                    }
+                    let w = [s.w[k[0]], s.w[k[1]], s.w[k[2]]];
+                    let (mut out, mut all_in) = (false, true);
+                    for a in 0..3 {
+                        let (least, most) = (w[0][a].min(w[1][a]).min(w[2][a]), w[0][a].max(w[1][a]).max(w[2][a]));
+                        out |= most <= sx.lo[a] || least >= sx.hi[a];
+                        all_in &= least >= sx.lo[a] && most <= sx.hi[a];
+                    }
+                    if out {
+                        continue;
+                    }
+                    let mut c = [s.v[k[0]], s.v[k[1]], s.v[k[2]]];
+                    face(&mut c, shot);
+                    let ink = Ink { draw: j.draw, flags: 0 };
+                    if all_in {
+                        put(bd, [&c[0], &c[1], &c[2]], ink);
+                        continue;
+                    }
+                    let mut poly = [(Vx::default(), [0f32; 3]); 10];
+                    let n = clip6(&c, &w, &sx, &mut poly);
+                    for i in 2..n {
+                        put(bd, [&poly[0].0, &poly[i - 1].0, &poly[i].0], ink);
+                    }
+                }
+                for lid in sx.lids.iter().flatten() {
+                    close6(lid, &sx, idx, s, bd, j.draw, shot);
+                }
+            }
+            Way::Lines => {
+                let light = pack(shot.eye.dir.dot(L1), shot.eye.dir.dot(L2));
+                for t in idx.chunks_exact(2) {
+                    let (a, b) = (t[0] as usize, t[1] as usize);
+                    let (Some(p), Some(q)) = (s.v.get(a), s.v.get(b)) else { continue };
+                    // the part of the line inside the box
+                    let Some((t0, t1)) = seg_in_box(s.w[a], s.w[b], &sx) else { continue };
+                    let at = |t: f32| Vx { x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t, z: p.z + (q.z - p.z) * t + near, ..*p };
+                    bd.line(&at(t0), &at(t1), light, j.draw);
+                }
+            }
+            _ => {
+                let light = pack(shot.eye.dir.dot(L1), shot.eye.dir.dot(L2));
+                for (v, w) in s.v.iter().zip(&s.w) {
+                    if inside(w) {
+                        bd.dot(v.x, v.y, v.z + near, light, j.draw);
+                    }
+                }
+            }
+        }
+        return;
+    }
     match j.way {
         Way::Mesh => {
             let v = &s.v;
@@ -541,7 +667,7 @@ fn piece(j: &Job, bt: &Batch, shot: &Shot, s: &mut Scratch, bd: &mut Band, put: 
                     put(bd, [&c[0], &c[1], &c[2]], ink);
                     continue;
                 }
-                let mut poly = [(Vx::default(), 0.0f32); 8];
+                let mut poly = [(Vx::default(), 0.0f32); 10];
                 let n = clip(&c, &z, &[(lo, 1.0), (hi, -1.0)], &mut poly);
                 for i in 2..n {
                     put(bd, [&poly[0].0, &poly[i - 1].0, &poly[i].0], ink);
@@ -575,11 +701,29 @@ fn piece(j: &Job, bt: &Batch, shot: &Shot, s: &mut Scratch, bd: &mut Band, put: 
     }
 }
 
+/// The part t0..t1 (of 0..1) of the line wa..wb inside the box, if any.
+fn seg_in_box(wa: [f32; 3], wb: [f32; 3], sx: &Six) -> Option<(f32, f32)> {
+    let (mut t0, mut t1) = (0.0f32, 1.0f32);
+    for ax in 0..3 {
+        let d = wb[ax] - wa[ax];
+        if d.abs() < 1e-9 {
+            if wa[ax] < sx.lo[ax] || wa[ax] > sx.hi[ax] {
+                return None;
+            }
+            continue;
+        }
+        let (u, v) = ((sx.lo[ax] - wa[ax]) / d, (sx.hi[ax] - wa[ax]) / d);
+        t0 = t0.max(u.min(v));
+        t1 = t1.min(u.max(v));
+    }
+    (t0 < t1).then_some((t0, t1))
+}
+
 /// Close a piece that is cut open. A sample is inside the solid when an odd number of its
 /// surfaces lies behind the cut; where the solid is thinner than a sample, or only a sheet,
 /// the line of the cut is drawn instead.
 fn close(lid: &Lid, idx: &[u32], s: &mut Scratch, bd: &mut Band, draw: u32, shot: &Shot) {
-    let Scratch { v, z, solid, seam } = s;
+    let Scratch { v, z, solid, seam, .. } = s;
     let (w, rows) = (bd.w, (bd.y0, bd.y1));
     solid.resize(bd.depth.len(), 0);
     seam.clear();
@@ -605,12 +749,13 @@ fn close(lid: &Lid, idx: &[u32], s: &mut Scratch, bd: &mut Band, draw: u32, shot
             count(&c[0], &c[1], &c[2]);
             continue;
         }
-        let mut poly = [(Vx::default(), 0.0f32); 8];
+        let mut poly = [(Vx::default(), 0.0f32); 10];
         let n = clip(&c, &d, &[(0.0, 1.0)], &mut poly);
         for i in 2..n {
             count(&poly[0].0, &poly[i - 1].0, &poly[i].0);
         }
         // the two corners on the cut are next to each other
+
         if let Some(i) = (0..n).find(|i| poly[*i].1 == 0.0 && poly[(i + 1) % n].1 == 0.0) {
             seam.push([poly[i].0, poly[(i + 1) % n].0]);
         }
@@ -655,9 +800,145 @@ fn close(lid: &Lid, idx: &[u32], s: &mut Scratch, bd: &mut Band, draw: u32, shot
     }
 }
 
+/// Close a piece cut by the section box on one side that faces the viewer, as `close` does
+/// for a height: the samples where an odd number of its surfaces lies behind the cut, as far
+/// as the lid there is inside the other sides of the box.
+fn close6(lid: &Lid6, sx: &Six, idx: &[u32], s: &mut Scratch, bd: &mut Band, draw: u32, shot: &Shot) {
+    let Scratch { v, solid, seam, w: wv, .. } = s;
+    let (w, rows) = (bd.w, (bd.y0, bd.y1));
+    solid.resize(bd.depth.len(), 0);
+    seam.clear();
+    let (mut left, mut right, mut top, mut end) = (w as usize, 0, usize::MAX, 0);
+    let mut count = |p: &Vx, q: &Vx, r: &Vx| {
+        runs(w, rows, [p, q, r], false, |r| {
+            solid[r.row + r.from..r.row + r.to].iter_mut().for_each(|s| *s ^= 1);
+            (left, right) = (left.min(r.from), right.max(r.to));
+            (top, end) = (top.min(r.row), end.max(r.row + w as usize));
+        });
+    };
+    for t in idx.chunks_exact(3) {
+        let k = [t[0] as usize, t[1] as usize, t[2] as usize];
+        if k.iter().any(|k| *k >= v.len()) {
+            continue;
+        }
+        let d = k.map(|k| (lid.at - wv[k][lid.axis]) * lid.keep);
+        if d[0] < 0.0 && d[1] < 0.0 && d[2] < 0.0 {
+            continue;
+        }
+        let c = k.map(|k| v[k]);
+        if d[0] >= 0.0 && d[1] >= 0.0 && d[2] >= 0.0 {
+            count(&c[0], &c[1], &c[2]);
+            continue;
+        }
+        let mut poly = [(Vx::default(), 0.0f32); 10];
+        let n = clip(&c, &d, &[(0.0, 1.0)], &mut poly);
+        for i in 2..n {
+            count(&poly[0].0, &poly[i - 1].0, &poly[i].0);
+        }
+        if let Some(i) = (0..n).find(|i| poly[*i].1 == 0.0 && poly[(i + 1) % n].1 == 0.0) {
+            seam.push([poly[i].0, poly[(i + 1) % n].0]);
+        }
+    }
+    let la = [L1.x, L1.y, L1.z][lid.axis] * lid.keep;
+    let lb = [L2.x, L2.y, L2.z][lid.axis] * lid.keep;
+    let light = pack(la, lb) | CUT;
+    let wide = w as usize;
+    for at in (top.min(end)..end).step_by(wide) {
+        let y = (at / wide) as f32 + bd.y0 as f32 + 0.5;
+        for i in at + left..at + right.max(left) {
+            if solid[i] == 0 {
+                continue;
+            }
+            let x = (i - at) as f32 + 0.5;
+            let z = lid.near(x, y);
+            if z > bd.depth[i] && lid.inside(x, y, sx) {
+                bd.depth[i] = z;
+                bd.draw[i] = draw;
+                bd.light[i] = light;
+            }
+        }
+    }
+    for [p, q] in seam.iter() {
+        walk(w, rows, p, q, |x, y, _| {
+            let (x, y) = (x.floor() as i32, y.floor() as i32 - rows.0);
+            if x < 0 || x >= w || y < 0 || y >= rows.1 - rows.0 {
+                return;
+            }
+            let i = (y * w + x) as usize;
+            let there = |ok: bool, i: usize| ok && solid[i] != 0;
+            if solid[i] != 0 || there(x > 0, i.wrapping_sub(1)) || there(x + 1 < w, i + 1) || there(y > 0, i.wrapping_sub(wide)) || there(y + 1 < rows.1 - rows.0, i + wide) {
+                return;
+            }
+            let (fx, fy) = (x as f32 + 0.5, (y + rows.0) as f32 + 0.5);
+            if !lid.inside(fx, fy, sx) {
+                return;
+            }
+            let z = lid.near(fx, fy);
+            for i in [i, i + 1, i + wide, i + wide + 1].into_iter().take(if shot.ss > 1 { 4 } else { 1 }) {
+                if i < bd.depth.len() && z > bd.depth[i] {
+                    bd.depth[i] = z;
+                    bd.draw[i] = draw;
+                    bd.light[i] = light;
+                }
+            }
+        });
+    }
+    for at in (top.min(end)..end).step_by(wide) {
+        solid[at + left..at + right.max(left)].fill(0);
+    }
+}
+
+/// The part of a triangle inside the section box. A triangle cut by n sides of a box has at
+/// most 3 + n corners: 9 for all six.
+fn clip6(c: &[Vx; 3], w: &[[f32; 3]; 3], sx: &Six, out: &mut [(Vx, [f32; 3]); 10]) -> usize {
+    let mut buf = [(Vx::default(), [0f32; 3]); 10];
+    let mut n = 3;
+    for k in 0..3 {
+        out[k] = (c[k], w[k]);
+    }
+    for ax in 0..3 {
+        for (limit, sign) in [(sx.lo[ax], 1.0f32), (sx.hi[ax], -1.0)] {
+            if out[..n].iter().all(|p| (p.1[ax] - limit) * sign >= 0.0) {
+                continue;
+            }
+            buf[..n].copy_from_slice(&out[..n]);
+            let mut m = 0;
+            for i in 0..n {
+                let (p, q) = (buf[i], buf[(i + 1) % n]);
+                let (dp, dq) = ((p.1[ax] - limit) * sign, (q.1[ax] - limit) * sign);
+                if dp >= 0.0 {
+                    debug_assert!(m < 10, "a triangle cut by a box has at most 9 corners");
+                    if m < 10 {
+                        out[m] = p;
+                        m += 1;
+                    }
+                }
+                if (dp >= 0.0) != (dq >= 0.0) {
+                    // always from the same side, so that neighbours get the same point
+                    let ((a, da), (b, db)) = if dp < dq { ((p, dp), (q, dq)) } else { ((q, dq), (p, dp)) };
+                    let t = da / (da - db);
+                    let f = |x: f32, y: f32| x + (y - x) * t;
+                    let mut wq = [f(a.1[0], b.1[0]), f(a.1[1], b.1[1]), f(a.1[2], b.1[2])];
+                    wq[ax] = limit;
+                    debug_assert!(m < 10, "a triangle cut by a box has at most 9 corners");
+                    if m < 10 {
+                        out[m] = (Vx { x: f(a.0.x, b.0.x), y: f(a.0.y, b.0.y), z: f(a.0.z, b.0.z), a: f(a.0.a, b.0.a), b: f(a.0.b, b.0.b), e: f(a.0.e, b.0.e) }, wq);
+                        m += 1;
+                    }
+                }
+            }
+            n = m;
+            if n < 3 {
+                return 0;
+            }
+        }
+    }
+    n
+}
+
 /// The part of a triangle on the right side of some heights.
-fn clip(c: &[Vx; 3], z: &[f32; 3], limits: &[(f32, f32)], out: &mut [(Vx, f32); 8]) -> usize {
-    let mut buf = [(Vx::default(), 0.0f32); 8];
+fn clip(c: &[Vx; 3], z: &[f32; 3], limits: &[(f32, f32)], out: &mut [(Vx, f32); 10]) -> usize {
+    let mut buf = [(Vx::default(), 0.0f32); 10];
     let mut n = 3;
     for k in 0..3 {
         out[k] = (c[k], z[k]);
@@ -668,11 +949,12 @@ fn clip(c: &[Vx; 3], z: &[f32; 3], limits: &[(f32, f32)], out: &mut [(Vx, f32); 
         for i in 0..n {
             let (p, q) = (buf[i], buf[(i + 1) % n]);
             let (dp, dq) = ((p.1 - limit) * sign, (q.1 - limit) * sign);
-            if dp >= 0.0 && m < 8 {
+            debug_assert!(m < 10 || dp < 0.0, "corners lost in clip");
+            if dp >= 0.0 && m < 10 {
                 out[m] = p;
                 m += 1;
             }
-            if (dp >= 0.0) != (dq >= 0.0) && m < 8 {
+            if (dp >= 0.0) != (dq >= 0.0) && m < 10 {
                 // always from the same side, so that neighbours get the same point
                 let ((a, da), (b, db)) = if dp < dq { ((p.0, dp), (q.0, dq)) } else { ((q.0, dq), (p.0, dp)) };
                 let t = da / (da - db);
@@ -805,7 +1087,8 @@ impl Frame {
             for j in list {
                 let j = &jobs[*j as usize];
                 if j.way == Way::Face {
-                    let (v, ink) = (&flat[j.part as usize], Ink { draw: j.draw, flags: 0 });
+                    let (v, flags) = &flat[j.part as usize];
+                    let ink = Ink { draw: j.draw, flags: *flags };
                     for k in 2..v.len() {
                         bd.tri([&v[0], &v[k - 1], &v[k]], ink);
                     }
@@ -853,9 +1136,9 @@ impl Frame {
                 for j in list {
                     let j = &clear[*j as usize];
                     if j.way == Way::Face {
-                        let v = &flat[j.part as usize];
+                        let (v, flags) = &flat[j.part as usize];
                         for k in 2..v.len() {
-                            glass(&mut bd, [&v[0], &v[k - 1], &v[k]], Ink { draw: j.draw, flags: 0 });
+                            glass(&mut bd, [&v[0], &v[k - 1], &v[k]], Ink { draw: j.draw, flags: *flags });
                         }
                         continue;
                     }
@@ -909,9 +1192,53 @@ impl Frame {
             if size < shot.least {
                 continue;
             }
+            // the section box, with the heights in it
+            let mut six = None;
+            let mut mid_at = [0f32; 3];
+            if let Some((blo, bhi)) = b.clip {
+                let (wl, wh) = ([blo[0], blo[1], blo[2].max(sl.lo)], [bhi[0], bhi[1], bhi[2].min(sl.hi)]);
+                let lo: [f32; 3] = [0, 1, 2].map(|a| (wl[a] as f64 - b.org[a]) as f32);
+                let hi: [f32; 3] = [0, 1, 2].map(|a| (wh[a] as f64 - b.org[a]) as f32);
+                let (mut outside, mut across) = (false, false);
+                let mut ends = [(false, false); 3];
+                for ax in 0..3 {
+                    let cc = p.m[0][ax] * c[0] + p.m[1][ax] * c[1] + p.m[2][ax] * c[2] + p.t[ax];
+                    let ee = (p.m[0][ax] * s[0]).abs() + (p.m[1][ax] * s[1]).abs() + (p.m[2][ax] * s[2]).abs();
+                    mid_at[ax] = cc;
+                    outside |= cc + ee <= lo[ax] || cc - ee >= hi[ax];
+                    ends[ax] = (cc - ee < lo[ax], cc + ee > hi[ax]);
+                    across |= ends[ax].0 || ends[ax].1;
+                }
+                if outside {
+                    continue;
+                }
+                if across {
+                    let mut lids = [None; 3];
+                    let kk = k as f64;
+                    for (ax, lid) in lids.iter_mut().enumerate() {
+                        let (dr, ur, rr) = (arr(e.dir)[ax] as f64, arr(e.up)[ax] as f64, arr(e.right)[ax] as f64);
+                        // the side that faces the viewer: high when the view looks from above it
+                        let (side, keep) = if dr > 0.0 { (ends[ax].1, 1.0) } else { (ends[ax].0, -1.0) };
+                        if !side || dr.abs() <= 0.01 {
+                            continue;
+                        }
+                        let at = if keep > 0.0 { hi[ax] } else { lo[ax] };
+                        let aw = at as f64 + b.org[ax];
+                        let tgt = [e.target.x as f64, e.target.y as f64, e.target.z as f64];
+                        let cst = (aw - tgt[ax] + rr * mid[0] / kk - ur * mid[1] / kk) / dr;
+                        let (bx, by) = (-rr / kk / dr, ur / kk / dr);
+                        let (rv, uv, dv) = (arr(e.right), arr(e.up), arr(e.dir));
+                        let p0: [f32; 3] = [0, 1, 2].map(|q| (tgt[q] - b.org[q] - rv[q] as f64 * mid[0] / kk + uv[q] as f64 * mid[1] / kk + dv[q] as f64 * cst) as f32);
+                        let px: [f32; 3] = [0, 1, 2].map(|q| (rv[q] as f64 / kk + dv[q] as f64 * bx) as f32);
+                        let py: [f32; 3] = [0, 1, 2].map(|q| (-uv[q] as f64 / kk + dv[q] as f64 * by) as f32);
+                        *lid = Some(Lid6 { axis: ax, at, keep, z: [(cst + sl.lift as f64) as f32, bx as f32, by as f32], p: [p0, px, py] });
+                    }
+                    six = Some(Six { lo, hi, lids });
+                }
+            }
             // heights
             let mut cut = None;
-            if sl.lo > f32::MIN || sl.hi < f32::MAX {
+            if b.clip.is_none() && (sl.lo > f32::MIN || sl.hi < f32::MAX) {
                 let mz = p.m[0][2] * c[0] + p.m[1][2] * c[1] + p.m[2][2] * c[2] + p.t[2];
                 let ez = (p.m[0][2] * s[0]).abs() + (p.m[1][2] * s[1]).abs() + (p.m[2][2] * s[2]).abs();
                 let (lo, hi) = ((sl.lo as f64 - b.org[2]) as f32, (sl.hi as f64 - b.org[2]) as f32);
@@ -945,6 +1272,28 @@ impl Frame {
                 }
                 let long = l[0].max(l[1]).max(l[2]);
                 let second = if long == l[0] { l[1].max(l[2]) } else if long == l[1] { l[0].max(l[2]) } else { l[0].max(l[1]) };
+                if let Some(sx) = six.filter(|_| second < 1.0) {
+                    if long < 1.0 {
+                        // a piece smaller than a sample is in or out by its middle
+                        if (0..3).any(|ax| mid_at[ax] < sx.lo[ax] || mid_at[ax] > sx.hi[ax]) {
+                            continue;
+                        }
+                        six = None;
+                    } else {
+                        // 5B-1 (review, must 3): a thin one is drawn as a line, and the line
+                        // is cut where it leaves the box
+                        way = Way::Stick;
+                        reach += 1.0;
+                    }
+                }
+            }
+            if way == Way::Mesh && cut.is_none() && six.is_none() {
+                let mut l = [0f32; 3];
+                for k in 0..3 {
+                    l[k] = 2.0 * (a[0][k] * s[k]).hypot(a[1][k] * s[k]);
+                }
+                let long = l[0].max(l[1]).max(l[2]);
+                let second = if long == l[0] { l[1].max(l[2]) } else if long == l[1] { l[0].max(l[2]) } else { l[0].max(l[1]) };
                 if long < 1.0 {
                     way = Way::Dot;
                 } else if second < 1.0 {
@@ -963,23 +1312,32 @@ impl Frame {
                 y1: (my + reach + 2.0).min(h) as i32,
                 way,
                 cut,
+                six,
             };
             if p.rgba[3] < 250 && way == Way::Mesh && shot.style != Style::Plan {
-                clear.push(Job { cut: cut.map(|c| Cut { lid: None, ..c }), ..job });
+                clear.push(Job { cut: cut.map(|c| Cut { lid: None, ..c }), six: six.map(|s| Six { lids: [None; 3], ..s }), ..job });
             } else {
                 jobs.push(job);
             }
         }
     }
 
-    /// The faces of the program's own things as polygons in the picture.
-    fn faces(&mut self, faces: &[Face], shot: &Shot, jobs: &mut Vec<Job>, clear: &mut Vec<Job>) -> Vec<Vec<Vx>> {
+    /// The faces of the program's own things as polygons in the picture, with the flags of
+    /// their samples (a lid of the section box is drawn like a cut).
+    fn faces(&mut self, faces: &[Face], shot: &Shot, jobs: &mut Vec<Job>, clear: &mut Vec<Job>) -> Vec<(Vec<Vx>, u32)> {
         let e = &shot.eye;
         let k = e.scale * shot.ss as f32;
         let (w, h) = (self.w as f32, self.h as f32);
         let mid = [shot.mid[0] * shot.ss as f32, shot.mid[1] * shot.ss as f32];
         let mut out = vec![];
+        // the pieces of one lid are one thing: no lines between them
+        let mut lid: Option<(u32, V3, u32)> = None;
         for (i, f) in faces.iter().enumerate() {
+            let me = match lid {
+                Some((s, n, first)) if f.cut && f.solid == s && f.n == n => first,
+                _ => i as u32,
+            };
+            lid = f.cut.then_some((f.solid, f.n, me));
             if f.n.dot(e.dir) <= 1e-4 || f.pts.len() < 3 {
                 continue;
             }
@@ -1001,7 +1359,8 @@ impl Frame {
                 continue;
             }
             let rgb = |c: Color32| [c.r(), c.g(), c.b()];
-            self.draws.push(drawn(FACES + i as u32, rgb(f.color), f.alpha, Some(rgb(f.edge)), BUILDING));
+            self.draws.push(drawn(FACES + me, rgb(f.color), f.alpha, Some(rgb(f.edge)), BUILDING));
+
             let z = v.iter().map(|c| c.z).sum::<f32>() / v.len() as f32;
             let job = Job {
                 batch: 0,
@@ -1013,9 +1372,12 @@ impl Frame {
                 y1: (hi[1] + 2.0).min(h) as i32,
                 way: Way::Face,
                 cut: None,
+                six: None,
             };
-            out.push(v);
+
+            out.push((v, if f.cut { CUT } else { 0 }));
             if f.alpha < 255 { clear.push(job) } else { jobs.push(job) }
+
         }
         out
     }
@@ -1182,3 +1544,11 @@ fn colour_row(depth: &[f32], draw: &[u32], light: &[u32], draws: &[Drawn], w: us
         };
     }
 }
+
+#[cfg(test)]
+#[path = "raster_box_tests.rs"]
+mod box_tests;
+
+#[cfg(test)]
+#[path = "raster_fix_tests.rs"]
+mod fix_tests;

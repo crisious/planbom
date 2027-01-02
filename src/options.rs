@@ -56,7 +56,7 @@ impl App {
             self.aibom.remember,
             self.aibom.model.clone(),
         );
-        self.aicli.ensure_detected(&self.settings.cli);
+        if self.settings.ai_enabled&&self.settings.ai_mode==crate::aicli::AiMode::LocalCli{self.aicli.ensure_detected(&self.settings.cli);}
         self.aicli.poll();
         let checked = !self.aibom.key.trim().is_empty() && self.settings.ai_verified == fingerprint(&self.aibom.key, &self.aibom.model);
         let verifying = self.aibom.verify.is_some();
@@ -109,17 +109,16 @@ impl App {
                         for kind in crate::aicli::CliKind::ALL {
                             let i = kind.index();
                             let st = &aicli.status[i];
-                            ui.checkbox(&mut settings.cli[i].enabled, kind.name());
+                            if ui.checkbox(&mut settings.cli[i].enabled, kind.name()).changed(){
+                                settings.cli[i].consent_version=0;
+                                settings.cli[i].projects.clear();
+                            }
                             ui.add(egui::TextEdit::singleline(&mut settings.cli[i].path).hint_text(t("자동 탐색", "auto-detect")).desired_width(210.0));
                             let status_txt = if aicli.probing[i] {
                                 t("확인 중...", "Checking...").to_string()
-                            } else if let Some(true) = st.ok {
-                                format!("✔ {}", st.version.as_deref().unwrap_or(t("연결됨", "OK")))
-                            } else if st.detected_path.is_some() {
-                                t("감지됨", "Found").to_string()
-                            } else {
-                                t("미감지", "Missing").to_string()
-                            };
+                            } else if let Some(version)=&st.version {
+                                format!("{} {}",version,st.message)
+                            } else { st.message.clone() };
                             let status_col = match st.ok {
                                 Some(true) => OK,
                                 Some(false) => BAD,
@@ -144,12 +143,8 @@ impl App {
                         #[cfg(not(target_arch = "wasm32"))]
                         {
                             if ui.button(t("MCP 설정 JSON 복사", "Copy MCP Config JSON")).clicked() {
-                                let exe = std::env::current_exe()
-                                    .map(|p| p.to_string_lossy().replace('\\', "\\\\"))
-                                    .unwrap_or_else(|_| "planbom".to_string());
-                                let json = format!(
-                                    "{{\n  \"mcpServers\": {{\n    \"planbom\": {{\n      \"command\": \"{exe}\",\n      \"args\": [\"--mcp\"]\n    }}\n  }}\n}}"
-                                );
+                                let exe=std::env::current_exe().unwrap_or_else(|_|"planbom".into());
+                                let json=serde_json::json!({"mcpServers":{"planbom":{"command":exe,"args":["--mcp"]}}}).to_string();
                                 ui.ctx().copy_text(json);
                                 mcp_copied = true;
                             }
@@ -160,12 +155,12 @@ impl App {
                     });
                 });
                 section(ui, t("AI BOM 초안 (선택 사항)", "AI BOM draft (optional)"), focus_ai, |ui| {
-                    let r = ui.checkbox(&mut settings.ai_enabled, t("AI(Anthropic Claude)로도 BOM 초안 쓰기", "Also write BOM drafts with AI (Anthropic Claude)"));
+                    let r = ui.checkbox(&mut settings.ai_enabled, t("AI 기능 켜기 (전송 전 확인)", "Enable AI features (confirm before sending)"));
                     marks.push(("opt_ai_on", r.rect));
                     if !settings.ai_enabled {
                         ui.label(RichText::new(t(
-                            "켜면 Claude가 도면 물량을 바탕으로 빠진 부자재와 단가를 더 꼼꼼히 채운 초안을 씁니다. Anthropic API 키가 필요하고, 사용 요금은 그 키의 계정에 청구됩니다.",
-                            "When on, Claude writes a more thorough draft of missing items and prices from the drawing's quantities. It needs an Anthropic API key; usage is billed to that key's account.",
+                            "규칙 초안은 외부 전송 없이 만듭니다. AI 요청은 선택한 제공자의 약관과 요금이 적용됩니다.",
+                            "Rule drafts stay local. The selected provider’s terms and fees apply to AI requests.",
                         )).color(theme::TEXT_DIM));
                         return;
                     }
@@ -215,8 +210,8 @@ impl App {
                         ui.label(RichText::new(t("키를 넣고 '설정 완료'를 누르면 AI 초안을 쓸 수 있습니다.", "Enter the key and press 'Finish setup' to use the AI draft.")).color(Color32::from_rgb(0x8A, 0x4B, 0x00)));
                     }
                     ui.label(RichText::new(t(
-                        "AI 초안을 쓸 때는 물량 요약(품목·규격·수량·단가·레벨 이름)만 Claude로 보냅니다. 프로젝트 이름, 도면 파일, 좌표는 보내지 않습니다. 키는 '이 컴퓨터에 키 저장'을 켰을 때만 이 컴퓨터의 설정 파일에 남습니다.",
-                        "The AI draft sends only a quantity summary (items, sizes, quantities, prices, level names) to Claude; not the project name, drawing files or coordinates. The key stays in this computer's settings file only with 'Keep the key on this computer' on.",
+                        "BOM 초안은 표시된 프로그램에 품목·규격·수량만 보냅니다. AI 수정은 좌표와 크기도 보냅니다. 키는 '이 컴퓨터에 키 저장'을 켰을 때만 이 컴퓨터의 설정 파일에 남습니다.",
+                        "The displayed BOM provider receives items, sizes and quantities. AI repairs also include coordinates and dimensions. The key stays in this computer's settings file only with 'Keep the key on this computer' on.",
                     )).small().color(theme::TEXT_DIM));
                 });
                 ui.horizontal(|ui| {

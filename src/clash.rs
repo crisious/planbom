@@ -100,6 +100,12 @@ pub struct Solid {
     pub air: Option<DuctSys>,
     /// Made from a linked model (the link's name)
     pub from: Option<String>,
+    /// A run's system (`service_key`): only pieces of one system join (2e 3.2)
+    pub sys: Option<String>,
+    /// A riser stub: it joins its system's pieces on the storeys next to its own
+    pub riser: bool,
+    /// What a piece of equipment is: which runs can be its own
+    pub equip: Option<EquipType>,
 }
 
 impl Solid {
@@ -116,47 +122,52 @@ impl Solid {
 
 /// The elements of the project that can clash; `skip` are hidden for now.
 pub fn own_solids(proj: &Project, skip: &BTreeSet<u64>) -> Vec<Solid> {
-    let mut out = vec![];
-    for e in &proj.elements {
-        let Some(group) = Group::of(e.cat()) else { continue };
-        if skip.contains(&e.id) {
-            continue;
+    proj.elements.iter().filter(|e| !skip.contains(&e.id)).filter_map(|e| own_solid(proj, e)).collect()
+}
+
+pub(crate) fn own_solid(proj: &Project, e: &crate::model::Element) -> Option<Solid> {
+    let group = Group::of(e.cat())?;
+    let elev = proj.levels.get(e.level).map_or(0.0, |l| l.elev);
+    let run = |a: &P2, b: &P2, w: f32| (band(*a, *b, w, 0.0, 0.0), Some((*a, *b, w * 0.5)));
+    let (foot, z, line, point, air) = match &e.kind {
+        Kind::Duct { a, b, w, h, z, sys } => {
+            let (f, l) = run(a, b, *w);
+            (f, (elev + z - h * 0.5, elev + z + h * 0.5), l, None, Some(*sys))
         }
-        let elev = proj.levels.get(e.level).map_or(0.0, |l| l.elev);
-        let run = |a: &P2, b: &P2, w: f32| (band(*a, *b, w, 0.0, 0.0), Some((*a, *b, w * 0.5)));
-        let (foot, z, line, point, air) = match &e.kind {
-            Kind::Duct { a, b, w, h, z, sys } => {
-                let (f, l) = run(a, b, *w);
-                (f, (elev + z - h * 0.5, elev + z + h * 0.5), l, None, Some(*sys))
-            }
-            Kind::Tray { a, b, w, h, z } => {
-                let (f, l) = run(a, b, *w);
-                (f, (elev + z - h * 0.5, elev + z + h * 0.5), l, None, None)
-            }
-            Kind::Pipe { a, b, dia, z, .. } => {
-                let (f, l) = run(a, b, *dia);
-                (f, (elev + z - dia * 0.5, elev + z + dia * 0.5), l, None, None)
-            }
-            Kind::Wall { a, b, t, h, .. } => {
-                let (f, l) = run(a, b, *t);
-                (f, (elev, elev + h), l, None, None)
-            }
-            Kind::Column { p, w, d, h } => (rect_corners(*p, *w, *d, 0.0), (elev, elev + h), None, None, None),
-            Kind::Equip { p, w, d, h, rot, et, .. } => (rect_corners(*p, *w, *d, *rot), (elev + et.base(), elev + et.base() + h), None, Some((*p, w.max(*d) * 0.5)), None),
-            Kind::Panel { p, w, d, h, rot, .. } => (rect_corners(*p, *w, *d, *rot), (elev + 200.0, elev + 200.0 + h), None, Some((*p, w.max(*d) * 0.5)), None),
-            Kind::Terminal { p, size, z, sys, .. } => (rect_corners(*p, *size, *size, 0.0), (elev + z, elev + z + 60.0), None, Some((*p, size * 0.75)), Some(*sys)),
-            Kind::Light { p, w, d, z, rot } => (rect_corners(*p, *w, *d, *rot), (elev + z - 70.0, elev + z), None, Some((*p, w.max(*d) * 0.5)), None),
-            Kind::Sprinkler { p, z } => (rect_corners(*p, 90.0, 90.0, 0.0), (elev + z, elev + z + 120.0), None, Some((*p, 150.0)), None),
-            _ => continue,
-        };
-        // a run of no length takes up no room
-        if line.is_some_and(|(a, b, _)| a.dist(b) < 1.0) {
-            continue;
+        Kind::Tray { a, b, w, h, z, .. } => {
+            let (f, l) = run(a, b, *w);
+            (f, (elev + z - h * 0.5, elev + z + h * 0.5), l, None, None)
         }
-        let from = e.note.strip_prefix("NWD ").and_then(|r| r.rsplit_once(" #").or_else(|| r.rsplit_once(" @"))).map(|(name, _)| name.to_string());
-        out.push(Solid { who: Who::Own(e.id), group, cat: Some(e.cat()), level: Some(e.level), foot, z, line, point, air, from });
+        // 2e 3.1: a pipe by its outer diameter
+        Kind::Pipe { a, b, dia, z, .. } => {
+            let od = crate::mepdim::steel_width(*dia);
+            let (f, l) = run(a, b, od);
+            (f, (elev + z - od * 0.5, elev + z + od * 0.5), l, None, None)
+        }
+        Kind::Wall { a, b, t, h, .. } => {
+            let (f, l) = run(a, b, *t);
+            (f, (elev, elev + h), l, None, None)
+        }
+        Kind::Column { p, w, d, h } => (rect_corners(*p, *w, *d, 0.0), (elev, elev + h), None, None, None),
+        Kind::Equip { p, w, d, h, rot, et, .. } => (rect_corners(*p, *w, *d, *rot), (elev + et.base(), elev + et.base() + h), None, Some((*p, w.max(*d) * 0.5)), None),
+        Kind::Panel { p, w, d, h, rot, .. } => (rect_corners(*p, *w, *d, *rot), (elev + 200.0, elev + 200.0 + h), None, Some((*p, w.max(*d) * 0.5)), None),
+        Kind::Terminal { p, size, z, sys, .. } => (rect_corners(*p, *size, *size, 0.0), (elev + z, elev + z + 60.0), None, Some((*p, size * 0.75)), Some(*sys)),
+        Kind::Light { p, w, d, z, rot } => (rect_corners(*p, *w, *d, *rot), (elev + z - 70.0, elev + z), None, Some((*p, w.max(*d) * 0.5)), None),
+        Kind::Sprinkler { p, z } => (rect_corners(*p, 90.0, 90.0, 0.0), (elev + z, elev + z + 120.0), None, Some((*p, 150.0)), None),
+        _ => return None,
+    };
+    // a run of no length takes up no room
+    if line.is_some_and(|(a, b, _)| a.dist(b) < 1.0) {
+        return None;
     }
-    out
+    let from = e.note.strip_prefix("NWD ").and_then(|r| r.rsplit_once(" #").or_else(|| r.rsplit_once(" @"))).map(|(name, _)| name.to_string());
+    let sys = matches!(e.kind, Kind::Duct { .. } | Kind::Pipe { .. } | Kind::Tray { .. }).then(|| crate::mepeng::service_key(&e.kind));
+    let riser = sys.is_some() && e.note.starts_with("RISER ");
+    let equip = match &e.kind {
+        Kind::Equip { et, .. } => Some(*et),
+        _ => None,
+    };
+    Some(Solid { who: Who::Own(e.id), group, cat: Some(e.cat()), level: Some(e.level), foot, z, line, point, air, from, sys, riser, equip })
 }
 
 /// Pieces of a linked model that join the elements made from it: their fittings, accessories
@@ -205,7 +216,7 @@ impl App {
                     Group::LinkBuilding
                 };
                 let foot = [p2(lo[0], lo[1]), p2(hi[0], lo[1]), p2(hi[0], hi[1]), p2(lo[0], hi[1])];
-                out.push((Solid { who: Who::Link((k, i as u32)), group, cat: None, level: None, foot, z: (lo[2], hi[2]), line: None, point: None, air: None, from: None }, it.kind, l.name.clone()));
+                out.push((Solid { who: Who::Link((k, i as u32)), group, cat: None, level: None, foot, z: (lo[2], hi[2]), line: None, point: None, air: None, from: None, sys: None, riser: false, equip: None }, it.kind, l.name.clone()));
             }
         }
         out
@@ -256,11 +267,16 @@ pub fn overlap(a: &[P2; 4], b: &[P2; 4]) -> Option<f32> {
     (least < f32::MAX).then_some(least)
 }
 
-/// Joined on purpose, so no clash: runs of a kind that meet (end to end, or a branch on its
-/// main), a run that ends at a fixture or a piece of equipment, a sprinkler on its pipe.
-fn joined(x: &Solid, y: &Solid) -> bool {
+/// Joined on purpose, so no clash: runs of one kind and system that meet (end to end, or a
+/// branch on its main) after the height check, on one storey or through a riser stub (2e
+/// 3.2); a run that ends at a fixture of its storey or at a piece of equipment; a
+/// sprinkler on its pipe.
+pub(crate) fn joined(x: &Solid, y: &Solid) -> bool {
     match (x.line, y.line) {
-        (Some((a, b, hx)), Some((c, d, hy))) => x.cat == y.cat && (seg_dist(a, c, d) <= hy + 5.0 || seg_dist(b, c, d) <= hy + 5.0 || seg_dist(c, a, b) <= hx + 5.0 || seg_dist(d, a, b) <= hx + 5.0),
+        (Some((a, b, hx)), Some((c, d, hy))) => {
+            let storeys = x.level == y.level || x.riser || y.riser;
+            x.cat == y.cat && x.sys == y.sys && storeys && (seg_dist(a, c, d) <= hy + 5.0 || seg_dist(b, c, d) <= hy + 5.0 || seg_dist(c, a, b) <= hx + 5.0 || seg_dist(d, a, b) <= hx + 5.0)
+        }
         (Some(l), None) => ends_at(x, l, y),
         (None, Some(l)) => ends_at(y, l, x),
         _ => false,
@@ -269,15 +285,23 @@ fn joined(x: &Solid, y: &Solid) -> bool {
 
 fn ends_at(run: &Solid, (a, b, half): (P2, P2, f32), o: &Solid) -> bool {
     let Some((p, r)) = o.point else { return false };
+    // 2e 3.1: a fixture of another storey is never a run's own
+    let same_storey = run.level == o.level;
     match (run.cat, o.cat) {
+        (Some(Cat::Duct | Cat::Pipe), Some(Cat::Terminal | Cat::Sprinkler | Cat::Light)) if !same_storey => false,
         // a diffuser at the end of its duct, or under it
         (Some(Cat::Duct), Some(Cat::Terminal)) => run.air == o.air && (a.dist(p) <= r + half * 2.0 || b.dist(p) <= r + half * 2.0 || seg_dist(p, a, b) <= half + r),
         (Some(Cat::Pipe), Some(Cat::Sprinkler)) => seg_dist(p, a, b) <= half + r,
-        // a run that ends at a piece of equipment, or runs through the middle of one that sits
-        // on it (a valve, an inline pump or fan)
-        (Some(Cat::Duct | Cat::Pipe | Cat::Tray), Some(Cat::Equip | Cat::Panel)) => {
-            let near = |q: P2| overlap(&o.foot, &rect_corners(q, 200.0, 200.0, 0.0)).is_some();
-            near(a) || near(b) || seg_dist(p, a, b) <= half.min(150.0).max(10.0)
+        // 2e 3.1: a run of its storey and of a service it takes that ends inside a piece
+        // of equipment or touches it (10 mm)
+        (Some(c @ (Cat::Duct | Cat::Pipe | Cat::Tray)), Some(oc @ (Cat::Equip | Cat::Panel))) => {
+            let takes = match (c, oc) {
+                (Cat::Duct, Cat::Equip) => matches!(o.equip, Some(EquipType::Ahu | EquipType::Fcu | EquipType::Fan | EquipType::Custom(_))),
+                (Cat::Pipe, Cat::Equip) | (Cat::Tray, _) => true,
+                _ => false,
+            };
+            let near = |q: P2| overlap(&o.foot, &rect_corners(q, 20.0, 20.0, 0.0)).is_some();
+            same_storey && takes && (near(a) || near(b))
         }
         _ => false,
     }
@@ -285,6 +309,22 @@ fn ends_at(run: &Solid, (a, b, half): (P2, P2, f32), o: &Solid) -> bool {
 
 /// The most clashes that are kept; the count goes on.
 pub const LIMIT: usize = 100_000;
+
+/// Minimum penetration for service clashes and runs embedded in walls.
+pub(crate) const CONTACT_MM: f32 = 10.0;
+
+/// Hard clashes of a pipe, duct or tray before committing a change, without the report limit.
+pub(crate) fn run_partners(p: &Project, id: u64, tolerance: f32) -> std::collections::BTreeMap<u64, [f32;2]> {
+    let Some(x) = p.get(id).and_then(|e| own_solid(p,e)) else { return Default::default() };
+    let tol = tolerance.max(CONTACT_MM);
+    p.elements.iter().filter(|e| e.id != id).filter_map(|e| {
+        let y = own_solid(p,e)?;
+        if y.group == Group::Wall || (y.group == Group::Fixture && x.level == y.level) { return None; }
+        let z = x.z.1.min(y.z.1) - x.z.0.max(y.z.0);
+        let xy = overlap(&x.foot,&y.foot)?;
+        (z > tol && xy > tol && !joined(&x,&y)).then_some((e.id,[xy,z]))
+    }).collect()
+}
 
 /// Every clash between an element in groups `a` and one in groups `b` that run into each
 /// other by more than `tol` (mm). Elements of linked models are only checked against the
@@ -400,7 +440,8 @@ impl App {
     pub(crate) fn clash_stamp(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (self.rev, self.temp_hidden.len(), self.clash.tol.to_bits()).hash(&mut h);
+        (self.rev, self.hidden_stamp(), self.clash.tol.to_bits()).hash(&mut h);
+
         for (k, l) in self.proj.nwlinks.iter().enumerate() {
             (l.visible, self.nw.scene(k).map(|s| s.serial)).hash(&mut h);
         }
@@ -489,6 +530,11 @@ impl App {
         self.cam3d.target = crate::view3d::v3(mid[0], mid[1], mid[2]);
         self.cam3d.scale = (px * 0.25 / size).clamp(0.0002, 5.0);
         self.cam3d_init = true;
+        // 5B V7: the section box opens far enough to show it
+        if self.section_box.enabled {
+            self.section_box.grow_to(c.lo, c.hi);
+        }
+
         self.status = format!("{} ↔ {}", self.who_text(c.a), self.who_text(c.b));
     }
 
@@ -514,6 +560,7 @@ impl App {
         let mut run = false;
         let mut goto = None;
         let mut save = false;
+        let mut save_bcf = false;
         let stale = self.clash.stamp.is_some_and(|s| s != self.clash_stamp());
         let has_links = (0..self.proj.nwlinks.len()).any(|k| self.nw.scene(k).is_some());
         egui::Window::new(t("간섭 검토", "Interference Check")).id(egui::Id::new("clash_win")).open(&mut open).default_pos([200.0, 140.0]).default_width(540.0).resizable(true).show(ctx, |ui| {
@@ -548,6 +595,10 @@ impl App {
                 run = r.clicked();
                 if ui.add_enabled(!self.clash.found.is_empty(), egui::Button::new(t("CSV로 저장", "Save CSV"))).clicked() {
                     save = true;
+                }
+                // stage 5 O9: the clashes as BCF issues, each with a viewpoint on it
+                if ui.add_enabled(!self.clash.found.is_empty(), egui::Button::new(t("BCF로 저장", "Save BCF"))).clicked() {
+                    save_bcf = true;
                 }
             });
             ui.separator();
@@ -606,6 +657,20 @@ impl App {
         if let Some(i) = goto {
             self.show_clash(i);
         }
+        if save_bcf {
+            self.proj.ensure_guid();
+            let name = crate::parts::safe_file_name(&self.proj.name);
+            let issues = crate::openbim::issues_from_clashes(&self.proj, &self.clash.found, &format!("{name}.ifc"));
+            match crate::openbim::export_bcf_zip(&issues) {
+                Ok(zip) => {
+                    self.save_file(t("간섭 BCF 저장", "Save the clashes as BCF"), &format!("{name}-clash.bcfzip"), ("BCF", &["bcfzip", "bcf"]), &zip);
+                }
+                Err(e) => self.status = format!("{} {e}", t("BCF 파일을 만들지 못함:", "Could not make the BCF file:")),
+            }
+            if let Some(c) = crate::openbim::bcf_cut_note(self.clash.total.max(self.clash.found.len())) {
+                self.status = format!("{} ({c})", self.status);
+            }
+        }
         if save {
             let csv = self.clash_csv();
             self.save_file(t("간섭 목록 저장", "Save the clash list"), &format!("{}.csv", t("간섭 검토", "Interference check")), ("CSV", &["csv"]), csv.as_bytes());
@@ -642,19 +707,43 @@ impl App {
         if !self.clash.open || self.clash.found.is_empty() {
             return;
         }
+        let (spots, outside) = self.clash_spots_3d(rect);
+        self.marks_at(painter, &spots);
+        if outside > 0 {
+            let txt = format!("{} {outside}{}", t("간섭", "Clashes:"), t("건은 단면 상자 밖", " outside the section box"));
+            painter.text(egui::pos2(rect.right() - 10.0, rect.bottom() - 10.0), egui::Align2::RIGHT_BOTTOM, txt, crate::theme::font(11.0), Color32::from_rgb(0xB0, 0x20, 0x20));
+        }
+    }
+
+    /// Where the clashes of the shown levels show in the 3D view, and how many of them the
+    /// section box leaves out. The 50,000 marks are counted after this.
+    pub fn clash_spots_3d(&self, rect: egui::Rect) -> (Vec<(usize, egui::Pos2)>, usize) {
+        let sb = self.section_box;
+        let mut outside = 0;
         let spots: Vec<(usize, egui::Pos2)> = self
             .clash
             .found
             .iter()
             .enumerate()
-            .map(|(i, c)| {
-                let m = c.middle();
-                (i, self.cam3d.project(rect, crate::view3d::v3(m[0], m[1], m[2])))
+            .filter_map(|(i, c)| {
+                // a shown level, and the box: the mark goes to the part of the clash inside it
+                if sb.enabled && !sb.overlaps(c.lo, c.hi) {
+                    // counted when its level is shown
+                    if self.all_levels_3d || c.level == self.level() {
+                        outside += 1;
+                    }
+                    return None;
+                }
+
+                let m = if sb.enabled { sb.pull_in(c.middle()) } else { c.middle() };
+                let p = crate::view3d::v3(m[0], m[1], m[2]);
+                self.in_view_3d(p, Some(c.level)).then(|| (i, self.cam3d.project(rect, p)))
             })
             .filter(|(_, sp)| rect.contains(*sp))
             .collect();
-        self.marks_at(painter, &spots);
+        (spots, outside)
     }
+
 
     /// Circles where the clashes are; when there are very many, small dots, so that the model
     /// still shows under them. The one picked in the list is always a circle.
@@ -736,12 +825,13 @@ mod tests {
         // and one below it: none
         p.add(0, Kind::Pipe { a: p2(3000.0, -2000.0), b: p2(3000.0, 2000.0), dia: 100.0, z: 2400.0, sys: PipeSys::ColdWater });
         // a tray through the branch: a clash
-        p.add(0, Kind::Tray { a: p2(3000.0, 2000.0), b: p2(7000.0, 2000.0), w: 300.0, h: 100.0, z: 2850.0 });
+        p.add(0, Kind::Tray { a: p2(3000.0, 2000.0), b: p2(7000.0, 2000.0), w: 300.0, h: 100.0, z: 2850.0, sys: crate::model::TraySys::Power });
         // a column the main passes through: a clash (only when columns are checked)
         p.add(0, Kind::Column { p: p2(8000.0, 0.0), w: 500.0, d: 500.0, h: 4000.0 });
         // an air handler the main starts at: none
         p.add(0, Kind::Equip { p: p2(-1000.0, 0.0), w: 2000.0, d: 1200.0, h: 3500.0, rot: 0.0, et: EquipType::Ahu, name: "AHU-1".into() });
-        // a unit hung on the main, in line with it: none; one beside it that it runs into: a clash
+        // a unit the main runs through without ending at it, and one beside it that it runs
+        // into: both clashes (2e 3.1: only a run that ends at a unit is joined to it)
         p.add(0, Kind::Equip { p: p2(6500.0, 0.0), w: 300.0, d: 700.0, h: 500.0, rot: 0.0, et: EquipType::Fcu, name: "FCU-1".into() });
         p.add(0, Kind::Equip { p: p2(7000.0, 450.0), w: 600.0, d: 600.0, h: 500.0, rot: 0.0, et: EquipType::Fcu, name: "FCU-2".into() });
         let runs = check(&p, &RUNS, &RUNS);
@@ -749,11 +839,11 @@ mod tests {
         assert!(runs.contains(&(Cat::Duct, Cat::Pipe)));
         assert!(runs.contains(&(Cat::Duct, Cat::Tray)));
         let all = check(&p, &RUNS, &ALL);
-        assert_eq!(all.len(), 4, "{all:?}");
+        assert_eq!(all.len(), 5, "{all:?}");
         assert!(all.contains(&(Cat::Duct, Cat::Column)));
-        assert_eq!(all.iter().filter(|c| **c == (Cat::Duct, Cat::Equip)).count(), 1);
+        assert_eq!(all.iter().filter(|c| **c == (Cat::Duct, Cat::Equip)).count(), 2);
         // the same pair once, from either side
-        assert_eq!(check(&p, &ALL, &ALL).len(), 4);
+        assert_eq!(check(&p, &ALL, &ALL).len(), 5);
     }
 
     #[test]
@@ -779,9 +869,9 @@ mod tests {
         let (_, runs) = find(&own, &[], &groups(&RUNS), &groups(&ALL), 10.0);
         let (_, all) = find(&own, &[], &groups(&ALL), &groups(&ALL), 10.0);
         let took = t.elapsed().as_secs_f32();
-        // each lowered pipe runs through the pump under its middle; the pumps at its two ends
-        // are where it joins them
-        assert_eq!(runs, 10_000);
+        // each lowered pipe runs through the three pumps it passes; its ends stop 20 mm short
+        // of the next two, so it joins none (2e 3.1: an end inside or within 10 mm)
+        assert_eq!(runs, 30_000);
         assert_eq!(all, runs);
         assert!(took < 5.0, "{took} s");
     }
@@ -794,7 +884,7 @@ mod tests {
         let own = own_solids(&p, &BTreeSet::new());
         let standing = |x: f32, kind: Nw, name: &str| {
             let foot = [p2(x - 50.0, -50.0), p2(x + 50.0, -50.0), p2(x + 50.0, 50.0), p2(x - 50.0, 50.0)];
-            (Solid { who: Who::Link((0, 3)), group: Group::LinkServices, cat: None, level: None, foot, z: (0.0, 4000.0), line: None, point: None, air: None, from: None }, kind, name.to_string())
+            (Solid { who: Who::Link((0, 3)), group: Group::LinkServices, cat: None, level: None, foot, z: (0.0, 4000.0), line: None, point: None, air: None, from: None, sys: None, riser: false, equip: None }, kind, name.to_string())
         };
         let svc = groups(&[Group::LinkServices]);
         let count = |l| find(&own, &[l], &groups(&RUNS), &svc, 10.0).1;
@@ -828,7 +918,7 @@ mod tests {
         let own = own_solids(&p, &BTreeSet::new());
         let beam = |z0: f32| {
             let foot = [p2(2800.0, -3000.0), p2(3200.0, -3000.0), p2(3200.0, 3000.0), p2(2800.0, 3000.0)];
-            (Solid { who: Who::Link((0, 7)), group: Group::LinkBuilding, cat: None, level: None, foot, z: (z0, z0 + 600.0), line: None, point: None, air: None, from: None }, Nw::Beam, "S.nwd".to_string())
+            (Solid { who: Who::Link((0, 7)), group: Group::LinkBuilding, cat: None, level: None, foot, z: (z0, z0 + 600.0), line: None, point: None, air: None, from: None, sys: None, riser: false, equip: None }, Nw::Beam, "S.nwd".to_string())
         };
         let (found, _) = find(&own, &[beam(3400.0)], &groups(&RUNS), &groups(&[Group::LinkBuilding]), 10.0);
         assert_eq!(found.len(), 1);

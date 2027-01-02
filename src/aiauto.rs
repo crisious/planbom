@@ -1,10 +1,9 @@
 //! Multi-AI CLI task automation engine and window ("AI 작업 자동화").
 //!
-//! Runs up to 3 local CLIs (`claude`, `codex`, `agy`) in parallel with role
+//! Consults up to 3 local CLIs (`claude`, `codex`, `agy`) with role
 //! division (draft/systems, numbers/specs/clash, cross-check/consensus) over a
 //! compact engineering snapshot extracted from the current PlanBOM model.
 
-#[cfg(not(target_arch = "wasm32"))]
 use crate::aicli;
 use crate::aicli::{CliKind, CliReply};
 use crate::app::App;
@@ -12,9 +11,7 @@ use crate::i18n::t;
 use crate::model::*;
 use crate::theme;
 use eframe::egui::{self, vec2, Color32, RichText};
-use std::sync::mpsc::{self, Receiver};
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::Duration;
+use crate::platform::Job;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum AutoTask {
@@ -178,7 +175,7 @@ pub fn build_role_prompt(kind: CliKind, task: AutoTask, snap: &ModelSnapshot) ->
     };
     format!(
         "{role_instruction}\n\nTask: {task_instruction}\n\nRespond concisely in Korean with bullet points (max 10 bullets). Do not edit any files.\n\nModel Snapshot:\n{}",
-        snap.summary_text
+        format!("Levels {} elements {} ducts {} pipes {} terminals {} clashes {} fast ducts {} open ends {} lines {}",snap.level_count,snap.element_count,snap.duct_count,snap.pipe_count,snap.terminal_count,snap.clash_count,snap.airflow_over_speed,snap.open_ends,snap.bom_line_count)
     )
 }
 
@@ -234,7 +231,7 @@ pub fn merge_consensus(task: AutoTask, replies: &[CliReply]) -> AutoResult {
         format!(
             "## {} — {}\n**{}:** {} ({}/{} {})\n",
             task.label(),
-            t("통합 합의 리포트", "Consensus Report"),
+            t("AI 의견 모음", "AI opinions"),
             t("참여 에이전트", "Participants"),
             names,
             participants.len(),
@@ -261,17 +258,19 @@ pub struct AiAutoUi {
     pub running: bool,
     pub result: Option<AutoResult>,
     pub status: String,
-    rx: Option<Receiver<AutoResult>>,
+    rx: Option<Job<AutoResult>>,
+    cancel:Option<aicli::CliCancelHandle>,
 }
 
 impl App {
     pub fn open_aiauto(&mut self) {
         self.aiauto.open = true;
-        self.aicli.ensure_detected(&self.settings.cli);
+        if self.settings.ai_enabled&&self.settings.ai_mode==crate::aicli::AiMode::LocalCli{self.aicli.ensure_detected(&self.settings.cli);}
     }
 
     pub fn start_aiauto(&mut self, ctx: &egui::Context) {
-        self.aicli.ensure_detected(&self.settings.cli);
+        if !self.settings.ai_enabled {self.status="AI 설정이 꺼져 있습니다.".into();return;}
+        if self.settings.ai_enabled&&self.settings.ai_mode==crate::aicli::AiMode::LocalCli{self.aicli.ensure_detected(&self.settings.cli);}
         let active = self.aicli.active_kinds(&self.settings.cli);
         if active.is_empty() {
             self.aiauto.status = t(
@@ -283,76 +282,31 @@ impl App {
         }
         let snap = build_snapshot(self);
         let task = self.aiauto.task;
-        let targets: Vec<(CliKind, std::path::PathBuf)> = active
-            .into_iter()
-            .filter_map(|k| {
-                self.aicli.status[k.index()]
-                    .detected_path
-                    .clone()
-                    .map(|p| (k, p))
-            })
-            .collect();
-
-        let (tx, rx) = mpsc::channel();
-        self.aiauto.rx = Some(rx);
-        self.aiauto.running = true;
-        self.aiauto.status = format!(
-            "{} ({})",
-            t("병렬 분석 실행 중...", "Running parallel analysis..."),
-            targets.iter().map(|(k, _)| k.id()).collect::<Vec<_>>().join(", ")
-        );
-        let ctx_bg = ctx.clone();
-
-        #[cfg(not(target_arch = "wasm32"))]
-        std::thread::spawn(move || {
-            let mut handles = Vec::new();
-            for (kind, exe) in targets {
-                let prompt = build_role_prompt(kind, task, &snap);
-                handles.push(std::thread::spawn(move || {
-                    aicli::run_cli_blocking(kind, &exe, &prompt, Duration::from_secs(90))
-                }));
+        let targets=self.aicli.ready(&self.settings.cli);
+        if self.settings.ai_mode!=aicli::AiMode::LocalCli || self.aiauto.running{return;}
+        let consent=self.aicli.consent(self.file.clone(),ctx);
+        let cancel=aicli::CliCancelHandle::new();
+        self.aiauto.cancel=Some(cancel.clone());
+        self.aiauto.running=true;
+        self.aiauto.rx=Some(Job::new(move||{
+            let mut replies=Vec::new();
+            for cli in targets{
+                if cancel.is_cancelled(){break;}
+                let prompt=build_role_prompt(cli.kind,task,&snap);
+                let req=aicli::CliRequest{cli,system:"Return an opinion only.".into(),prompt,schema:aicli::OPINION_SCHEMA,timeout:aicli::CLI_TIMEOUT};
+                replies.push(consent.send(&req,&cancel).reply());
             }
-            let mut replies = Vec::new();
-            for h in handles {
-                if let Ok(r) = h.join() {
-                    replies.push(r);
-                }
-            }
-            replies.sort_by_key(|r| r.kind.index());
-            let merged = merge_consensus(task, &replies);
-            let _ = tx.send(merged);
-            ctx_bg.request_repaint();
-        });
-
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = (targets, task, snap, tx, ctx_bg);
-            self.aiauto.running = false;
-            self.aiauto.rx = None;
-            self.aiauto.status = t(
-                "로컬 CLI 자동화는 데스크톱 앱 전용입니다.",
-                "Local CLI automation is desktop-only.",
-            )
-            .to_string();
-        }
+            merge_consensus(task,&replies)
+        }));
     }
-
     pub fn poll_aiauto(&mut self) {
         self.aicli.poll();
-        if let Some(rx) = self.aiauto.rx.as_ref() {
-            if let Ok(res) = rx.try_recv() {
-                self.aiauto.running = false;
-                self.aiauto.status = format!(
-                    "{} ({}/{} {})",
-                    t("완료", "Done"),
-                    res.participants.len(),
-                    res.replies.len(),
-                    t("에이전트 응답", "replied")
-                );
-                self.aiauto.result = Some(res);
-                self.aiauto.rx = None;
-                self.aiauto.tab = 0;
-            }
+        if let Some(result)=self.aiauto.rx.as_mut().and_then(|j|j.poll()){
+            self.aiauto.status=if let Some(res)=result{
+                let msg=format!("{} / {} 응답",res.participants.len(),res.replies.len());
+                self.aiauto.result=Some(res);msg
+            }else{"확인 실패".into()};
+            self.aiauto.running=false;self.aiauto.cancel=None;self.aiauto.rx=None;self.aiauto.tab=0;
         }
     }
 
@@ -361,7 +315,7 @@ impl App {
         if !self.aiauto.open {
             return;
         }
-        self.aicli.ensure_detected(&self.settings.cli);
+        if self.settings.ai_enabled&&self.settings.ai_mode==crate::aicli::AiMode::LocalCli{self.aicli.ensure_detected(&self.settings.cli);}
         let active = self.aicli.active_kinds(&self.settings.cli);
         let mut open = true;
         let mut run_clicked = false;
@@ -385,8 +339,7 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(t("연결된 CLI:", "Active CLIs:")).strong());
                     for k in CliKind::ALL {
-                        let i = k.index();
-                        let on = self.settings.cli[i].enabled && self.aicli.status[i].detected_path.is_some();
+                        let on = active.contains(&k);
                         let col = if on {
                             Color32::from_rgb(0x1E, 0x8E, 0x3E)
                         } else {
@@ -413,11 +366,12 @@ impl App {
 
                 // Run bar
                 ui.horizontal(|ui| {
-                    let can_run = !self.aiauto.running && !active.is_empty();
+                    if let Some(c)=&self.aiauto.cancel{if ui.button("취소").clicked(){c.cancel();}}
+                    let can_run = self.settings.ai_enabled && self.settings.ai_mode==aicli::AiMode::LocalCli && !self.aiauto.running && !active.is_empty();
                     let btn = ui.add_enabled(
                         can_run,
                         egui::Button::new(
-                            RichText::new(t("3종 CLI 병렬 분석 실행", "Run Multi-CLI Analysis"))
+                            RichText::new(t("선택한 프로그램에 의견 요청", "Run Multi-CLI Analysis"))
                                 .color(Color32::WHITE)
                                 .strong(),
                         )
@@ -449,7 +403,7 @@ impl App {
 
                 // Result tabs
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.aiauto.tab, 0, t("통합 합의", "Consensus"));
+                    ui.selectable_value(&mut self.aiauto.tab, 0, t("AI 의견 모음", "AI opinions"));
                     ui.selectable_value(&mut self.aiauto.tab, 1, "Claude");
                     ui.selectable_value(&mut self.aiauto.tab, 2, "Codex");
                     ui.selectable_value(&mut self.aiauto.tab, 3, "Antigravity");
@@ -479,7 +433,7 @@ impl App {
                     }
                 } else {
                     t(
-                        "작업을 선택하고 '3종 CLI 병렬 분석 실행'을 누르면 역할 분담·교차 검증 결과가 여기에 표시됩니다.",
+                        "작업을 선택하고 '선택한 프로그램에 의견 요청'을 누르면 역할 분담·교차 검증 결과가 여기에 표시됩니다.",
                         "Pick a task and press 'Run Multi-CLI Analysis' to see role-based cross-checked results here.",
                     )
                     .to_string()
@@ -545,12 +499,12 @@ impl App {
         }
         if save_md {
             if let Some(res) = &self.aiauto.result {
-                let _ = crate::platform::save(
+                let bytes=res.consensus.as_bytes().to_vec();
+                self.save_file(
                     t("AI 자동화 리포트 저장", "Save AI Automation Report"),
                     "planbom-ai-review.md",
                     ("Markdown", &["md"]),
-                    None,
-                    res.consensus.as_bytes(),
+                    &bytes,
                 );
                 self.status = t("자동화 리포트 저장을 요청했습니다.", "Requested saving automation report.").to_string();
             }
@@ -593,11 +547,12 @@ mod tests {
     fn role_prompt_contains_snapshot() {
         let snap = ModelSnapshot {
             project_name: "TestProj".into(),
+            level_count: 2,
             summary_text: "Project: TestProj\nLevels: 2".into(),
             ..Default::default()
         };
         let p = build_role_prompt(CliKind::Codex, AutoTask::AirflowCheck, &snap);
-        assert!(p.contains("TestProj"));
+        assert!(!p.contains("TestProj"));assert!(p.contains("Levels 2"));
         assert!(p.contains("Codex"));
     }
 }

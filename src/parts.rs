@@ -1945,7 +1945,7 @@ impl PartMesh {
 
     /// Faces for the building 3D view.
     #[allow(clippy::too_many_arguments)]
-    pub fn place_faces(&self, p: P2, rot: f32, z0: f32, id: u64, color: Color32, eye: V3, out: &mut Vec<Face>) {
+    pub fn place_faces(&self, p: P2, rot: f32, z0: f32, id: u64, color: Color32, eye: V3, solid: u32, out: &mut Vec<Face>) {
         let (cx, cy, bz) = self.anchor();
         let (s, c) = rot.sin_cos();
         let tf = |q: V3| v3(p.x + (q.x - cx) * c - (q.y - cy) * s, p.y + (q.x - cx) * s + (q.y - cy) * c, z0 + q.z - bz);
@@ -1960,7 +1960,7 @@ impl PartMesh {
                     lines.push([tf(l[0]), tf(l[1])]);
                 }
             }
-            out.push(Face { pts: f.pts.iter().map(|q| tf(*q)).collect(), n, color, edge, edges: 0, id, alpha: 255, lines: Some(lines) });
+            out.push(Face { pts: f.pts.iter().map(|q| tf(*q)).collect(), n, color, edge, edges: 0, id, alpha: 255, lines: Some(lines), solid, cut: false });
         }
     }
 }
@@ -2166,7 +2166,7 @@ pub fn export_bytes(def: &PartDef, m: &PartMesh, fmt: Fmt) -> Vec<u8> {
     }
 }
 
-fn safe_file_name(s: &str) -> String {
+pub(crate) fn safe_file_name(s: &str) -> String {
     let v: String = s.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     let v = v.trim_matches('_').to_string();
     if v.is_empty() {
@@ -2391,7 +2391,7 @@ pub enum NewKind {
     Mirror,
 }
 
-enum Act {
+pub(crate) enum Act {
     Add(NewKind),
     Undo,
     Redo,
@@ -3090,11 +3090,12 @@ fn preview(ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, part: &PartDef,
     ps.view = Some(rect);
 }
 
-/// A part id not used by any other part (element undo can rewind `next_id`).
-fn fresh_part_id(proj: &mut Project) -> u64 {
-    let mut id = proj.new_id();
-    while proj.parts.iter().any(|p| p.id == id) {
-        id = proj.new_id();
+/// A part id not used by any other part (element undo can rewind `next_id`), nor by a
+/// deleted one undo can bring back.
+fn fresh_part_id(app: &mut App) -> u64 {
+    let mut id = app.proj.new_id();
+    while app.proj.parts.iter().any(|p| p.id == id) || app.undo_stack.iter().any(|e| e.holds_part(id)) {
+        id = app.proj.new_id();
     }
     id
 }
@@ -3152,7 +3153,7 @@ impl App {
     }
 
     pub fn part_new(&mut self) {
-        let id = fresh_part_id(&mut self.proj);
+        let id = fresh_part_id(self);
         let n = self.proj.parts.len() + 1;
         self.proj.parts.push(new_part(id, &format!("{} {}", t("새 부품", "New part"), n)));
         self.dirty = true;
@@ -3234,7 +3235,7 @@ impl App {
                 let n = list.len();
                 let mut first = None;
                 for mut p in list {
-                    p.id = fresh_part_id(&mut self.proj);
+                    p.id = fresh_part_id(self);
                     first.get_or_insert(p.id);
                     self.proj.parts.push(p);
                 }
@@ -3317,7 +3318,7 @@ impl App {
         }
     }
 
-    fn part_act(&mut self, a: Act) {
+    pub(crate) fn part_act(&mut self, a: Act) {
         match a {
             Act::Add(k) => self.part_add_feature(k),
             Act::Undo => self.part_undo(),
@@ -3329,7 +3330,7 @@ impl App {
             Act::DupPart => {
                 if let Some(src) = self.parts_ui.open.and_then(|id| self.proj.parts.iter().find(|p| p.id == id)).cloned() {
                     let mut p = src;
-                    p.id = fresh_part_id(&mut self.proj);
+                    p.id = fresh_part_id(self);
                     p.name = format!("{} {}", p.name, t("(사본)", "(copy)"));
                     let id = p.id;
                     self.proj.parts.push(p);
@@ -3349,12 +3350,13 @@ impl App {
                 if !self.confirm(&q) {
                     return;
                 }
-                if !placed.is_empty() {
-                    self.snapshot();
-                    self.proj.remove(&placed.into_iter().collect());
-                    self.changed();
-                }
+                // one step: the definition comes back with the placed ones (undo-10)
+                let mut snap = crate::model::ModelSnap::of(&self.proj, self.run_record.clone());
+                snap.own = crate::undo::Own { put: true, parts: self.proj.parts.iter().cloned().enumerate().filter(|p| p.1.id == id).collect(), ..Default::default() };
+                self.push_entry(crate::model::UndoEntry::Model(Box::new(snap)));
+                self.proj.remove(&placed.into_iter().collect());
                 self.proj.parts.retain(|p| p.id != id);
+                self.changed();
                 self.parts_ui.open = None;
                 self.parts_ui.active = self.proj.parts.first().map(|p| p.id);
                 self.dirty = true;
